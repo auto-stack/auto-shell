@@ -1963,7 +1963,7 @@ impl Shell {
     ///
     /// SAFETY: `self as *mut Shell` is dereferenced only on this thread, only
     /// while `run()` is executing. `begin_run`/`end_run` bracket the call.
-    fn session_run(&mut self, code: &str) -> auto_lang::error::AutoResult<String> {
+    fn session_run(&mut self, code: &str) -> auto_lang_core::AutoResult<String> {
         let shell_ptr = self as *mut Shell;
         unsafe { self.host.begin_run(shell_ptr); }
         let result = self.session.run(code);
