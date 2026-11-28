@@ -462,7 +462,8 @@ fn av_instruction_budget_is_a_named_failure() {
 }
 
 /// The dialect subset the spec documents (§6): the supported forms run, and
-/// every documented exclusion is a named diagnostic. Pinned by diagnostic
+/// every documented exclusion (closures and try/catch included — PLAN-984's
+/// acceptance list names them) is a named diagnostic. Pinned by diagnostic
 /// code — a change on the AV side moves the support range and this spec
 /// together.
 #[test]
@@ -519,6 +520,18 @@ fn av_dialect_subset_and_its_named_exclusions() {
                 "var p = \"a b\".split(\" \")\n",
                 "bind/source.undefined",
                 "no builtin method `split`",
+            ),
+            // PLAN-984/SHELL's acceptance list names closures and
+            // try/catch: neither is in the profile.
+            (
+                "var f = fn(x int) int { return x * 2 }\nprint(f(21))\n",
+                "text/source.syntax",
+                "found `fn`",
+            ),
+            (
+                "try {\n    print(1 / 0)\n} catch (e) {\n    print(\"caught\")\n}\n",
+                "text/source.syntax",
+                "found `try`",
             ),
         ] {
             let refused = ash(&sb, &["--script-engine", "av", "-s"], Some(script));

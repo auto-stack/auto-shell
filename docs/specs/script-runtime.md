@@ -74,7 +74,7 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 `av` 当前的方言（console 车道的顶层语句）：
 
 - 可用：顶层 `var`（int、str、bool 推断）与重新赋值；`print`/`eprint`；字符串拼接与 `==`；`&&`、`||`、`!`；`if/else`；带类型标注的 `fn` 与调用；`for <条件> {}`；`.len()`；`//` 注释；UTF-8 文本。
-- 不可用：无类型参数或隐式返回的 `fn`；`while`；`for … in`；列表字面量；浮点字面量；`.split()`、`.lines()`、`.to_uint()`；动态字段访问。
+- 不可用：无类型参数或隐式返回的 `fn`；闭包值（`fn` 表达式）；`try`、`catch`、`finally`；`while`；`for … in`；列表字面量；浮点字面量；`.split()`、`.lines()`、`.to_uint()`；动态字段访问。
 - 约束：函数声明必须排在顶层语句之前（`source.entry-order`）。所有权检查生效：把借用的字符串参数当作自有值返回会被拒绝（`verify.ownership-required`）。整数除法截断。
 
 缺口编号的定义、最小复现与归属见 PLAN-084 §8.4。
