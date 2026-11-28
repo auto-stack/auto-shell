@@ -1,7 +1,8 @@
 # Plan 330: ash CLI/TUI workspace.
-# Keep the CLI/TUI build independent of AutoLang's default UI feature. Its
-# auto-lang dependencies disable defaults and retain file-history support;
-# ash-gui lives in ../ash-gui and explicitly enables ui-iced in its workspace.
+# The CLI/TUI build stays independent of AutoLang's feature set: the
+# auto-lang dependencies disable defaults. The former `with-file-history`
+# feature was retired upstream (auto-lang PLAN-901) and is no longer
+# requested. ash-gui lives in ../ash-gui as its own workspace.
 #
 # Plan 037 M2.2: the workspace now has three members:
 #   - auto-shell : pure Shell logic + commands (zero terminal deps)
