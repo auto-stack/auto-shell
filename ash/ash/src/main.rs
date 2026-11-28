@@ -1,3 +1,4 @@
+use auto_shell::script_engine::{ScriptEngine, ScriptEntry};
 use miette::Result;
 use std::path::PathBuf;
 
@@ -55,6 +56,18 @@ fn main() -> Result<()> {
     // as bash-style plain text instead of a ratatui table (for parity tests).
     let bash_compat = args.iter().any(|a| a == "--bash-compat");
 
+    // PLAN-084: `--script-engine <autovm|av>` selects the engine for the
+    // script entries (`-s`, `<script>`). A global flag like `--json`; an
+    // unknown name is a usage error that runs nothing — the engine is never
+    // chosen implicitly.
+    let script_engine = match script_engine_flag(&args) {
+        Ok(engine) => engine,
+        Err(message) => {
+            eprintln!("ash: {message}");
+            std::process::exit(2); // usage error
+        }
+    };
+
     // Plan 008 (MS2-A): parse security flags anywhere on the command line.
     // They augment the policy loaded from config (`[security]` section).
     let mut policy = parse_security_flags(&args);
@@ -109,8 +122,9 @@ fn main() -> Result<()> {
                 continue;
             }
             "--allow" | "--deny" | "--audit" | "--sandbox" | "--writable"
-            | "--policy-file" => {
-                // Consumed by parse_security_flags; skip value here.
+            | "--policy-file" | "--script-engine" => {
+                // Consumed by parse_security_flags / script_engine_flag;
+                // skip value here.
                 i += 2;
                 continue;
             }
@@ -171,7 +185,9 @@ fn main() -> Result<()> {
                 shell.set_bash_compat(bash_compat);
                 // Plan 008: apply CLI security policy.
                 shell.set_policy(std::mem::take(&mut policy));
-                shell.execute_script_content(&input)?;
+                // PLAN-084: the selected script engine (default: unchanged).
+                shell.set_script_engine(script_engine);
+                shell.execute_script_content_as(&input, ScriptEntry::Stdin)?;
                 // Plan 011: honor AutoLang `exit(code)`.
                 if shell.script_exit_requested() {
                     std::process::exit(shell.script_exit_code());
@@ -205,8 +221,10 @@ fn main() -> Result<()> {
                 println!("  ash -c <cmd> --json      Pipeline result as JSON");
                 println!("  ash -s --json           Each command as NDJSON");
                 println!("  ash <script.at> --json  Script output as NDJSON");
-                println!("  --bash-compat     Render structured commands (ls/grep/wc/ps) as");
-                println!("                    bash-style plain text instead of a table");
+            println!("  --bash-compat     Render structured commands (ls/grep/wc/ps) as");
+            println!("                    bash-style plain text instead of a table");
+            println!("  --script-engine <name>  Engine for `ash -s` / `ash <script>`:");
+            println!("                    autovm (default) or av (ACE/AV pilot, PLAN-084)");
                 println!();
                 println!("  SECURITY (Plan 008):");
                 println!("  --allow <cmd>     Only allow listed commands (default-deny)");
@@ -258,8 +276,10 @@ fn main() -> Result<()> {
         shell.set_bash_compat(bash_compat);
         // Plan 008: apply CLI security policy.
         shell.set_policy(std::mem::take(&mut policy));
+        // PLAN-084: the selected script engine (default: unchanged).
+        shell.set_script_engine(script_engine);
         // Plan 034 Bug 2: pass positional args to the script ($1, $@, $#).
-        let script_args: Vec<String> = args[(i + 1)..].to_vec();
+        let script_args: Vec<String> = without_script_engine_flag(&args[(i + 1)..]);
         shell.set_script_args(script_args);
         shell.execute_script_file(path)?;
         // Plan 011: honor AutoLang `exit(code)`.
@@ -272,6 +292,18 @@ fn main() -> Result<()> {
             std::process::exit(1);
         }
         return Ok(());
+    }
+
+    // PLAN-084: the interactive AutoScript session on the `av` candidate is
+    // not delivered yet (T-03 — the public ACE session lane carries no text
+    // or host callbacks). Refuse by name rather than start a REPL whose
+    // submissions would silently mix engines.
+    if script_engine == ScriptEngine::Av {
+        eprintln!(
+            "ash: --script-engine av: interactive AutoScript sessions are not available yet \
+             (PLAN-084 T-03); the flag applies to `ash -s` and `ash <script>`"
+        );
+        std::process::exit(2); // usage error
     }
 
     // Interactive REPL (with optional login mode)
@@ -303,6 +335,34 @@ fn main() -> Result<()> {
     repl.run()?;
 
     Ok(())
+}
+
+/// PLAN-084: resolve `--script-engine <autovm|av>` from anywhere on the
+/// command line. Absent = the default engine; an unknown name is a usage
+/// error (the engine is never chosen implicitly).
+fn script_engine_flag(args: &[String]) -> Result<ScriptEngine, String> {
+    let Some(at) = args.iter().position(|a| a == "--script-engine") else {
+        return Ok(ScriptEngine::AutoVm);
+    };
+    let value = args
+        .get(at + 1)
+        .ok_or("--script-engine: option requires an argument (autovm or av)")?;
+    ScriptEngine::parse(value).ok_or_else(|| {
+        format!("--script-engine: unknown engine `{value}` (expected `autovm` or `av`)")
+    })
+}
+
+/// PLAN-084: the script's positional args (`$1`, `$@`) — the engine flag is
+/// a CLI option, never a script argument.
+fn without_script_engine_flag(args: &[String]) -> Vec<String> {
+    match args.iter().position(|a| a == "--script-engine") {
+        None => args.to_vec(),
+        Some(at) => {
+            let mut rest: Vec<String> = args[..at].to_vec();
+            rest.extend_from_slice(&args[(at + 2).min(args.len())..]);
+            rest
+        }
+    }
 }
 
 /// PLAN-081 (R2): CLI security flags, scanned first, applied last.

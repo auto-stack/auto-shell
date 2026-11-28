@@ -11,6 +11,8 @@ use auto_lang::autovm_persistent::AutovmReplSession;
 use auto_val::Value;
 use ash_core::pipeline::AtomPipeline;
 
+use crate::script_engine::{ScriptEngine, ScriptEntry};
+
 // Re-export vars from core
 pub use crate::core::shell::vars;
 
@@ -202,6 +204,20 @@ pub struct Shell {
     /// but main.rs exits non-zero so agents can reliably judge script
     /// success. Explicit `exit(N)` still takes precedence.
     script_had_error: bool,
+    /// PLAN-084: which engine evaluates script-mode source. The default is
+    /// the historical AutoVM path; `av` is the explicit candidate, selected
+    /// only through `--script-engine` (never implicitly).
+    script_engine: ScriptEngine,
+    /// PLAN-084: the script entry the current script came from — the
+    /// attribution of the `ASH_ENGINE_TRACE` dispatch records.
+    script_entry: ScriptEntry,
+    /// PLAN-084: while `Some`, the preprocessing layer COLLECTS every Auto
+    /// block here instead of flushing it to the AutoVM session: the `av`
+    /// candidate runs one program per script.
+    av_collect: Option<String>,
+    /// PLAN-084: a preprocess-time construct the `av` candidate cannot serve
+    /// (set during collection, refused once the pass is done).
+    av_unsupported: Option<String>,
     /// PLAN-081 (R1): canonicalized forms of `policy.writable_roots`,
     /// computed once in `set_policy` so `resolve_path` does not re-canonicalize
     /// the roots on every write. Roots that fail to canonicalize (missing
@@ -458,6 +474,10 @@ impl Shell {
             last_denial: None,
             suppress_denial_print: false,
             script_had_error: false,
+            script_engine: ScriptEngine::AutoVm,
+            script_entry: ScriptEntry::Repl,
+            av_collect: None,
+            av_unsupported: None,
             writable_roots_canon,
             live_tail_tx: None,
             host: crate::host::ShellHostImpl::new(),
@@ -665,6 +685,54 @@ impl Shell {
     pub fn reset_script_state(&mut self) {
         self.script_had_error = false;
         self.host.reset_exit_state();
+    }
+
+    /// PLAN-084: select the engine for script-mode source. The default
+    /// ([`ScriptEngine::AutoVm`]) is the historical path; `av` is the
+    /// explicit candidate. The CLI validates the name — there is no
+    /// implicit selection.
+    pub fn set_script_engine(&mut self, engine: ScriptEngine) {
+        self.script_engine = engine;
+    }
+
+    /// PLAN-084: the engine currently selected for script-mode source.
+    pub fn script_engine(&self) -> ScriptEngine {
+        self.script_engine
+    }
+
+    /// PLAN-084: append one engine-dispatch record to the file named by
+    /// `ASH_ENGINE_TRACE` — the observation channel for engine attribution
+    /// ("which engine ran this script, and did anything run besides it").
+    /// Unset (the default) records nothing.
+    pub(crate) fn trace_script_engine(
+        &self,
+        engine: ScriptEngine,
+        entry: ScriptEntry,
+        outcome: &str,
+    ) {
+        use std::io::Write;
+        let Some(path) = std::env::var_os("ASH_ENGINE_TRACE") else {
+            return;
+        };
+        let line = format!(
+            "engine={} entry={} outcome={}\n",
+            engine.as_str(),
+            entry.as_str(),
+            outcome
+        );
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    /// PLAN-084: the `av` candidate refused or failed a script — report on
+    /// stderr, record the dispatch, latch the script failure (the CLI exits
+    /// non-zero). Nothing is retried on another engine.
+    pub(crate) fn av_script_failed(&mut self, entry: ScriptEntry, code: &str, message: &str) {
+        eprintln!("Error: script engine 'av': {message}");
+        self.trace_script_engine(ScriptEngine::Av, entry, code);
+        self.script_had_error = true;
+        self.last_exit_code = 1;
     }
 
     /// Plan 008: Classify whether a command name will resolve to an external
@@ -2871,17 +2939,70 @@ impl Shell {
             .into_diagnostic()
             .map_err(|e| miette::miette!("ash: {}: {}", path.display(), e))?;
 
-        self.execute_script_content(&content)
+        self.execute_script_content_as(&content, ScriptEntry::File)
     }
 
-    /// Execute script content with `>` shell syntax and heredoc support.
+    /// Execute script content on the selected engine (PLAN-084), attributed
+    /// to the interactive entry. `ash -s` names its entry explicitly through
+    /// [`Self::execute_script_content_as`].
+    pub fn execute_script_content(&mut self, content: &str) -> Result<()> {
+        self.execute_script_content_as(content, ScriptEntry::Repl)
+    }
+
+    /// Execute script content with `>` shell syntax and heredoc support on
+    /// the engine selected by [`Self::set_script_engine`]. The default
+    /// (`autovm`) is the historical path, unchanged; `av` is PLAN-084's
+    /// explicit candidate.
+    pub fn execute_script_content_as(&mut self, content: &str, entry: ScriptEntry) -> Result<()> {
+        self.script_entry = entry;
+        match self.script_engine {
+            ScriptEngine::AutoVm => self.execute_script_content_autovm(content),
+            ScriptEngine::Av => self.execute_script_content_av(content, entry),
+        }
+    }
+
+    /// PLAN-084: the `av` candidate. The SAME preprocessing pass rewrites the
+    /// script; in collect mode it hands back one program instead of flushing
+    /// blocks to the AutoVM session, and that program runs once on AV.
+    fn execute_script_content_av(&mut self, content: &str, entry: ScriptEntry) -> Result<()> {
+        self.reset_script_state();
+        self.av_unsupported = None;
+        self.av_collect = Some(String::new());
+        let prepped = self.execute_script_content_autovm(content);
+        let program = self.av_collect.take().unwrap_or_default();
+        let unsupported = self.av_unsupported.take();
+        prepped?;
+        if let Some(what) = unsupported {
+            self.av_script_failed(
+                entry,
+                "unsupported/heredoc",
+                &format!(
+                    "heredoc command line {what} has no ordering-preserving form on this \
+                     path (one program per script); use a `> cmd` line instead"
+                ),
+            );
+            return Ok(());
+        }
+        if program.trim().is_empty() {
+            // An empty or comment-only script is a successful no-op.
+            self.trace_script_engine(ScriptEngine::Av, entry, "empty");
+            return Ok(());
+        }
+        crate::script_engine_av::run(self, &program, entry)
+    }
+
+    /// The historical path: Auto blocks flushed to the persistent AutoVM
+    /// session as the preprocessing pass reaches them.
     ///
     /// Pre-processes lines into categories:
     /// 1. **Auto blocks** (non-`>` lines) — accumulated and sent to the VM as
     ///    a single block so multi-line constructs (`fn`, `for`, `if`) work.
     /// 2. **Shell lines** (`>` prefix) — interpolated and executed one-by-one.
     /// 3. **Here documents** (`<<MARKER`) — collect lines until marker, feed as stdin.
-    pub fn execute_script_content(&mut self, content: &str) -> Result<()> {
+    ///
+    /// PLAN-084: the `av` candidate reuses this pass unchanged in collect
+    /// mode — see [`Self::flush_auto_block`] and [`Self::execute_script_content_av`].
+    fn execute_script_content_autovm(&mut self, content: &str) -> Result<()> {
         let mut auto_block = String::new();
         let mut lines = content.lines().peekable();
         // Plan 034 Bug 3 lineage: brace depth tracks fn/if/for bodies so `>`
@@ -2900,7 +3021,7 @@ impl Shell {
 
             // Skip empty lines
             if trimmed.is_empty() {
-                if !auto_block.is_empty() {
+                if !auto_block.is_empty() || self.av_collect.is_some() {
                     auto_block.push('\n');
                 }
                 continue;
@@ -2908,7 +3029,7 @@ impl Shell {
 
             // Skip comments (both // and #)
             if trimmed.starts_with('#') || trimmed.starts_with("//") {
-                if !auto_block.is_empty() {
+                if !auto_block.is_empty() || self.av_collect.is_some() {
                     auto_block.push('\n');
                 }
                 continue;
@@ -3046,6 +3167,16 @@ impl Shell {
             // Lines containing <<MARKER (but not in Auto code) are shell heredocs.
             // Pattern: `command <<MARKER` or `command << MARKER` or `command <<-MARKER`
             if let Some(heredoc) = Self::parse_heredoc_start(trimmed) {
+                if self.av_collect.is_some() {
+                    // PLAN-084: the `av` candidate runs ONE program per
+                    // script, so a command that must execute at this point
+                    // of the pass cannot keep its output order. Refuse it
+                    // by name below instead of silently reordering; nothing
+                    // executes while collecting.
+                    self.av_unsupported
+                        .get_or_insert_with(|| format!("`{}`", heredoc.command));
+                    continue;
+                }
                 self.flush_auto_block(&mut auto_block)?;
 
                 // Collect heredoc body lines until the marker
@@ -3198,9 +3329,19 @@ impl Shell {
         if std::env::var("ASH_DUMP_BLOCK").is_ok() {
             eprintln!("--- auto_block ---\n{}------------------", block);
         }
+        if let Some(collected) = self.av_collect.as_mut() {
+            // PLAN-084 collect mode: the `av` candidate runs the whole
+            // script as one program once the pass is done.
+            collected.push_str(block);
+            block.clear();
+            return Ok(());
+        }
         // Plan 011 (MS3-B): session_run brackets the call with begin/end_run
         // so AutoLang natives (system/exit/export) can call back into Shell.
         let result = self.session_run(block);
+        // PLAN-084: one dispatch record per AutoVM block (engine attribution).
+        let outcome = if result.is_err() { "error" } else { "ok" };
+        let entry = self.script_entry;
         if let Err(e) = result {
             eprintln!("Error: {}", e);
             // PLAN-081 T-02: latch the failure (historic bug: swallowed here,
@@ -3209,6 +3350,7 @@ impl Shell {
             self.script_had_error = true;
             self.last_exit_code = 1;
         }
+        self.trace_script_engine(ScriptEngine::AutoVm, entry, outcome);
         block.clear();
         Ok(())
     }

@@ -33,10 +33,14 @@ pub mod plugin;
 pub mod policy_file;
 pub mod prompt;
 pub mod repl_mode;
+/// PLAN-084: explicit script-engine selection (`--script-engine <autovm|av>`).
+pub mod script_engine;
 pub mod shell;
 pub mod signal;
 pub mod smart_command;
 pub mod ash_command_tool;
+// PLAN-084: the `av` candidate's script runner (reached through `Shell`).
+mod script_engine_av;
 
 /// Default `~/.ashrc` content, seeded on first start so users discover the
 /// user-defined-functions feature. Editable by the user afterwards.

@@ -80,5 +80,11 @@ notify = "7.0"
 miette = "7.0"
 thiserror = "1.0"
 
+# PLAN-084 T-02: the reference ACE executor bridge behind the `av` script
+# engine candidate (`--script-engine av`). The crate is Windows-only (it
+# compiles empty elsewhere), so the dependency is target-gated too.
+[target.'cfg(windows)'.dependencies]
+auto-lang-ace-host = { path = "../../../auto-lang/crates/auto-lang-ace-host" }
+
 [dev-dependencies]
 pretty_assertions = "1.4"
