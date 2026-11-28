@@ -6,17 +6,74 @@
 //!
 //! This module provides a RAII guard (`CtrlCGuard`) that temporarily
 //! protects ASH from Ctrl+C while allowing the child to receive it.
+//!
+//! PLAN-084 T-03: an interactive `av` run is protected the same way
+//! (`AvRunGuard`), and the Ctrl+C handler raises the run's cancel flag. The
+//! run's host callback is not interrupted by itself — the child process gets
+//! the console event on its own and exits; the executor sees the flag once
+//! the callback returns (auto-lang PLAN-1157 §5.3).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
 /// Global flag: when true, ASH ignores Ctrl+C.
 static IGNORE_CTRL_C: AtomicBool = AtomicBool::new(false);
+
+/// True while an interactive `av` run is in flight: ASH ignores Ctrl+C.
+static AV_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// The cancel flag of the `av` run in flight, if any (`null` when none).
+/// Registered only by [`AvRunGuard`], which clears it before its borrow of
+/// the flag ends.
+static CANCEL: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
+
+fn set_cancel_flag(flag: Option<&AtomicBool>) {
+    let pointer = flag.map_or(std::ptr::null_mut(), |flag| {
+        flag as *const AtomicBool as *mut AtomicBool
+    });
+    CANCEL.store(pointer, Ordering::SeqCst);
+}
+
+fn raise_cancel_flag() {
+    let flag = CANCEL.load(Ordering::SeqCst);
+    if !flag.is_null() {
+        // SAFETY: registered by `AvRunGuard::new`, which keeps the flag
+        // borrowed until its `drop` has cleared the registration.
+        unsafe { (*flag).store(true, Ordering::SeqCst) };
+    }
+}
+
+/// While alive: an interactive `av` run is in flight — ASH survives Ctrl+C,
+/// and the flag is raised by it. Unlike [`CtrlCGuard`], this holds across
+/// the guard the single-command path takes around each host callback.
+pub struct AvRunGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> AvRunGuard<'a> {
+    pub fn new(flag: &'a AtomicBool) -> Self {
+        set_cancel_flag(Some(flag));
+        AV_RUNNING.store(true, Ordering::SeqCst);
+        AvRunGuard { flag }
+    }
+
+    /// The flag the run polls.
+    pub fn flag(&self) -> &AtomicBool {
+        self.flag
+    }
+}
+
+impl Drop for AvRunGuard<'_> {
+    fn drop(&mut self) {
+        set_cancel_flag(None);
+        AV_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
 
 // ── Platform-specific implementation ────────────────────────────
 
 #[cfg(windows)]
 mod platform {
-    use super::IGNORE_CTRL_C;
+    use super::{raise_cancel_flag, AV_RUNNING, IGNORE_CTRL_C};
     use std::sync::atomic::Ordering;
 
     // Raw Windows API types
@@ -33,15 +90,17 @@ mod platform {
     const CTRL_C_EVENT: DWORD = 0;
     const CTRL_BREAK_EVENT: DWORD = 1;
 
-    /// Console handler that swallows Ctrl+C when IGNORE_CTRL_C is set.
+    /// Console handler that swallows Ctrl+C while a command or an `av` run
+    /// is in flight.
     ///
     /// Returns TRUE (handled) during command execution → ASH survives.
     /// Returns FALSE otherwise → default handler (or crossterm's) runs.
     unsafe extern "system" fn ctrl_handler(ctrl_type: DWORD) -> BOOL {
-        if IGNORE_CTRL_C.load(Ordering::SeqCst)
-            && (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT)
-        {
-            return 1; // TRUE — handled, don't terminate
+        if ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT {
+            raise_cancel_flag();
+            if IGNORE_CTRL_C.load(Ordering::SeqCst) || AV_RUNNING.load(Ordering::SeqCst) {
+                return 1; // TRUE — handled, don't terminate
+            }
         }
         0 // FALSE — let next handler decide
     }
@@ -88,10 +147,12 @@ mod platform {
     /// SIGINT handler: catches Ctrl+C during command execution.
     ///
     /// When IGNORE_CTRL_C is true, the signal is silently caught
-    /// (ASH survives). Otherwise, it restores default behavior and
-    /// re-raises so the process terminates as usual.
+    /// (ASH survives, child handles its own SIGINT). When an `av` run is in
+    /// flight, its cancel flag is raised. Otherwise, it restores default
+    /// behavior and re-raises so the process terminates as usual.
     extern "C" fn sigint_handler(_sig: i32) {
-        if IGNORE_CTRL_C.load(Ordering::SeqCst) {
+        super::raise_cancel_flag();
+        if IGNORE_CTRL_C.load(Ordering::SeqCst) || super::AV_RUNNING.load(Ordering::SeqCst) {
             // Silently catch — ASH survives, child handles its own SIGINT
         } else {
             // Not during command execution — restore default and re-raise
@@ -130,4 +191,4 @@ mod platform {
     }
 }
 
-pub use platform::{CtrlCGuard, init};
+pub use platform::{init, CtrlCGuard};

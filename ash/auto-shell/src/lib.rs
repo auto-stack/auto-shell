@@ -41,6 +41,9 @@ pub mod smart_command;
 pub mod ash_command_tool;
 // PLAN-084: the `av` candidate's script runner (reached through `Shell`).
 mod script_engine_av;
+// PLAN-084 T-03: the interactive session's carry table (program assembly is
+// here; the runner hands it to the bridge).
+pub mod script_session;
 
 /// Default `~/.ashrc` content, seeded on first start so users discover the
 /// user-defined-functions feature. Editable by the user afterwards.
