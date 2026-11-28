@@ -45,6 +45,8 @@ pub enum ScriptEntry {
     File,
     /// An interactive submission (the F2 AutoScript editor).
     Repl,
+    /// A SmartCommand body.
+    Command,
 }
 
 impl ScriptEntry {
@@ -53,6 +55,7 @@ impl ScriptEntry {
             Self::Stdin => "stdin",
             Self::File => "file",
             Self::Repl => "repl",
+            Self::Command => "command",
         }
     }
 }

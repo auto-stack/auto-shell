@@ -13,6 +13,7 @@
 
 use miette::Result;
 
+use crate::script_engine::ScriptEntry;
 use crate::shell::Shell;
 
 use super::config::SmartCommandSpec;
@@ -43,7 +44,8 @@ pub fn execute(spec: &SmartCommandSpec, args: &[String], shell: &mut Shell) -> R
     // Inject the user's positional args so $1/$2/$@/$# resolve in the body.
     shell.set_script_args(args.to_vec());
 
-    shell.execute_script_content(&body_content)
+    // PLAN-084: a command body is its own entry in the engine trace.
+    shell.execute_script_content_as(&body_content, ScriptEntry::Command)
 }
 
 #[cfg(test)]

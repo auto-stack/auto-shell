@@ -420,6 +420,127 @@ fn av_refuses_heredoc_command_lines_by_name() {
     });
 }
 
+/// Two console streams are buffered separately: all of stdout, then all of
+/// stderr. `print`/`eprint` interleaving is not preserved (spec §4).
+#[test]
+fn av_streams_are_flushed_stdout_first_then_stderr() {
+    timed("av_streams_are_flushed_stdout_first_then_stderr", || {
+        let sb = Sandbox::new();
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some("print(\"out1\")\neprint(\"err1\")\nprint(\"out2\")\n"),
+        );
+        assert_eq!(run.stdout, b"out1\nout2\n");
+        assert_eq!(run.stderr, "err1\n");
+        assert_eq!(run.code, 0);
+    });
+}
+
+/// The instruction budget is fixed by the AV executor (not by the request):
+/// exceeding it is a named resource failure before the next statement runs.
+#[test]
+fn av_instruction_budget_is_a_named_failure() {
+    timed("av_instruction_budget_is_a_named_failure", || {
+        let sb = Sandbox::new();
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some("var i = 0\nfor i < 100000000 {\n    i = i + 1\n}\nprint(\"done\")\n"),
+        );
+        assert!(run.stdout.is_empty(), "`done` must not print");
+        assert_eq!(run.code, 1);
+        assert!(
+            run.stderr.contains(
+                "resource denied (InstrSteps): execution exceeded 1000000 instruction steps"
+            ),
+            "stderr: {}",
+            run.stderr
+        );
+        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=resource/InstrSteps"]);
+    });
+}
+
+/// The dialect subset the spec documents (§6): the supported forms run, and
+/// every documented exclusion is a named diagnostic. Pinned by diagnostic
+/// code — a change on the AV side moves the support range and this spec
+/// together.
+#[test]
+fn av_dialect_subset_and_its_named_exclusions() {
+    timed("av_dialect_subset_and_its_named_exclusions", || {
+        let sb = Sandbox::new();
+        let supported = "fn label(n int) Str {\n    if n >= 2 && n < 10 { return \"mid\" }\n    \
+                         return \"edge\"\n}\nvar total = 0\nvar i = 0\nfor i < 4 {\n    \
+                         total = total + i\n    i = i + 1\n}\nvar name = label(total)\n\
+                         print(name)\nprint(name.len())\n";
+        let run = ash(&sb, &["--script-engine", "av", "-s"], Some(supported));
+        assert_eq!(run.stdout, b"mid\n3\n");
+        assert!(run.stderr.is_empty(), "stderr: {}", run.stderr);
+        assert_eq!(run.code, 0);
+
+        // (script, diagnostic code, a fragment of the message)
+        for (script, code, fragment) in [
+            (
+                "fn add(n, m) {\n    n + m\n}\nprint(add(1, 2))\n",
+                "text/source.unsupported",
+                "function return type annotation",
+            ),
+            (
+                "print(\"first\")\nfn hi() int { return 1 }\nprint(hi())\n",
+                "text/source.entry-order",
+                "declarations must precede the script statement sequence",
+            ),
+            (
+                "fn echo(name Str) Str { return name }\nprint(echo(\"x\"))\n",
+                "verify/verify.ownership-required",
+                "borrowed parameter",
+            ),
+            (
+                "var i = 0\nwhile i < 3 {\n    i = i + 1\n}\nprint(i)\n",
+                "text/source.unsupported",
+                "`while` is not part of this source profile",
+            ),
+            (
+                "for x in 0..2 {\n    print(x)\n}\n",
+                "text/source.syntax",
+                "found `in`",
+            ),
+            (
+                "var xs = [1, 2]\nprint(xs.len())\n",
+                "text/source.syntax",
+                "found `[`",
+            ),
+            (
+                "print(7.5)\n",
+                "text/source.unsupported",
+                "float numeric literal",
+            ),
+            (
+                "var p = \"a b\".split(\" \")\n",
+                "bind/source.undefined",
+                "no builtin method `split`",
+            ),
+        ] {
+            let refused = ash(&sb, &["--script-engine", "av", "-s"], Some(script));
+            assert!(refused.stdout.is_empty(), "{script:?}");
+            assert_eq!(refused.code, 1, "{script:?}");
+            // stderr names the diagnostic; the trace carries `<stage>/<code>`.
+            let name = code.rsplit('/').next().unwrap();
+            assert!(
+                refused.stderr.contains(&format!("diagnostic `{name}`")),
+                "{script:?}: stderr: {}",
+                refused.stderr
+            );
+            assert!(refused.stderr.contains(fragment), "{script:?}: stderr: {}", refused.stderr);
+            assert_eq!(
+                sb.trace().last().map(String::as_str),
+                Some(format!("engine=av entry=stdin outcome={code}").as_str()),
+                "{script:?}"
+            );
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Zero fallback — the selected engine reports, nothing else runs
 // ---------------------------------------------------------------------------
