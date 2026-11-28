@@ -1,20 +1,20 @@
 //! PLAN-084 T-02: the explicit script-engine candidate (`--script-engine av`)
 //! driven through the real `ash` binary (auto-built by cargo).
 //!
-//! Scope of this file — the part of T-02 that does not depend on the
-//! host-callback lane (the Plan's §8.4 names the gaps):
+//! Scope of this file:
 //!   * the switch itself: global, validated, never implicit;
 //!   * V-05 control: plain `ash -c` pipelines are byte-identical with the
 //!     flag on and off, and dispatch no script engine at all;
 //!   * the `av` path runs a callback-free script from both script entries;
+//!   * V-01 / V-02: the shell host callbacks (`system`, `shell_query`,
+//!     `shell_run`, `export`, `exit`) reach the same `Shell` the default
+//!     engine's callbacks reach — text capture, pipeline records, permission
+//!     refusals and the script's own exit code;
 //!   * a script the `av` path cannot serve is refused BEFORE anything runs,
 //!     with a stderr diagnostic and a non-zero exit — and neither the AutoVM
 //!     nor the system shell runs it instead. `ASH_ENGINE_TRACE` is the
 //!     oracle for engine attribution; the same script on the default engine
 //!     is the control that shows the oracle can tell the two apart.
-//!
-//! NOT claimed here: V-01 / V-02 (text capture, pipeline records) need the
-//! host-callback lane.
 
 use std::fs;
 use std::path::PathBuf;
@@ -327,8 +327,8 @@ fn av_runs_a_callback_free_script_from_stdin_and_file() {
     });
 }
 
-/// The support range the T-01 probe measured: `eprint` lands on stderr, and
-/// the dialect outside the console profile is a named diagnostic.
+/// `eprint` lands on stderr, and a construct outside the lane's source profile
+/// is a named diagnostic that names its line.
 #[test]
 fn av_diagnostics_name_the_unsupported_construct_and_its_line() {
     timed("av_diagnostics_name_the_unsupported_construct_and_its_line", || {
@@ -339,22 +339,23 @@ fn av_diagnostics_name_the_unsupported_construct_and_its_line() {
         assert_eq!(eprint.stderr, "warn\n");
         assert_eq!(eprint.code, 0);
 
-        // A construct outside the profile: compile-time diagnostic, line 2
-        // (line 1 is a leading comment the pass keeps as a blank line).
-        let float = ash(
+        // A construct outside the profile: compile-time diagnostic naming the
+        // construct's own line (line 1 is a leading comment the pass keeps as
+        // a blank line, so it agrees with the original).
+        let unsupported = ash(
             &sb,
             &["--script-engine", "av", "-s"],
-            Some("// leading comment\nvar x = 7.5\nprint(x)\n"),
+            Some("// leading comment\nvar i = 0\nwhile i < 3 {\n    i = i + 1\n}\nprint(i)\n"),
         );
-        assert!(float.stdout.is_empty(), "nothing runs");
-        assert_eq!(float.code, 1);
+        assert!(unsupported.stdout.is_empty(), "nothing runs");
+        assert_eq!(unsupported.code, 1);
         assert!(
-            float.stderr.contains(
+            unsupported.stderr.contains(
                 "Error: script engine 'av': text diagnostic `source.unsupported` \
-                 (line 2 of the rewritten program): suffixed/radix/float numeric literal `7.5`"
+                 (line 3 of the rewritten program): `while` is not part of this source profile"
             ),
             "stderr: {}",
-            float.stderr
+            unsupported.stderr
         );
 
         // A runtime trap stops the program before the next statement.
@@ -452,7 +453,7 @@ fn av_instruction_budget_is_a_named_failure() {
         assert_eq!(run.code, 1);
         assert!(
             run.stderr.contains(
-                "resource denied (InstrSteps): execution exceeded 1000000 instruction steps"
+                "resource denied (InstrSteps): scheduler multiplex exceeded the fuel budget"
             ),
             "stderr: {}",
             run.stderr
@@ -461,86 +462,91 @@ fn av_instruction_budget_is_a_named_failure() {
     });
 }
 
-/// The dialect subset the spec documents (§6): the supported forms run, and
-/// every documented exclusion (closures and try/catch included — PLAN-984's
-/// acceptance list names them) is a named diagnostic. Pinned by diagnostic
+/// The dialect the spec documents (§6) on the candidate's lane, the ordinary
+/// Auto source lane behind `run_shell_script`: the supported forms run, and
+/// every documented exclusion is a named diagnostic. Pinned by diagnostic
 /// code — a change on the AV side moves the support range and this spec
-/// together.
+/// together. (The first cut of this case pinned the narrower console lane;
+/// it moved when the host-callback lane landed, auto-lang PLAN-1150.)
 #[test]
 fn av_dialect_subset_and_its_named_exclusions() {
     timed("av_dialect_subset_and_its_named_exclusions", || {
         let sb = Sandbox::new();
-        let supported = "fn label(n int) Str {\n    if n >= 2 && n < 10 { return \"mid\" }\n    \
-                         return \"edge\"\n}\nvar total = 0\nvar i = 0\nfor i < 4 {\n    \
-                         total = total + i\n    i = i + 1\n}\nvar name = label(total)\n\
-                         print(name)\nprint(name.len())\n";
+        let supported = "fn add(n, m) {\n    n + m\n}\nfn label(n int) Str {\n    if n >= 2 && n < 10 { return \"mid\" }\n    \
+                         return \"edge\"\n}\nvar f = fn(x int) int { return x + 1 }\nvar name = \"ash\"\nvar xs = [1, 2]\n\
+                         var total = 0\nfor x in 0..2 {\n    total = total + xs[x]\n}\nprint(add(total, total))\n\
+                         print(f(41))\nprint(label(total))\nprint(f\"hi ${name}\")\nprint(7.5)\nprint(\"a b\".split(\" \")[1])\n\
+                         print(\"中文😀\")\n";
         let run = ash(&sb, &["--script-engine", "av", "-s"], Some(supported));
-        assert_eq!(run.stdout, b"mid\n3\n");
+        assert_eq!(run.stdout, "6\n42\nmid\nhi ash\n7.5\nb\n中文😀\n".as_bytes());
         assert!(run.stderr.is_empty(), "stderr: {}", run.stderr);
         assert_eq!(run.code, 0);
 
         // (script, diagnostic code, a fragment of the message)
         for (script, code, fragment) in [
             (
-                "fn add(n, m) {\n    n + m\n}\nprint(add(1, 2))\n",
-                "text/source.unsupported",
-                "function return type annotation",
-            ),
-            (
-                "print(\"first\")\nfn hi() int { return 1 }\nprint(hi())\n",
-                "text/source.entry-order",
-                "declarations must precede the script statement sequence",
-            ),
-            (
-                "fn echo(name Str) Str { return name }\nprint(echo(\"x\"))\n",
-                "verify/verify.ownership-required",
-                "borrowed parameter",
-            ),
-            (
                 "var i = 0\nwhile i < 3 {\n    i = i + 1\n}\nprint(i)\n",
                 "text/source.unsupported",
                 "`while` is not part of this source profile",
             ),
             (
-                "for x in 0..2 {\n    print(x)\n}\n",
-                "text/source.syntax",
-                "found `in`",
-            ),
-            (
-                "var xs = [1, 2]\nprint(xs.len())\n",
-                "text/source.syntax",
-                "found `[`",
-            ),
-            (
-                "print(7.5)\n",
-                "text/source.unsupported",
-                "float numeric literal",
-            ),
-            (
-                "var p = \"a b\".split(\" \")\n",
-                "bind/source.undefined",
-                "no builtin method `split`",
-            ),
-            // PLAN-984/SHELL's acceptance list names closures and
-            // try/catch: neither is in the profile.
-            (
-                "var f = fn(x int) int { return x * 2 }\nprint(f(21))\n",
+                "var f = fn(x) { return x * 2 }\nprint(f(21))\n",
                 "text/source.syntax",
                 "found `fn`",
             ),
             (
+                "for x in [1, 2] {\n    print(x)\n}\n",
+                "bind/source.iterate-scrutinee",
+                "`for` requires a Range, List, or Iter<T>",
+            ),
+            (
+                "print(\"12\".to_uint())\n",
+                "bind/source.legacy-to-uint",
+                "use `.parse_u64()`",
+            ),
+            (
+                "print(\"a\" + 1)\n",
+                "verify/source.type-mismatch",
+                "expected i32, found str",
+            ),
+            (
+                "let a = 1\na = 2\nprint(a)\n",
+                "verify/verify.immutable-write",
+                "is immutable and cannot be assigned",
+            ),
+            (
+                "var s = \"abc\"\nprint(s[1])\n",
+                "bind/source.index-base",
+                "indexing requires a List receiver",
+            ),
+            // A record list is a dynamic value: it reaches `print` through a
+            // text join, and has no `.len()` of its own.
+            (
+                "var rows = > ls\nprint(rows)\n",
+                "bind/source.console-argument",
+                "console argument must be int, bool, str, Str or char",
+            ),
+            (
+                "var rows = > ls\nprint(rows.len())\n",
+                "bind/source.undefined",
+                "no builtin method `len` on receiver type Dyn",
+            ),
+            // PLAN-984/SHELL's acceptance list names try/catch: it compiles
+            // and runs, but a language trap is not caught.
+            (
                 "try {\n    print(1 / 0)\n} catch (e) {\n    print(\"caught\")\n}\n",
-                "text/source.syntax",
-                "found `try`",
+                "run/av.trap/DivByZero",
+                "language trap: DivByZero",
             ),
         ] {
             let refused = ash(&sb, &["--script-engine", "av", "-s"], Some(script));
             assert!(refused.stdout.is_empty(), "{script:?}");
             assert_eq!(refused.code, 1, "{script:?}");
-            // stderr names the diagnostic; the trace carries `<stage>/<code>`.
-            let name = code.rsplit('/').next().unwrap();
+            // stderr names the diagnostic; the trace carries `<stage>/<code>`
+            // (the code itself may contain a slash, as a trap's does).
+            let (_stage, code_name) = code.split_once('/').unwrap();
             assert!(
-                refused.stderr.contains(&format!("diagnostic `{name}`")),
+                refused.stderr.contains(&format!("diagnostic `{code_name}`")),
                 "{script:?}: stderr: {}",
                 refused.stderr
             );
@@ -555,81 +561,153 @@ fn av_dialect_subset_and_its_named_exclusions() {
 }
 
 // ---------------------------------------------------------------------------
-// Zero fallback — the selected engine reports, nothing else runs
+// Shell host callbacks on the `av` path — V-01 / V-02
 // ---------------------------------------------------------------------------
 
-/// A shell host callback has no lane on the `av` path today: the script is
-/// refused before ANY statement runs. The same script on the default engine
-/// prints — the control that proves the refusal is not "nothing to run".
+/// V-01: the pilot script runs on the `av` path from both real entries. Its
+/// `>` capture reads two record fields and its `system()` captures text, the
+/// same source the default engine runs (the control lives in
+/// `v05_default_engine_still_runs_the_pilot_script`).
 #[test]
-fn av_bridge_native_is_refused_before_running_and_never_falls_back() {
-    timed("av_bridge_native_is_refused_before_running_and_never_falls_back", || {
-        let sb = Sandbox::new();
-        let script = "print(\"before\")\nvar marker = system(\"echo marker\")\nprint(marker)\n";
-
-        let refused = ash(&sb, &["--script-engine", "av", "-s"], Some(script));
-        assert!(refused.stdout.is_empty(), "not even `before` prints");
-        assert_eq!(refused.code, 1);
-        assert!(
-            refused.stderr.contains(
-                "bind diagnostic `source.undefined` (line 2 of the rewritten program): \
-                 no function named `system` in this module — `system` is a shell host callback"
-            ),
-            "stderr: {}",
-            refused.stderr
-        );
-        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=bind/source.undefined"]);
-
-        // Control: the default engine runs the whole script.
-        let control = ash(&sb, &["-s"], Some(script));
-        assert_eq!(control.stdout, b"before\nmarker\n");
-        assert_eq!(control.code, 0);
-        assert_eq!(sb.trace()[1..], vec!["engine=autovm entry=stdin outcome=ok"]);
-    });
-}
-
-/// The `>` forms are rewritten into host callbacks by the shared
-/// preprocessing pass: on the `av` path they are refused the same way, so a
-/// `> cmd` line never reaches the shell command path behind the engine's back.
-#[test]
-fn av_gt_forms_never_reach_the_shell_command_path() {
-    timed("av_gt_forms_never_reach_the_shell_command_path", || {
-        let sb = Sandbox::new();
-        let run = ash(&sb, &["--script-engine", "av", "-s"], Some("> echo hi\nprint(\"after\")\n"));
-        assert!(run.stdout.is_empty(), "no `hi`, no `after`");
-        assert_eq!(run.code, 1);
-        assert!(
-            run.stderr.contains("no function named `shell_run` in this module"),
-            "stderr: {}",
-            run.stderr
-        );
-        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=bind/source.undefined"]);
-    });
-}
-
-/// The pilot script itself on the `av` path: fail closed. No `ls` table, no
-/// `marker`, a non-zero exit and exactly one `engine=av` dispatch — V-01's
-/// callbacks are not available yet (ACE-CB-1, ACE-REC-1), and nothing else
-/// runs the script in their place. Replaced by V-01 proper once they are.
-#[test]
-fn av_pilot_script_fails_closed_with_a_single_dispatch() {
-    timed("av_pilot_script_fails_closed_with_a_single_dispatch", || {
+fn v01_pilot_script_runs_on_av_from_stdin_and_file() {
+    timed("v01_pilot_script_runs_on_av_from_stdin_and_file", || {
         let sb = Sandbox::new();
         let stdin = ash(&sb, &["--script-engine", "av", "-s"], Some(PILOT_SCRIPT));
-        assert!(stdin.stdout.is_empty(), "stdout: {:?}", stdin.stdout);
-        assert_eq!(stdin.code, 1);
-        assert!(stdin.stderr.starts_with("Error: script engine 'av': "), "{}", stdin.stderr);
+        assert_eq!(stdin.stdout, b"a.txt:b.txt\nmarker\n", "stderr: {}", stdin.stderr);
+        assert!(stdin.stderr.is_empty(), "{}", stdin.stderr);
+        assert_eq!(stdin.code, 0);
 
         let script = sb.script("pilot.ash", PILOT_SCRIPT);
         let file = ash(&sb, &["--script-engine", "av", script.to_str().unwrap()], None);
-        assert!(file.stdout.is_empty(), "stdout: {:?}", file.stdout);
-        assert_eq!(file.code, 1);
+        assert_eq!(file.stdout, b"a.txt:b.txt\nmarker\n", "stderr: {}", file.stderr);
+        assert!(file.stderr.is_empty(), "{}", file.stderr);
+        assert_eq!(file.code, 0);
 
         assert_eq!(
             sb.trace(),
             vec![
-                "engine=av entry=stdin outcome=text/source.syntax",
-                "engine=av entry=file outcome=text/source.syntax",
+                "engine=av entry=stdin outcome=ok",
+                "engine=av entry=file outcome=ok",
+            ]
+        );
+    });
+}
+
+/// A `> cmd` line becomes `shell_run`: the command's output reaches the
+/// console in program order, and the run reports success.
+#[test]
+fn av_gt_line_output_reaches_the_console_in_program_order() {
+    timed("av_gt_line_output_reaches_the_console_in_program_order", || {
+        let sb = Sandbox::new();
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some("print(\"before\")\n> echo hi\nprint(\"after\")\n"),
+        );
+        assert_eq!(run.stdout, b"before\nhi\nafter\n", "stderr: {}", run.stderr);
+        assert!(run.stderr.is_empty(), "{}", run.stderr);
+        assert_eq!(run.code, 0);
+        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=ok"]);
+    });
+}
+
+/// `exit(code)` ends the script on the `av` path with that exit code, the
+/// same request the default engine's `exit()` makes.
+#[test]
+fn av_exit_code_is_the_scripts_own_request() {
+    timed("av_exit_code_is_the_scripts_own_request", || {
+        let sb = Sandbox::new();
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some("print(\"before\")\nexit(3)\nprint(\"after\")\n"),
+        );
+        assert_eq!(run.stdout, b"before\n", "stderr: {}", run.stderr);
+        assert!(run.stderr.is_empty(), "{}", run.stderr);
+        assert_eq!(run.code, 3);
+        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=exit/3"]);
+    });
+}
+
+/// V-02: a permission refusal, an empty query and an execution error are
+/// told apart on the `av` path — and none of them makes another engine run
+/// the script.
+#[test]
+fn v02_permission_empty_query_and_errors_are_told_apart_without_fallback() {
+    timed("v02_permission_empty_query_and_errors_are_told_apart_without_fallback", || {
+        let sb = Sandbox::new();
+
+        // Permission: under --read-only the shell's policy refuses the write
+        // before anything is created, and the refusal is the script's own
+        // diagnostic with a non-zero exit; nothing after it runs.
+        let denied = ash(
+            &sb,
+            &["--read-only", "--script-engine", "av", "-s"],
+            Some("var out = system(\"touch marker.txt\")\nprint(\"unreachable\")\n"),
+        );
+        assert!(!sb.cwd.join("marker.txt").exists(), "the marker file must not exist");
+        assert!(denied.stdout.is_empty(), "nothing after the refused call runs");
+        assert_eq!(denied.code, 1);
+        assert!(
+            denied.stderr.starts_with(
+                "Error: script engine 'av': run diagnostic `av.error` \
+                 (line 1 of the rewritten program): shell.denied: \
+                 security: write command 'touch' blocked by --read-only"
+            ),
+            "stderr: {}",
+            denied.stderr
+        );
+
+        // Control: the default engine prints the same refusal and carries on
+        // with empty output (its existing behaviour, unchanged here). The
+        // two engines are told apart by the exit code and what runs.
+        let control = ash(
+            &sb,
+            &["--read-only", "-s"],
+            Some("var out = system(\"touch marker.txt\")\nprint(\"unreachable\")\n"),
+        );
+        assert!(!sb.cwd.join("marker.txt").exists());
+        assert_eq!(control.stdout, b"unreachable\n");
+        assert_eq!(control.code, 0);
+
+        // Host failure: a command the shell cannot run ends the script the
+        // same way, with the host's own text.
+        let failed = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some("var out = system(\"nosuchcmd_zz\")\nprint(\"unreachable\")\n"),
+        );
+        assert!(failed.stdout.is_empty(), "nothing after the failed call runs");
+        assert_eq!(failed.code, 1);
+        assert!(failed.stderr.contains("shell.failed"), "stderr: {}", failed.stderr);
+
+        // A legitimate empty query is a success and the script goes on.
+        let empty = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some("var rows = > ls | grep zzz_no_match\nprint(\"ok\")\n"),
+        );
+        assert_eq!(empty.stdout, b"ok\n", "stderr: {}", empty.stderr);
+        assert!(empty.stderr.is_empty(), "{}", empty.stderr);
+        assert_eq!(empty.code, 0);
+
+        // A source error is a diagnostic with a non-zero exit; nothing runs.
+        let error = ash(&sb, &["--script-engine", "av", "-s"], Some("print(nosuchfn(1))\n"));
+        assert!(error.stdout.is_empty());
+        assert_eq!(error.code, 1);
+        assert!(error.stderr.contains("nosuchfn"), "stderr: {}", error.stderr);
+
+        // Five dispatch records: four candidate scripts and the one control.
+        // Every candidate script went to `av` and to nothing else.
+        let trace = sb.trace();
+        assert_eq!(
+            trace,
+            vec![
+                "engine=av entry=stdin outcome=run/av.error",
+                "engine=autovm entry=stdin outcome=ok",
+                "engine=av entry=stdin outcome=run/av.error",
+                "engine=av entry=stdin outcome=ok",
+                "engine=av entry=stdin outcome=bind/source.undefined",
             ]
         );
     });

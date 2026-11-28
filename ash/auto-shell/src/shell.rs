@@ -150,6 +150,14 @@ pub trait OutputHook: Send {
     fn emit(&self, output: &str);
 }
 
+/// Why an `av` capture did not produce output (PLAN-084).
+pub(crate) enum AvCaptureError {
+    /// The security policy refused the command; the shell's own reason.
+    Denied(String),
+    /// The command failed for any other reason.
+    Failed(miette::Report),
+}
+
 pub struct Shell {
     current_dir: PathBuf,
     vars: ShellVars,
@@ -733,6 +741,16 @@ impl Shell {
         self.trace_script_engine(ScriptEngine::Av, entry, code);
         self.script_had_error = true;
         self.last_exit_code = 1;
+    }
+
+    /// PLAN-084: the `av` candidate ran a script that called `exit(code)` —
+    /// record the dispatch and latch the request through the same host flag
+    /// the default engine's `exit()` sets, so the CLI exits with `code`
+    /// whichever engine ran the script.
+    pub(crate) fn av_script_exit(&mut self, entry: ScriptEntry, code: i32) {
+        self.host.request_exit(code);
+        self.last_exit_code = code;
+        self.trace_script_engine(ScriptEngine::Av, entry, &format!("exit/{code}"));
     }
 
     /// Plan 008: Classify whether a command name will resolve to an external
@@ -1340,6 +1358,46 @@ impl Shell {
         let result = self.execute(&interpolated);
         self.bash_compat = was_compat;
         result
+    }
+
+    /// PLAN-084: capture for the `av` candidate. Same rendering and argument
+    /// interpolation as [`Self::execute_capture`], but a policy denial comes
+    /// back as [`AvCaptureError::Denied`] with the shell's own reason instead
+    /// of being printed here and treated as empty output: on the candidate a
+    /// refused command ends the script with a non-zero exit and one
+    /// diagnostic line, printed by the script path (PLAN-084 V-02).
+    pub(crate) fn execute_capture_for_av(
+        &mut self,
+        input: &str,
+    ) -> Result<Option<String>, AvCaptureError> {
+        let was_compat = self.bash_compat;
+        self.bash_compat = true;
+        self.suppress_denial_print = true;
+        self.last_denial = None;
+        let interpolated = self.interpolate_auto_vars(input);
+        let result = self.execute(&interpolated);
+        self.suppress_denial_print = false;
+        self.bash_compat = was_compat;
+        if let Some(reason) = self.last_denial.take() {
+            return Err(AvCaptureError::Denied(reason));
+        }
+        result.map_err(AvCaptureError::Failed)
+    }
+
+    /// PLAN-084: [`Self::execute_query`] with the denial surfacing of
+    /// [`Self::execute_capture_for_av`].
+    pub(crate) fn execute_query_for_av(
+        &mut self,
+        input: &str,
+    ) -> Result<auto_val::Value, AvCaptureError> {
+        self.suppress_denial_print = true;
+        self.last_denial = None;
+        let result = self.execute_query(input);
+        self.suppress_denial_print = false;
+        if let Some(reason) = self.last_denial.take() {
+            return Err(AvCaptureError::Denied(reason));
+        }
+        result.map_err(AvCaptureError::Failed)
     }
 
     /// PLAN-082: Execute a `>` query pipeline and return its **final-stage

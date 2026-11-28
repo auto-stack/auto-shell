@@ -117,6 +117,15 @@ impl ShellHostImpl {
         s.exit_requested = false;
         s.exit_code = 0;
     }
+
+    /// PLAN-084: the `av` candidate reports the script's own `exit(code)`
+    /// here — the same latch the AutoVM `exit()` native sets through the
+    /// bridge, so the CLI's exit follows one request either way.
+    pub fn request_exit(&self, code: i32) {
+        let mut s = self.state.lock().unwrap();
+        s.exit_requested = true;
+        s.exit_code = code;
+    }
 }
 
 /// The Send+Sync bridge stored on the VM. Forwards to the shared state.
