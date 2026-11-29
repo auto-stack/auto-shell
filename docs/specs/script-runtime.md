@@ -41,6 +41,8 @@
 | `Diagnostic`、`Denied`、`ResourceDenied`、其余 `HostFailure` | console 字节照常写出；stderr 追加一行 `Error: script engine 'av': <stage> diagnostic `<code>` (line N of the rewritten program): <message>` | 1 |
 | `Cancelled` | CLI 入口（`-s`、文件）不可达：ash 不传取消标志（按代码路径，这一臂不锁存失败、退出码会是 0）。交互会话里可达：没有失败诊断，提示符处打印一行 `  已取消`，后面是 REPL 既有的红色耗时 ✗ 状态标记，不锁存失败 | CLI 不可达；交互 130（这次提交的状态码） |
 
+- 上表是一次派发自己的结局。回调里再进一次脚本引擎的派发（`system("source lib.ash")`，或 `.\` 前缀的现有文件被当脚本读）不属于本次运行：车道以 `denied host.reentry` 拒绝（reentrant shell host call），那一行诊断写到 stderr，外层脚本继续，`system_status()` 读到 1，CLI 因脚本级错误锁存退出 1，追踪多一条 `entry=repl` 记录（§5、§6）。
+
 - 两个流分别缓冲，先写全部 stdout 再写全部 stderr，`print` 与 `eprint` 的交错顺序不保留。
 - 诊断里的行号从用户的文本起算：脚本是改写后的程序，交互提交是改写后的提交本身（会话加在前面的块声明与读回、加在后面的保存不计）。落在文本末尾的诊断——括号、字符串或块没闭合——记在文本的最后一行，交互会话里也一样：没闭合的构造会把保存尾巴吞进去，所以 `text` 阶段落到保存尾巴上的诊断也算文本的（尾巴是生成的，自己不会坏）。
 - 空脚本或仅含注释的脚本：无输出，退出码 0。
@@ -55,7 +57,7 @@
 engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 ```
 
-`outcome` 为 `ok`、`error`、`empty`、`unsupported/heredoc`、`exit/<code>`、`cancelled`（交互式 `av` 的运行被 Ctrl+C 取消：没有失败诊断，也不锁存），或失败的 `<stage>/<code>`（如 `bind/source.undefined`、`run/av.trap/DivByZero`、`resource/InstrSteps`）。未设置时不记录任何内容。它是引擎归属与零回退的判据。交互式 `av` 的每条记录都是 `engine=av entry=repl`；只有空白或注释的提交记 `empty`、不运行（经代码路径，未单独实测）。
+`outcome` 为 `ok`、`error`、`empty`、`unsupported/heredoc`、`exit/<code>`、`cancelled`（交互式 `av` 的运行被 Ctrl+C 取消：没有失败诊断，也不锁存），或失败的 `<stage>/<code>`（如 `bind/source.undefined`、`run/av.trap/DivByZero`、`resource/InstrSteps`）。未设置时不记录任何内容。它是引擎归属与零回退的判据。交互式 `av` 的每条记录都是 `engine=av entry=repl`；只有空白或注释的提交记 `empty`、不运行（经代码路径，未单独实测）。回调里嵌套的一次派发也记一行（`entry=repl`、`outcome=denied/host.reentry`），按它的入口算，不是外层入口的记录（§4、§6）。
 
 ## 6. 宿主回调与值
 
@@ -72,10 +74,11 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 
 权限与失败：
 
-- 策略拒绝（如 `--read-only` 下的写命令）：Shell 的策略检查在派发前拦下命令，不产生副作用。在 `av` 上拒绝作为宿主的拒绝交回，脚本以 `run/av.error` 的诊断结束（`shell.denied: ` 加 Shell 自己的原因），CLI 退出 1，其后的语句不执行。拒绝有两个来源，结局相同：命令名一级的（`touch`、`cp` 这类）与路径一级的（`--read-only` 下的重定向目标、`--sandbox` 外的读写、`--writable` 根之外）。默认引擎下同一命令打印同一行拒绝后按空输出继续、退出 0；这是既有行为，本规范不改，用例里留有对照。
-- 宿主失败的第一种：命令在 Shell 的执行链上一个进程都没能起来——程序不存在。判据是 runner 的类型化报告（`io::ErrorKind::NotFound`；平台回退也没能让命令跑起来时交回的就是这个报告），不是错误文本，所以裸名与带路径的写法、以及重定向后面的同一程序一致：结束脚本，CLI 退出 1，诊断带 Shell 的原文——裸名是 `program not found`（Rust 自己的固定文本），带路径的写法（`.\nosuch.exe`、`sub\x.exe`）是操作系统的文本（`os error 2`/`3`，随系统语言）。经 `&&`/`||` 链的同一程序一并如此。程序只在当前目录、用裸名调用时也报这个：Rust 的搜索与 PowerShell 都不在 cwd 里找程序，命令确实没跑。
+- 策略拒绝（如 `--read-only` 下的写命令）：Shell 的策略检查在派发前拦下命令，不产生副作用。在 `av` 上拒绝作为宿主的拒绝交回，脚本以 `run/av.error` 的诊断结束（`shell.denied: ` 加 Shell 自己的原因），CLI 退出 1，其后的语句不执行。拒绝有两个来源，结局相同：命令名一级的（`touch`、`cp` 这类）与路径一级的（`--read-only` 下的重定向目标、`--sandbox` 外的读写、`--writable` 根之外）。路径一级的检查覆盖 Shell 自己打开的重定向文件——内建、注册命令与外部命令都一样（`echo x > f` 与 `cmd /c echo x > f` 同样被拒）。默认引擎下，命令名一级的拒绝打印同一行后按空输出继续、退出 0；路径一级的拒绝是静默的（没有诊断行，`system_status()` 读到 1，脚本继续，什么也不写）——都是既有行为，本规范不改，V-02 留有命令名一级的对照。
+- 宿主失败的第一种：命令在 Shell 的执行链上一个进程都没能起来——程序不存在。判据是 runner 的类型化报告（`io::ErrorKind::NotFound`；平台回退也没能让命令跑起来时交回的就是这个报告），不是错误文本，所以裸名与带路径的写法、以及重定向后面的同一程序一致：结束脚本，CLI 退出 1，诊断带 Shell 的原文——裸名是 `program not found`（Rust 自己的固定文本），带路径的写法（`.\nosuch.exe`、`sub\x.exe`）是操作系统的文本（`os error 2`/`3`，随系统语言）。经 `&&`/`||` 链的同一程序一并如此。程序只在当前目录、用裸名调用时也报这个：Rust 的搜索与 PowerShell 都不在 cwd 里找程序，命令确实没跑。重定向的目标文件在命令启动之前就由 Shell 创建或截断（与 bash 相同）：程序不存在时宿主失败，目标已被截成空文件（`av_command_that_cannot_run…` 断言）。
 - 同一命令的另两种执行形态不是宿主失败：`pipeline` 的段与后台任务在直接启动找不到程序时沿平台回退交给 PowerShell/CMD。回退起来的是解释器，不是命令本身，ash 不等它的退出码，所以按结果交回——脚本继续，`system_status()` 读到 0（回退器的报错写在 stderr）。`dir` 这类只有平台 Shell 认识的命令正靠这条回退可用（单条命令如此，pipeline 里也如此）。
 - 宿主失败的第二种（会话）：`state_load`/`state_load_*` 读一个没有保存过的键，是 auto-lang 桥的宿主失败（`shell.failed: nothing saved under …`），与程序是否存在无关。
+- 回调里再进一次脚本引擎不是宿主失败，也不结束外层脚本：`system("source lib.ash")`、`system(".\lib.ash")`（以及 `.\` 前缀的现有非程序文件——它被当脚本读）让嵌套的一次派发被车道以 `denied host.reentry` 拒绝，诊断一行写到 stderr，外层脚本继续，`system_status()` 读到 1，CLI 因脚本级错误锁存退出 1（§4、§5）。默认引擎在同一形状上会挂住（§10 路由，既有）。
 - `system`/`shell_run` 收到一行 Shell 解析不了的命令（未闭合的引号、`cat <`）：是结果，脚本继续（实测 `system_status()` 读到 0）。它既不是宿主失败，也不是程序不存在。
 - 命令跑了但失败了不是宿主失败，内建与外部命令一样（`findstr` 无匹配退出 1、`cat` 找不到文件、`ls` 的未知选项）：`system()` 交回（外部命令为空串），脚本继续，`system_status()` 读到那个码（内建失败是 1），CLI 退出码不受影响。候选的捕获下，跑了的外部命令不会再经 PowerShell 或 CMD 重跑——命令的效果只发生一次；程序不存在时仍沿 Shell 的解析链经 PowerShell 试一次。默认引擎上同样继续，只是外部命令失败后还会经 PowerShell 再跑一遍（既有行为，本计划不改）。
 
@@ -124,7 +127,7 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 | 错误与退出 | 已实测 | §4 |
 | 观察面 | 已实测 | §5 |
 | 方言 | 子集 | 见下方「`av` 当前的方言」 |
-| Shell 宿主回调 | 已实测 | §6。六个回调都经 Shell 执行（`export`、`system_status()` 各有用例）；策略拒绝（命令名与路径两级）与宿主失败结束脚本（`av_path_level_refusal…`、`av_command_that_cannot_run…`）；命令非零退出是结果；pipeline 的段与后台任务经平台回退、按结果交回（探针，无用例） |
+| Shell 宿主回调 | 已实测 | §6。六个回调都经 Shell 执行（`export`、`system_status()` 各有用例）；策略拒绝（命令名与路径两级，路径一级含外部命令的重定向）与宿主失败结束脚本（`av_path_level_refusal…`、`av_command_that_cannot_run…`、会话 `a_path_level_refusal_ends_a_session_submission`）；命令非零退出是结果；pipeline 的段与后台任务经平台回退、按结果交回（探针，无用例）；回调里 `source` 的嵌套派发被拒、外层继续（探针，无用例） |
 | 结构化值 | 已实测，有边界 | §6。记录可按下标与字段名读；动态值上的限制如上 |
 | 会话 | 已实测（Windows x64），有边界 | §6「会话携带」。跨提交携带文本、`int`、`bool`、`float`、记录、顶层函数与 `type` 声明，后到的 `type`（`fn` 之后、`pub` 修饰的也在内）可用（`v03_…`，十五次提交）；大括号在下一行（含中间隔一行注释）与跨行的声明头也按整段声明携带（`a_declaration_body_on_the_next_line…`）；失败的、`exit` 的、不可携带的、取消的提交不改变会话（`v03_…`、`v04_…`）；没闭合的构造在文本最后一行诊断（`v03_…`）；新进程不继承。边界如 §6 所列 |
 | 取消 | 已实测（Windows x64） | §6「取消」。Ctrl+C（也在 2 秒之后）结束在途的运行：子进程被回收、取消点之后的宿主调用不发生、提示符回来、会话继续可用（`v04_…`）。回调在途时不被打断是 auto-lang PLAN-1157 的实测，本仓按代码路径（用例里 `ping` 立刻退出） |
