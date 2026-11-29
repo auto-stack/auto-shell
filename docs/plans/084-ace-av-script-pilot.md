@@ -118,6 +118,7 @@ touched_goals: []
   - **2026-11-29 完成**（代码尖端 `8b68213`，其后只有文档提交）：全部用例在当前尖端重放——`ace_script` 14 例、`ace_repl` 3 例全绿，`-p ash` 175 例全绿，`-p auto-shell` 819 过 1 红（既有的 `test_auto_expression_execution`）；五个受控变异各让恰好一条对应用例变红；验证命令、平台、两仓提交身份与 PLAN-984/SHELL 的逐项证据见 §8.12 与 §8.9。兑现 AC-04。
 - [ ] T-05 独立复审
   - owner_stage: review。基于冻结提交重放 V-01～05，核对 AC-01～04、受影响入口及 SD-01。兑现 AC-05。
+  - 第一轮（对 `fcf1929`）与第二轮（对 `2ab59de`）都是 `needs_fix`，发现与返修见 §8.13、§8.14 与 §9；第三轮待跑：对返修 2 之后的提交重放。
 - [ ] T-06 合入和归档
   - owner_stage: merge。核冻结结果与规范，归档时更新计划及关联文档内的相对链接，交付 PLAN-984/SHELL 引用。兑现 AC-06。
 
@@ -487,7 +488,7 @@ T-02 中不依赖宿主回调接口的部分。用户尚未就 §10 作出选择
 
 与 §8.10 的变异检查（V-02）合计，V-01～V-05 各有能让它变红的错误实现。
 
-最终哈希（sha256 前 16 位，尖端）：`ace_script.rs` `ad3f344c605b00eb`；`ace_repl.rs` `8b3eefc7fe76822a`；`console_driver.rs` `081162d1b27c6eea`；`script_session.rs` `095bda53b412f326`；`script_engine_av.rs` `8121e9fec91c2b83`；`signal.rs` `af3f628f72e48393`；`shell.rs` `6bcf40199ada041b`；`repl.rs` `5c21f20f9d31f06c`；`main.rs` `6a56e1c53859fa93`；ash-core `external.rs` `ddc6f9c7b25d5589`；SD `2b32c85a5f921aeb`（`docs/specs/script-runtime.md`）。
+T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_script.rs` `ad3f344c605b00eb`；`ace_repl.rs` `8b3eefc7fe76822a`；`console_driver.rs` `081162d1b27c6eea`；`script_session.rs` `095bda53b412f326`；`script_engine_av.rs` `8121e9fec91c2b83`；`signal.rs` `af3f628f72e48393`；`shell.rs` `6bcf40199ada041b`；`repl.rs` `5c21f20f9d31f06c`；`main.rs` `6a56e1c53859fa93`；ash-core `external.rs` `ddc6f9c7b25d5589`；SD `2b32c85a5f921aeb`（`docs/specs/script-runtime.md`）。
 
 未覆盖与具名记录（交 PLAN-984/SHELL 时一并说明）：
 
@@ -521,11 +522,44 @@ T-02 中不依赖宿主回调接口的部分。用户尚未就 §10 作出选择
 |---|---|---|
 | `ace_script` | 19 例全绿（14 + 第一轮补的 5） | 2.25s |
 | `ace_repl` | 3 例全绿：对照 0.47s、V-03（十一次提交）7.3s、V-04（Ctrl+C 在 2.5 秒）4.5s | 12.3s |
-| `-p ash`（`--no-fail-fast`） | 180 过、0 红 | 约 55s |
+| `-p ash`（`--no-fail-fast`） | 180 过、0 红（作者一轮；复审在 `2ab59de` 上两轮都是 179 过、1 红，红的是 §10 既有的 `tail_cmd` 抖动——这个数不是稳定性质） | 约 55s |
 | `-p auto-shell`（`--no-fail-fast`） | 822 过、1 红（既有的 `test_auto_expression_execution`） | 约 50s |
 | `script_session` 单元 | 16 例 | <0.1s |
 
 写返修时自己踩的一个坑：通过 shell heredoc 写进 Python 的 `\n` 到了文件里成了真换行（七处字符字面量、一处 `format!`），编译报 `character constant must be escaped`——改用文件形式的脚本重写后才对。记在这里免得再踩。
+
+#### 8.14 T-05 第二轮复审与返修 2（2026-11-29，评审 `2ab59de`，返修 `9b3af8f`，规范 `869776f`）
+
+第二轮独立复审（同一评审人、独立上下文；报告 `plan-artifacts/plan-084/review-2/review-report.md`）：第一轮的两条阻断都被它的探针证实修好（非零退出在 CLI 与会话里都是结果、命令只跑一次；Ctrl+C 在 3.5 秒仍是 `cancelled`，6 秒的宿主调用能跑完），R-05、R-07、R-08、R-10～R-17 关闭；没有阻断，六条该修，另有六条备注。它同时确认：默认引擎在那条路径之外不变（回退谓词对候选捕获之外的调用者恒真、非零命令在默认引擎上仍跑两遍、`execute_external` 不变），rustfmt 与基面逐文件相符，没有残留进程。处置如下。
+
+| 发现 | 级别 | 处置 |
+|---|---|---|
+| R-18 规范说只有「根本没能执行」才是宿主失败，内建命令失败（`cat` 找不到文件、`cd` 不存在的目录、`ls` 的未知选项）在 `av` 上却结束脚本 | 该修 | 选与外部命令一致的契约：跑了但失败的内建命令也是结果（`system_status()` 读到 1，脚本继续）；只有程序不存在才是宿主失败——Shell 记下 `last_command_missing`（按运行器自己的报告「program not found」，诊断包装不暴露 io 错误本身，所以认的是这行字）。用例 `av_failing_builtin_is_a_result`，单元 `a_missing_program_is_told_from_a_missing_file` |
+| R-19 前导的 `fn` 从不算前导声明（参数表的括号被当成语句），`pub` 也不算：带绑定时 `fn` 后接 `type`/`enum` 以 `text/source.entry-order` 失败 | 该修 | 扫描块声明时不再把头部与体内的记号记作语句（`in_declaration`）；`pub` 从它自己起算、并让随后的声明算语句开始。单元 `a_declaration_header_is_not_a_statement_and_pub_starts_the_declaration`；V-03 加两腿（`t-3`、`p-4`） |
+| R-20 没有体的 `type` 别名（`type Id = int`）让会话把那次提交的其余部分每次重放（副作用也重放） | 该修 | `block_from` 对没有体的声明在行尾（或 `;`）停下；别名作为块声明携带。单元 `a_braceless_type_alias_ends_with_its_line` |
+| R-21 会话里没闭合的 `(` 或字符串仍被说成「in the session's declarations or saves around it」（只有没闭合的 `fn` 给最后一行） | 该修 | 没闭合的构造把保存尾巴吞了进去：`text` 阶段、落在第一条保存行或之后的诊断算文本的，记在文本最后一行（`ProgramLines::last_line`）；非 `text` 阶段的保存尾巴诊断仍是会话的。V-03 加两腿 |
+| R-22 `shell_run` 行与 `Success` 行仍承诺捕获与程序顺序；外部命令的输出直接到终端，先于缓冲的 `print` | 该修 | 规范两行按 `system` 行的方式限定：内建的输出被捕获并保序，外部的输出立刻到终端、调用交回退出码 |
+| R-23 计划的身份过期：「最终哈希」是 `fcf1929` 的（11 个文件里 8 个已变）；§9 收据写 auto-lang `4743bbd6c`，而返修 1 的重放用的是它 12:29 之后的代码（主线已到 `7432eea92`） | 该修 | 本节末尾是 `9b3af8f` 的哈希与 auto-lang 主线 `7432eea92`（经 junction 依赖主检出，构建时就是它）；§8.12 的哈希标明是 T-04 时的 |
+| R-24 `system_status()`「命令没能执行时是 1」观察不到，且它是跨提交保留的 | 备注 | 规范改成「Shell 的上一次退出码，跨提交保留」 |
+| R-25 V-04 只断言了取消的提交的绑定，注释却提到函数 | 备注 | V-04 加一腿：`late_fn` 是 `bind/source.undefined`（追踪四行） |
+| R-26 「提交的声明排在最前」不对：它在其他携带的块之后、读回之前 | 备注 | 规范改准（携带的函数靠前向引用看到它） |
+| R-27 §6 首句「沿默认引擎原生所走的路径」与非零命令不重跑一句冲突 | 备注 | 改成指向各行 |
+| R-28 「3 秒的 `ping`」：用例跑的是 `ping -n 3`，约 2 秒 | 备注 | 用例改成 `ping -n 4`（约 3 秒），规范照实写 |
+| R-29 `-p ash` 180/0 没有复现（两轮 179/1，`tail_cmd` 抖动，单独跑 12 次里 10 次） | 备注 | §8.13 的表注明作者一轮与复审的差别；抖动本身在 §10 |
+
+返修 2 后在 `9b3af8f` 上重放（`plan-artifacts/plan-084/review-2/r2-*.log`；auto-lang 主线 `7432eea92`）：
+
+| 范围 | 结果 | 用时 |
+|---|---|---|
+| `ace_script` | 20 例全绿（19 + `av_failing_builtin_is_a_result`） | 3.25s |
+| `ace_repl` | 3 例全绿：对照 0.47s、V-03（十五次提交）9.1s、V-04（Ctrl+C 在 2.5 秒）4.8s | 14.3s |
+| `-p ash`（`--no-fail-fast`） | 181 过、0 红（一轮） | 约 55s |
+| `-p auto-shell`（`--no-fail-fast`） | 825 过、1 红（既有的 `test_auto_expression_execution`） | 约 50s |
+| `script_session` 单元 | 18 例；`shell` 单元加 `a_missing_program_is_told_from_a_missing_file` | <0.1s |
+
+哈希（sha256 前 16 位，`9b3af8f`）：`ace_script.rs` `b6e295b09a0b4d6f`；`ace_repl.rs` `189e4a1dcb79e364`；`console_driver.rs` `081162d1b27c6eea`；`script_session.rs` `f6577c0a21c83ea4`；`script_engine_av.rs` `de0642ea736a78dd`；`signal.rs` `af3f628f72e48393`；`shell.rs` `2baa7dc9ff16de2b`；`repl.rs` `5c21f20f9d31f06c`；`main.rs` `49e6903277b8492f`；ash-core `external.rs` `a3a651d304693833`。规范在 `869776f`。
+
+写返修 2 时踩的坑，留给后来的人：在 bash 里用 heredoc 写带反引号的提交说明，反引号会被当成命令替换吃掉（这次用 `--amend -F` 补回）；miette 的 `IntoDiagnostic` 在 `Result` 上，包装后的报告 `chain()` 里拿不回 `io::Error`（`downcast_ref` 是 `None`），只有显示文本。
 
 ## 9. 复审记录
 
@@ -588,6 +622,10 @@ T-02 中不依赖宿主回调接口的部分。用户尚未就 §10 作出选择
 - 2026-11-29，`stage: review | plan_id: PLAN-084 | plan_revision: 1 | reviewed_commit: fcf1929 | outcome: needs_fix | next: work/T-03（返修 1）`。独立复审（报告 `plan-artifacts/plan-084/review/review-report.md`）：V-01～V-05 在冻结提交上重放通过，实现与用例相符；两条阻断（规范说非零退出不是错误而代码结束脚本；车道缺省 2 秒墙钟封顶宿主调用、晚于 2 秒的 Ctrl+C 变成资源失败）、七条该修、八条备注，全部处置见 §8.13。
 - 2026-11-29，`stage: work | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | worktree_path: D:/autostack/auto-shell/.worktrees/plan-084-dev | branch: plan-084-dev | base_commit: 46bf489 | code_commit: 3931a9e（返修 1：`be81fd3`、`3931a9e`）| spec_commit: 01c9cdd | dependency_revisions: auto-lang master 4743bbd6c | task_ids: T-01～T-04 完成；T-05 返修 1 完成 | evidence: §8.13 | next: review/T-05（第二轮）`。
   - 返修 1 没有改目标与验收；V-03/V-04 的输入与预期按补上的腿写细（§6），SD-02 按实测改正。验收阈值不变。
+
+- 2026-11-29，`stage: review | plan_id: PLAN-084 | plan_revision: 1 | reviewed_commit: 2ab59de | outcome: needs_fix | next: work/T-03（返修 2）`。第二轮独立复审（报告 `plan-artifacts/plan-084/review-2/review-report.md`）：第一轮的两条阻断已修好并经它的探针证实；没有阻断，六条该修（内建失败仍是宿主失败、前导 `fn`/`pub`、无体的 `type` 别名重放、会话里没闭合构造的诊断位置、`shell_run`/`Success` 的捕获与保序措辞、身份过期）、六条备注，处置见 §8.14。
+- 2026-11-29，`stage: work | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | worktree_path: D:/autostack/auto-shell/.worktrees/plan-084-dev | branch: plan-084-dev | base_commit: 46bf489 | code_commit: 9b3af8f（返修 2）| spec_commit: 869776f | dependency_revisions: auto-lang master 7432eea92（返修 1 的重放也跑在它 12:29 之后的代码上，上一条收据写的 4743bbd6c 是当时的归档尖端） | task_ids: T-01～T-04 完成；T-05 返修 2 完成 | evidence: §8.14 | next: review/T-05（第三轮）`。
+  - 返修 2 没有改目标与验收；V-04 的输入按补上的腿写细。验收阈值不变。
 
 ## 10. 待澄清事项
 
