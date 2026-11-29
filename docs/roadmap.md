@@ -1,7 +1,7 @@
 # ash RoadMap
 
 **版本**: v0.4 → 未来
-**最后更新**: 2026-06-26
+**最后更新**: 2026-11-28
 **状态**: 战略路线图（活文档，随进展更新）
 
 ---
@@ -49,6 +49,10 @@ ash 的独特定位：唯一同时具备 **跨平台 + 结构化输出 + 沙盒�
 
 ### ash-gui 的定位
 现有 `ash-gui`（iced GUI）继续作为独立窗口的富可视化版本存在（面向需要 GUI 窗口的场景）。AutoCoder 走 ratatui 全屏 TUI 路线（终端内 Block UI，SSH/容器友好，适合 AI Agent 主力场景）。两者并行，不冲突。
+
+### ACE 脚本运行时
+
+AV 是 AutoShell 的长期默认脚本执行层。首轮在现有 Rust CLI 中接入 AV，实测 `ash -s`、脚本文件、交互会话和 Shell 回调。ACE 后续用 AJ 编译热点，用 AC 为最热的部分构建原生包。A2R 服务于选定的 Auto 应用发布，按实际发布需要验证。当前仍运行 AutoVM，切换默认需完成产品验收。 [设计 041](../designs/041-ace-script-runtime.md) · [PLAN-084](plans/archive/084-ace-av-script-pilot.md)
 
 ---
 
