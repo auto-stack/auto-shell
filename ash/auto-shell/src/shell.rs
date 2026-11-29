@@ -1192,20 +1192,26 @@ impl Shell {
 
         // stdin redirect: < file
         if let Some(ref path) = redirect.stdin {
-            let file = File::open(path).into_diagnostic()?;
+            // PLAN-084 R-39: the policy applies to an external command's
+            // redirect targets too — the shell opens the file, so it is the
+            // same path level a builtin's redirect goes through.
+            let resolved = self.resolve_path(path, false)?;
+            let file = File::open(&resolved).into_diagnostic()?;
             cmd.stdin(Stdio::from(file));
         }
 
         // stdout redirect: > file or >> file
         if let Some(ref path) = redirect.stdout {
+            // PLAN-084 R-39: resolved before it is opened (see the stdin arm).
+            let resolved = self.resolve_path(path, true)?;
             let file = if redirect.append_stdout {
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(path)
+                    .open(&resolved)
                     .into_diagnostic()?
             } else {
-                File::create(path).into_diagnostic()?
+                File::create(&resolved).into_diagnostic()?
             };
             cmd.stdout(Stdio::from(file));
         } else {
@@ -1215,14 +1221,18 @@ impl Shell {
         // stderr redirect: 2> file, 2>> file, or 2>&1
         match &redirect.stderr {
             Some(StderrRedirect::File(path)) => {
-                let file = File::create(path).into_diagnostic()?;
+                // PLAN-084 R-39: resolved before it is opened.
+                let resolved = self.resolve_path(path, true)?;
+                let file = File::create(&resolved).into_diagnostic()?;
                 cmd.stderr(Stdio::from(file));
             }
             Some(StderrRedirect::Append(path)) => {
+                // PLAN-084 R-39: resolved before it is opened.
+                let resolved = self.resolve_path(path, true)?;
                 let file = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(path)
+                    .open(&resolved)
                     .into_diagnostic()?;
                 cmd.stderr(Stdio::from(file));
             }

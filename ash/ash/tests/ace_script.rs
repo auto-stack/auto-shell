@@ -881,6 +881,10 @@ fn av_failing_builtin_is_a_result() {
 fn av_command_that_cannot_run_is_still_a_host_failure() {
     timed("av_command_that_cannot_run_is_still_a_host_failure", || {
         let sb = Sandbox::new();
+        // R-43: the redirect target is opened (and truncated) before the
+        // program is started, as a shell redirect does — a host failure
+        // leaves the target an empty file.
+        fs::write(sb.cwd.join("out_zz.txt"), "important\n").expect("pre-fill the target");
         for command in [
             "nosuchcmd_zz",
             ".\\\\nosuch_zz.exe",
@@ -909,23 +913,30 @@ fn av_command_that_cannot_run_is_still_a_host_failure() {
                 "{command}"
             );
         }
+        let target = fs::read(sb.cwd.join("out_zz.txt")).expect("the target exists");
+        assert!(target.is_empty(), "the target was truncated: {target:?}");
     });
 }
 
-/// R-30: a refusal the policy raises on a path — a redirect target under
-/// `--read-only` — is a denial like a refused command name: the script ends
-/// with the shell's reason, nothing after it runs, nothing is written.
+/// R-30 / R-39: a refusal the policy raises on a path — a redirect target
+/// under `--read-only`, a write or a read outside `--sandbox` — is a denial
+/// like a refused command name: the script ends with the shell's reason,
+/// nothing after it runs, nothing is written. R-39: an *external* command's
+/// redirect is the shell's own open too, so it is refused the same way.
 #[test]
 fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
     timed(
         "av_path_level_refusal_is_a_denial_and_ends_the_script",
         || {
             let sb = Sandbox::new();
+            // A builtin's redirect target.
             let run = ash(
-            &sb,
-            &["--read-only", "--script-engine", "av", "-s"],
-            Some("var out = system(\"echo x > denied_out.txt\")\nprint(\"after-\" + \"refusal\")\n"),
-        );
+                &sb,
+                &["--read-only", "--script-engine", "av", "-s"],
+                Some(
+                    "var out = system(\"echo x > denied_out.txt\")\nprint(\"after-\" + \"refusal\")\n",
+                ),
+            );
             assert!(
                 !sb.cwd.join("denied_out.txt").exists(),
                 "the refused write must not happen"
@@ -945,6 +956,63 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
             assert_eq!(
                 sb.trace(),
                 vec!["engine=av entry=stdin outcome=run/av.error"]
+            );
+
+            // R-39: an external command's redirect target (the shell opens
+            // it) and an external command's stdin redirect (a read).
+            let outside = sb._root.join("outside_zz.txt");
+            fs::write(&outside, "outside\n").expect("the outside file");
+            let cases: [(Vec<&str>, &str); 3] = [
+                (vec!["--read-only"], "cmd /c echo x > ext_out.txt"),
+                (vec!["--sandbox"], "cmd /c echo z > ..\\\\outside_zz2.txt"),
+                (vec!["--sandbox"], "cmd /c findstr x < ..\\\\outside_zz.txt"),
+            ];
+            for (flags, command) in cases {
+                let sandboxed = flags.contains(&"--sandbox");
+                let mut args = flags.clone();
+                if sandboxed {
+                    args.push(sb.cwd.to_str().expect("utf-8 cwd"));
+                }
+                args.extend(["--script-engine", "av", "-s"]);
+                let before = sb.trace().len();
+                let run = ash(
+                    &sb,
+                    &args,
+                    Some(&format!(
+                        "var out = system(\"{command}\")\nprint(\"after-\" + \"ext\")\n"
+                    )),
+                );
+                assert!(
+                    run.stdout.is_empty(),
+                    "{command}: nothing after the call runs: {:?}",
+                    run.stdout
+                );
+                assert_eq!(run.code, 1, "{command}: stderr: {}", run.stderr);
+                assert!(
+                    run.stderr.contains("shell.denied"),
+                    "{command}: stderr: {}",
+                    run.stderr
+                );
+                let trace = sb.trace();
+                assert_eq!(trace.len(), before + 1, "{command}: {trace:?}");
+                assert_eq!(
+                    trace.last().map(String::as_str),
+                    Some("engine=av entry=stdin outcome=run/av.error"),
+                    "{command}"
+                );
+            }
+            assert!(
+                !sb.cwd.join("ext_out.txt").exists(),
+                "the external write target must not be created"
+            );
+            assert!(
+                !sb._root.join("outside_zz2.txt").exists(),
+                "the write outside the sandbox must not happen"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside).expect("the outside file is still readable"),
+                "outside\n",
+                "the refused read does not change the file"
             );
         },
     );

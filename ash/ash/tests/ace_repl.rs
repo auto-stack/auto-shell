@@ -472,6 +472,62 @@ fn a_declaration_body_on_the_next_line_runs_and_is_carried() {
     );
 }
 
+/// R-39: the path policy holds in a session too — an external command's
+/// redirect target is refused like a builtin's, the submission ends with the
+/// shell's reason, nothing is written, and the session is still usable.
+#[test]
+fn a_path_level_refusal_ends_a_session_submission() {
+    timed("a_path_level_refusal_ends_a_session_submission", || {
+        let scratch = Scratch::new("r30ses");
+        let child = ConsoleChild::spawn(
+            &ash_bin(),
+            &["--read-only", "--script-engine", "av"],
+            &scratch.cwd,
+            &scratch.env(),
+        );
+        at_prompt(&child);
+        let before = scratch.trace().len();
+
+        let errors = diagnostic_count(&child.screen());
+        child.submit(concat!(
+            "var out = system(\"cmd /c echo x > s_ext.txt\")\n",
+            "print(\"after-\" + \"ext\")",
+        ));
+        assert!(
+            child.wait_until(|screen| diagnostic_count(screen) > errors),
+            "the refusal's diagnostic:\n{}",
+            child.screen()
+        );
+        let screen = child.screen();
+        let diagnostic = last_diagnostic(&screen);
+        assert!(diagnostic.contains("shell.denied"), "{diagnostic}");
+        assert!(diagnostic.contains("--read-only"), "{diagnostic}");
+        assert!(
+            !screen.contains("after-ext"),
+            "nothing after the refused call ran:\n{screen}"
+        );
+        assert!(
+            !scratch.cwd.join("s_ext.txt").exists(),
+            "the refused write must not happen"
+        );
+
+        // The session survived: the next submission runs.
+        child.submit("print(\"alive-\" + 1.to_str())");
+        assert!(
+            child.wait_for("alive-1"),
+            "the session continues:\n{}",
+            child.screen()
+        );
+        assert!(
+            child.wait_for_prompt(),
+            "no prompt after the run:\n{}",
+            child.screen()
+        );
+        assert_eq!(scratch.trace().len(), before + 2, "{:?}", scratch.trace());
+        child.close();
+    });
+}
+
 /// V-04: Ctrl+C during a run that started a foreground child process. The
 /// child exits and is reaped, nothing after the cancelled call runs (in the
 /// script or after the shell closed), the prompt returns and the next

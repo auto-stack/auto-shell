@@ -1236,7 +1236,7 @@ print(twice(2).to_str())
 
     #[test]
     fn saves_reach_the_session_only_through_commit() {
-        let mut session = AvSession::new();
+        let session = AvSession::new();
         {
             let mut run = session.stage();
             run.save("n", Carried::Int(5));
