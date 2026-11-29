@@ -164,6 +164,35 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
                 "after the failure:\n{}",
                 child.screen()
             );
+
+            // A binding the session cannot carry fails the whole submission
+            // at the session's own save of it — not at a line of the
+            // submission — and still nothing is carried.
+            let errors = diagnostic_count(&child.screen());
+            child.submit("var narrow = [1u8]\nprint(\"unreachable-\" + \"list\")");
+            assert!(
+                child.wait_until(|screen| diagnostic_count(screen) > errors),
+                "the non-carryable binding's diagnostic:\n{}",
+                child.screen()
+            );
+            let screen = child.screen();
+            let diagnostic = last_diagnostic(&screen);
+            assert!(
+                diagnostic.contains("bind diagnostic `source.shell-host-argument`")
+                    && diagnostic.contains("(`u8`): only `int` has a typed read")
+                    && diagnostic.contains("(in the session's declarations or saves around it)"),
+                "the save of a `u8` list is refused by name at no line of the submission: {diagnostic}"
+            );
+            assert!(
+                !screen.contains("unreachable-list"),
+                "nothing in that submission ran"
+            );
+            child.submit("print(greeting + \"?\" + rows[1].name)");
+            assert!(
+                child.wait_for("你好?b.txt"),
+                "after the non-carryable binding:\n{}",
+                child.screen()
+            );
             assert!(
                 child.wait_for_prompt(),
                 "no prompt after the last run:\n{}",
@@ -171,7 +200,7 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
             );
 
             let trace = scratch.trace();
-            assert_eq!(trace.len(), before + 4, "{trace:?}");
+            assert_eq!(trace.len(), before + 6, "{trace:?}");
             assert!(
                 trace[before..]
                     .iter()
@@ -184,7 +213,11 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
                 trace[before + 2].contains("bind/"),
                 "the failure is a bind diagnostic: {trace:?}"
             );
-            assert!(trace[before + 3].ends_with("outcome=ok"), "{trace:?}");
+            assert!(
+                trace[before + 4].contains("bind/source.shell-host-argument"),
+                "the non-carryable binding fails at its save: {trace:?}"
+            );
+            assert!(trace[before + 5].ends_with("outcome=ok"), "{trace:?}");
             child.close();
 
             // A new session is a new process: it reads none of the bindings.
