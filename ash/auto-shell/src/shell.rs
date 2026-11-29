@@ -314,153 +314,136 @@ fn is_windows_device(path: &str) -> bool {
         && bytes[3] != b'0'
 }
 
+/// PLAN-084 R-69: cmd's quoting, which is what a platform-opened line is read
+/// with — only `"` quotes, single quotes are ordinary characters, and a
+/// backslash is not an escape (so `"a\" > f` closes the quote and redirects);
+/// `^` escapes the next character.
+fn scanner_quote_step(bytes: &[u8], quote: &mut Option<u8>, i: &mut usize) -> bool {
+    match *quote {
+        Some(q) => {
+            if bytes[*i] == q {
+                *quote = None;
+            }
+            *i += 1;
+        }
+        None => {
+            if bytes[*i] == b'"' {
+                *quote = Some(b'"');
+                *i += 1;
+            } else if bytes[*i] == b'^' {
+                *i += 2;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// PLAN-084 R-65/R-66: every redirect target in a command line, in order, with
 /// whether it is opened for writing. This is the platform's view: it catches a
 /// second redirect `parse_redirect` drops, a redirect a `%VAR%` substitution
-/// introduced, and a numbered fd. Quotes are honoured, `>&`/`<&` fd
-/// duplication has no path, `>>` and `>>>` are writes.
+/// introduced, and a numbered fd. Quoting follows cmd (`"` only, `^` escapes),
+/// `>&`/`<&` fd duplication has no path, `>>` and `>>>` are writes.
 fn redirect_targets(text: &str) -> Vec<(String, bool)> {
     let bytes = text.as_bytes();
     let mut out: Vec<(String, bool)> = Vec::new();
     let mut quote: Option<u8> = None;
     let mut i = 0;
     while i < bytes.len() {
+        if scanner_quote_step(bytes, &mut quote, &mut i) {
+            continue;
+        }
         let byte = bytes[i];
-        match quote {
-            Some(q) if byte == b'\\' && q == b'"' => i += 2,
-            Some(q) => {
-                if byte == q {
-                    quote = None;
+        if byte != b'>' && byte != b'<' {
+            i += 1;
+            continue;
+        }
+        let writes = byte == b'>';
+        let mut j = i + 1;
+        // `>&2` / `<&0`: fd duplication, no path.
+        if bytes.get(j) == Some(&b'&') {
+            i = j + 1;
+            continue;
+        }
+        // `>>` / `>>>` append.
+        while bytes.get(j) == Some(&b'>') {
+            j += 1;
+        }
+        while bytes.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
+            j += 1;
+        }
+        let mut target: Vec<u8> = Vec::new();
+        if bytes.get(j) == Some(&b'"') {
+            j += 1;
+            while let Some(&c) = bytes.get(j) {
+                j += 1;
+                if c == b'"' {
+                    break;
                 }
-                i += 1;
+                target.push(c);
             }
-            None => {
-                if byte == b'"' || byte == b'\'' {
-                    quote = Some(byte);
-                    i += 1;
-                } else if byte == b'>' || byte == b'<' {
-                    let writes = byte == b'>';
-                    let mut j = i + 1;
-                    // `>&2` / `<&0`: fd duplication, no path.
-                    if bytes.get(j) == Some(&b'&') {
-                        i = j + 1;
-                        continue;
-                    }
-                    // `>>` / `>>>` append.
-                    while bytes.get(j) == Some(&b'>') {
-                        j += 1;
-                    }
-                    while bytes.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
-                        j += 1;
-                    }
-                    let mut target: Vec<u8> = Vec::new();
-                    if let Some(&q) = bytes.get(j).filter(|c| **c == b'"' || **c == b'\'') {
-                        j += 1;
-                        while let Some(&c) = bytes.get(j) {
-                            j += 1;
-                            if c == q {
-                                break;
-                            }
-                            target.push(c);
-                        }
-                    } else {
-                        while let Some(&c) = bytes.get(j) {
-                            if c.is_ascii_whitespace()
-                                || matches!(c, b'&' | b'|' | b';' | b'>' | b'<')
-                            {
-                                break;
-                            }
-                            target.push(c);
-                            j += 1;
-                        }
-                    }
-                    if !target.is_empty() {
-                        out.push((String::from_utf8_lossy(&target).into_owned(), writes));
-                    }
-                    i = j;
-                } else {
-                    i += 1;
+        } else {
+            while let Some(&c) = bytes.get(j) {
+                if c.is_ascii_whitespace() || matches!(c, b'&' | b'|' | b';' | b'>' | b'<') {
+                    break;
                 }
+                target.push(c);
+                j += 1;
             }
         }
+        if !target.is_empty() {
+            out.push((String::from_utf8_lossy(&target).into_owned(), writes));
+        }
+        i = j;
     }
     out
 }
 
 /// PLAN-084 R-59/R-60: whether a command text carries a separator the
-/// platform shell applies itself — `|`, `||`, `&&`, or a bare `&`. Quoted
-/// text is skipped, and the fd-duplication forms `>&` and `<&` are not
-/// separators.
+/// platform shell applies itself — `|`, `||`, `&&`, or a bare `&`. Quoting
+/// follows cmd (see [`scanner_quote_step`]), and the fd-duplication forms
+/// `>&` and `<&` are not separators.
 fn has_compound_operator(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut quote: Option<u8> = None;
     let mut i = 0;
     while i < bytes.len() {
+        if scanner_quote_step(bytes, &mut quote, &mut i) {
+            continue;
+        }
         let byte = bytes[i];
-        match quote {
-            Some(q) if byte == b'\\' && q == b'"' => i += 2,
-            Some(q) => {
-                if byte == q {
-                    quote = None;
-                }
-                i += 1;
-            }
-            None => {
-                if byte == b'"' || byte == b'\'' {
-                    quote = Some(byte);
-                } else if byte == b'|' {
-                    return true;
-                } else if byte == b'&' {
-                    let prev = text[..i].trim_end().as_bytes().last().copied();
-                    if !matches!(prev, Some(b'>') | Some(b'<')) && bytes.get(i + 1) != Some(&b'>') {
-                        return true;
-                    }
-                }
-                i += 1;
+        if byte == b'|' {
+            return true;
+        }
+        if byte == b'&' {
+            let prev = text[..i].trim_end().as_bytes().last().copied();
+            if !matches!(prev, Some(b'>') | Some(b'<')) && bytes.get(i + 1) != Some(&b'>') {
+                return true;
             }
         }
+        i += 1;
     }
     false
 }
 
-/// PLAN-084 R-65: whether a command text names a file descriptor `ash`'s
-/// redirect parser does not model — a digit other than 1 or 2 directly before
-/// `>` at a token boundary (`0>`, `3>`, `3>&1`). `1>` and `2>` are the two
-/// `parse_redirect` understands.
-fn has_unmodelled_fd(text: &str) -> bool {
+/// PLAN-084 R-70: whether a percent pair uses cmd's parameter substitution
+/// (`%VAR:old=new%`, `%VAR:~n,m%`). ash does not model those, so a line that
+/// carries one is refused under a path restriction rather than checked wrong.
+fn has_parameter_substitution(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let mut quote: Option<u8> = None;
     let mut i = 0;
     while i < bytes.len() {
-        let byte = bytes[i];
-        match quote {
-            Some(q) if byte == b'\\' && q == b'"' => i += 2,
-            Some(q) => {
-                if byte == q {
-                    quote = None;
+        if bytes[i] == b'%' {
+            if let Some(len) = text[i + 1..].find('%') {
+                if text[i + 1..i + 1 + len].contains(':') {
+                    return true;
                 }
-                i += 1;
-            }
-            None => {
-                if byte == b'"' || byte == b'\'' {
-                    quote = Some(byte);
-                } else if byte.is_ascii_digit()
-                    && byte != b'1'
-                    && byte != b'2'
-                    && bytes.get(i + 1) == Some(&b'>')
-                {
-                    let boundary = i == 0
-                        || text[..i]
-                            .chars()
-                            .last()
-                            .is_some_and(|c| c.is_whitespace() || matches!(c, '&' | '|' | ';'));
-                    if boundary {
-                        return true;
-                    }
-                }
-                i += 1;
+                i += len + 2;
+                continue;
             }
         }
+        i += 1;
     }
     false
 }
@@ -1700,24 +1683,25 @@ impl Shell {
         } else {
             command
         };
-        // PLAN-084 R-65: `parse_redirect` models `>`, `>>`, `<`, `2>` and
-        // `2>&1` only. Another numbered fd (`0>`, `3>`, `3>&1`, …) would be
-        // opened by the platform without being seen here; refused whole.
-        if self.path_policy_active() && has_unmodelled_fd(line) {
+        // PLAN-084 R-65/R-66: every target the platform will open is scanned
+        // for — a numbered fd, a second redirect `parse_redirect` drops, a
+        // redirect a substitution introduced. The order and spelling are the
+        // platform's, so they are read off the line.
+        // PLAN-084 R-70: cmd's parameter substitution (`%VAR:old=new%`,
+        // `%VAR:~n,m%`) is not modelled; a line carrying one is refused whole
+        // under a path restriction (fail closed), like a substitution ash
+        // cannot reproduce.
+        if self.path_policy_active() && has_parameter_substitution(line) {
             return Err(denied_path(
-                "fd-redirect",
+                "expansion",
                 None,
                 format!(
-                    "security: command line '{}' carries a numbered redirect ash \
-                     does not model; refused under the path policy",
+                    "security: command line '{}' uses cmd's parameter substitution \
+                     (%VAR:…%), which ash does not model; refused under the path policy",
                     command.trim()
                 ),
             ));
         }
-        // PLAN-084 R-66: `parse_redirect` models one redirect per command, and
-        // a substitution can add another (`> inside %V%` with `%V%` = `> out`).
-        // Every target the platform will open is scanned for — the order and
-        // the spelling are the platform's, so they are read off the line.
         let targets = redirect_targets(line);
         if targets.is_empty() {
             return Ok(());
@@ -1732,7 +1716,7 @@ impl Shell {
         let writes = targets.iter().any(|(_, writes)| *writes);
         let covers_reads =
             self.policy.sandbox_dir.is_some() || !self.policy.writable_roots.is_empty();
-        if (writes || covers_reads) && has_compound_operator(line) {
+        if self.path_policy_active() && (writes || covers_reads) && has_compound_operator(line) {
             return Err(denied_path(
                 "compound",
                 None,

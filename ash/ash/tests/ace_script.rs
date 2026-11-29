@@ -1245,8 +1245,9 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 dup.stdout
             );
 
-            // R-65: a numbered fd ash does not model would be opened by the
-            // platform unseen; refused whole on a platform-opened line.
+            // R-65: a line can carry more targets than `parse_redirect` keeps (the
+            // numbered fd's target is the one it drops here); every one is
+            // checked, so the outside write is refused.
             let fd = ash(
                 &sb,
                 &[
@@ -1257,7 +1258,7 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                     "-s",
                 ],
                 Some(
-                    "var v = shell_query(\"cmd /c echo hi 3> ../p084_fd.txt\")\n\
+                    "var v = shell_query(\"cmd /c echo hi > ../p084_fd.txt 3> inside_zz.txt\")\n\
                      print(\"after-\" + \"f\")\n",
                 ),
             );
@@ -1265,7 +1266,82 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
             assert!(fd.stderr.contains("shell.denied"), "stderr: {}", fd.stderr);
             assert!(
                 !sb._root.join("p084_fd.txt").exists(),
-                "the numbered redirect did not write"
+                "the dropped redirect did not write"
+            );
+
+            // R-69: cmd has no backslash escape — the quote closes and the
+            // redirect is real, though it reads as quoted to a bash-style
+            // scanner.
+            let backslash = ash(
+                &sb,
+                &[
+                    "--sandbox",
+                    sb.cwd.to_str().expect("utf-8 cwd"),
+                    "--script-engine",
+                    "av",
+                    "-s",
+                ],
+                Some(
+                    "system(\"cmd /c echo \\\"a\\\\\\\" > ../p084_q.txt\")\n\
+                     print(\"after-\" + \"q\")\n",
+                ),
+            );
+            assert_eq!(backslash.code, 1, "stderr: {}", backslash.stderr);
+            assert!(
+                backslash.stderr.contains("shell.denied"),
+                "stderr: {}",
+                backslash.stderr
+            );
+            assert!(
+                !sb._root.join("p084_q.txt").exists(),
+                "the quoted redirect did not write"
+            );
+
+            // R-70: cmd's parameter substitution (%VAR:~n,m%) is not modelled;
+            // such a line is refused under a restriction instead of checked.
+            let param = ash(
+                &sb,
+                &[
+                    "--sandbox",
+                    sb.cwd.to_str().expect("utf-8 cwd"),
+                    "--script-engine",
+                    "av",
+                    "-s",
+                ],
+                Some(
+                    "export(\"P084\", \"> ../p084_param.txt\")\n\
+                     system(\"cmd /c echo hi %P084:~0%\")\n\
+                     print(\"after-\" + \"m\")\n",
+                ),
+            );
+            assert_eq!(param.code, 1, "stderr: {}", param.stderr);
+            assert!(
+                param.stderr.contains("shell.denied"),
+                "stderr: {}",
+                param.stderr
+            );
+            assert!(
+                !sb._root.join("p084_param.txt").exists(),
+                "the parameter substitution did not write"
+            );
+
+            // R-71: with no policy flag a compound line still runs (the
+            // compound rule is a refusal under a restriction, not a new
+            // ordinary behaviour).
+            let plain = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("system(\"cmd /c echo a & echo b > nb.txt\")\nprint(\"plain-\" + \"ok\")\n"),
+            );
+            assert_eq!(plain.code, 0, "stderr: {}", plain.stderr);
+            assert!(
+                plain.stdout.ends_with(b"plain-ok\n"),
+                "stdout: {:?}",
+                plain.stdout
+            );
+            assert!(
+                sb.cwd.join("nb.txt").exists(),
+                "the compound line wrote its file with no policy"
             );
 
             // R-66: cmd substitutes %VAR% before it runs; the substitution can
@@ -1327,11 +1403,16 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
             );
 
             // R-67: under --read-only a compound line whose only redirect is a
-            // read is left alone (the policy covers no read).
+            // read is left alone (the policy covers no read). The `&` is in
+            // the middle of a pipeline stage so the compound check is reached
+            // (a trailing `&` is taken as the background suffix).
             let read = ash(
                 &sb,
                 &["--read-only", "--script-engine", "av", "-s"],
-                Some("system(\"cmd /c findstr a < NUL &\")\nprint(\"read-\" + \"ok\")\n"),
+                Some(
+                    "system(\"cmd /c findstr a < NUL & echo b | findstr c\")\n\
+                     print(\"read-\" + \"ok\")\n",
+                ),
             );
             assert_eq!(read.code, 0, "stderr: {}", read.stderr);
             assert!(
