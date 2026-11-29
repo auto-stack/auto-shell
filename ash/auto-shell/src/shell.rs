@@ -3104,12 +3104,12 @@ impl Shell {
         // is; the run fills the table, and only a success merges it back.
         let mut staged = session.stage();
         let program = session.program(content);
-        // Diagnostics count lines from the submission: the session's preamble
-        // is ahead of it and its saves after it.
-        let first_line = session.preamble(content).lines().count() + 1;
+        // Diagnostics count lines in the submission's own terms: the
+        // session's blocks, read-backs and saves sit around it.
+        let lines = session.lines(content);
         let user_lines = content.lines().count();
         let carry: Option<&mut dyn crate::script_session::StateCarry> = Some(&mut staged);
-        let outcome = self.run_program_in_session(&program, carry, cancel, first_line, user_lines);
+        let outcome = self.run_program_in_session(&program, carry, cancel, lines, user_lines);
         let staged = AvSession::into_staged(staged);
         if outcome == RunOutcome::Success {
             session.commit(staged, content);
@@ -3123,7 +3123,7 @@ impl Shell {
         content: &str,
         carry: Option<&mut dyn crate::script_session::StateCarry>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-        first_line: usize,
+        lines: crate::script_session::ProgramLines,
         user_lines: usize,
     ) -> crate::script_session::RunOutcome {
         self.av_unsupported = None;
@@ -3160,7 +3160,7 @@ impl Shell {
             crate::script_engine_av::RunOptions {
                 cancel,
                 carry,
-                first_line,
+                lines,
                 user_lines,
             },
         )

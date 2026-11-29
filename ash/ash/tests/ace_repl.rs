@@ -165,6 +165,28 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
                 );
             }
 
+            // A later submission may declare a type of its own while the
+            // session carries bindings, and redeclare one nothing carried
+            // uses: its leading declarations stand ahead of the read-backs.
+            child.submit(
+                "type Point { x int }\nvar q = Point { x: 1 }\nprint(\"q-\" + q.x.to_str())",
+            );
+            assert!(
+                child.wait_for("q-1"),
+                "a type declared in a later submission:\n{}",
+                child.screen()
+            );
+            child.submit(concat!(
+                "type Point { x int; y int }\n",
+                "var r = Point { x: 1, y: 2 }\n",
+                "print(\"r-\" + r.y.to_str())",
+            ));
+            assert!(
+                child.wait_for("r-2"),
+                "a carried type redeclared:\n{}",
+                child.screen()
+            );
+
             // A failed submission: nothing of it is carried — neither its
             // binding nor its function — and what was carried before still
             // reads. The diagnostic is counted from the ones already on
@@ -265,8 +287,8 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
 
             let trace = scratch.trace();
             assert!(
-                trace.len() == before + 9,
-                "nine dispatches, one per submission: {trace:?}"
+                trace.len() == before + 11,
+                "eleven dispatches, one per submission: {trace:?}"
             );
             let outcomes: Vec<String> = trace[before..]
                 .iter()
@@ -279,6 +301,8 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
             assert_eq!(
                 outcomes,
                 [
+                    "outcome=ok",
+                    "outcome=ok",
                     "outcome=ok",
                     "outcome=ok",
                     "outcome=bind/source.undefined",

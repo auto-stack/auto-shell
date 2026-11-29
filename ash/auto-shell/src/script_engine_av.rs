@@ -37,12 +37,11 @@ pub(crate) struct RunOptions<'a, 'b> {
     /// The interactive session's carry table. The CLI has none: the state
     /// builtins refuse there, as they do on a host that carries no state.
     pub carry: Option<&'b mut dyn StateCarry>,
-    /// The 1-based line of the program at which the user's own text starts
-    /// (an interactive session puts its carried declarations and bindings
-    /// ahead of it), and how many lines that text has (an interactive
-    /// session appends its saves after it). Diagnostic lines are reported
-    /// relative to the text.
-    pub first_line: usize,
+    /// Where the user's own text sits in the assembled program (a script
+    /// file: nowhere else; an interactive session puts its carried
+    /// declarations and bindings around it), and how many lines that text
+    /// has. Diagnostic lines are reported in the text's own terms.
+    pub lines: crate::script_session::ProgramLines,
     pub user_lines: usize,
 }
 
@@ -57,7 +56,7 @@ pub(crate) fn run(shell: &mut Shell, program: &str, entry: ScriptEntry) -> Resul
         RunOptions {
             cancel: None,
             carry: None,
-            first_line: 1,
+            lines: crate::script_session::ProgramLines::default(),
             user_lines: program.lines().count(),
         },
     );
@@ -75,7 +74,7 @@ pub(crate) fn run_with(
     let RunOptions {
         cancel,
         carry,
-        first_line,
+        lines,
         user_lines,
     } = options;
     let report = match execute(shell, program, cancel, carry) {
@@ -123,7 +122,7 @@ pub(crate) fn run_with(
             RunOutcome::Cancelled
         }
         failed => {
-            let (code, message) = render(failed, program, first_line, user_lines);
+            let (code, message) = render(failed, program, lines, user_lines);
             shell.av_script_failed(entry, &code, &message);
             RunOutcome::Failed(1)
         }
@@ -353,13 +352,13 @@ fn write_console(stdout: &[u8], stderr: &[u8]) {
 }
 
 /// `(trace code, stderr message)` for a non-success outcome. The user's own
-/// text starts at `first_line` of `program` and spans `user_lines` lines (a
-/// script file: 1 and all of them); a diagnostic names its line relative to
-/// that text, or says it fell in what the session added around it.
+/// text sits where `lines` says in `program` and spans `user_lines` lines; a
+/// diagnostic names its line in the text's own terms, or says it fell in
+/// what the session added around it.
 fn render(
     outcome: &AceOutcome,
     program: &str,
-    first_line: usize,
+    lines: crate::script_session::ProgramLines,
     user_lines: usize,
 ) -> (String, String) {
     match outcome {
@@ -372,16 +371,18 @@ fn render(
             let where_ = span
                 .map(|span| {
                     let line = line_of(program, span.start);
-                    let mut relative = line.saturating_sub(first_line - 1);
                     // A diagnostic at the end of the text (a bracket, a string
                     // or a block left open) belongs to the text's last line.
-                    if span.start as usize >= program.len() {
-                        relative = user_lines.max(1);
-                    }
-                    if (1..=user_lines.max(1)).contains(&relative) {
-                        format!(" (line {relative} of the rewritten program)")
+                    let relative = if span.start as usize >= program.len() {
+                        Some(user_lines.max(1))
                     } else {
-                        " (in the session's declarations or saves around it)".to_string()
+                        lines.submission_line(line)
+                    };
+                    match relative {
+                        Some(relative) if (1..=user_lines.max(1)).contains(&relative) => {
+                            format!(" (line {relative} of the rewritten program)")
+                        }
+                        _ => " (in the session's declarations or saves around it)".to_string(),
                     }
                 })
                 .unwrap_or_default();

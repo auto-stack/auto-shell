@@ -94,6 +94,39 @@ struct Declarations {
     blocks: BTreeMap<String, String>,
     /// `var`/`let` bindings that are values (not closure literals).
     values: Vec<String>,
+    /// Where the submission's leading declarations end (a byte offset):
+    /// the block declarations that come before its first statement. The
+    /// language lets a `type` stand only there, so the session keeps that
+    /// part ahead of the bindings it reads back.
+    lead_end: usize,
+}
+
+/// Where the parts of an assembled program sit, in lines, so a diagnostic's
+/// line can be named in the submission's own terms.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramLines {
+    /// The carried block declarations ahead of everything (`P`).
+    pub blocks: usize,
+    /// The submission's leading declarations (`k`).
+    pub lead: usize,
+    /// The carried bindings read back between them and the rest (`B`).
+    pub bindings: usize,
+}
+
+impl ProgramLines {
+    /// The submission's line for a line of the assembled program, or `None`
+    /// when the line is one of the session's own (its blocks or its saves).
+    pub fn submission_line(&self, line: usize) -> Option<usize> {
+        let after_blocks = line.checked_sub(self.blocks)?;
+        if after_blocks <= self.lead {
+            return Some(after_blocks);
+        }
+        let after_lead = after_blocks - self.lead;
+        if after_lead <= self.bindings {
+            return None;
+        }
+        Some(self.lead + after_lead - self.bindings)
+    }
 }
 
 fn is_ident_start(byte: u8) -> bool {
@@ -114,6 +147,9 @@ struct Scanner<'a> {
     /// The last significant byte before `pos` (not space, not comment). A
     /// line break counts: a statement may end with a newline instead of `;`.
     prev: Option<u8>,
+    /// Whether a statement (anything but a block declaration) has been seen
+    /// at the top level so far.
+    saw_statement: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -124,6 +160,7 @@ impl<'a> Scanner<'a> {
             pos: 0,
             depth: 0,
             prev: None,
+            saw_statement: false,
         }
     }
 
@@ -278,11 +315,13 @@ impl<'a> Scanner<'a> {
             b'"' => {
                 self.skip_string();
                 self.prev = Some(b'"');
+                self.note_statement();
                 None
             }
             b'\'' if self.at_char_literal() => {
                 self.skip_char();
                 self.prev = Some(b'\'');
+                self.note_statement();
                 None
             }
             b'{' => {
@@ -310,8 +349,17 @@ impl<'a> Scanner<'a> {
             _ => {
                 self.pos += 1;
                 self.prev = Some(byte);
+                self.note_statement();
                 None
             }
+        }
+    }
+
+    /// A token that is not whitespace, a comment or a brace: at the top
+    /// level it is (part of) a statement.
+    fn note_statement(&mut self) {
+        if self.depth == 0 {
+            self.saw_statement = true;
         }
     }
 
@@ -358,9 +406,16 @@ impl<'a> Scanner<'a> {
                     if let Some(name) = self.declared_name() {
                         let source = self.block_from(start);
                         found.blocks.insert(name.to_owned(), source.to_owned());
+                        if !self.saw_statement {
+                            found.lead_end = self.pos;
+                        }
                     }
                 }
-                "var" | "let" => {
+                word => {
+                    self.saw_statement = true;
+                    if word != "var" && word != "let" {
+                        continue;
+                    }
                     // Every top-level binding is saved, initializer or not —
                     // except one initialized with a closure literal.
                     if let Some(name) = self.declared_name() {
@@ -384,7 +439,6 @@ impl<'a> Scanner<'a> {
                         found.values.push(name.to_owned());
                     }
                 }
-                _ => {}
             }
         }
         found
@@ -445,13 +499,38 @@ impl AvSession {
         names
     }
 
-    /// The program for one submission: the carried declarations and
-    /// bindings, the submission, then the save of every binding in scope.
+    /// The program for one submission:
+    ///
+    /// ```text
+    /// <the session's block declarations, as source>
+    /// <the submission's leading declarations>
+    /// <the session's bindings, read back by their builtin>
+    /// <the rest of the submission>
+    /// <every binding in scope, saved>
+    /// ```
+    ///
+    /// The submission's leading declarations (the ones before its first
+    /// statement) stand ahead of the read-back bindings: the language lets a
+    /// `type` stand only before every statement, and the read-backs are
+    /// statements. Nothing else moves, so the submission keeps its own lines
+    /// ([`Self::lines`] says where the three parts sit).
     pub fn program(&self, submission: &str) -> String {
         let declared = declarations(submission);
-        let (mut program, mut in_scope) = self.lead(&declared);
-        program.push_str(submission);
-        if !submission.is_empty() && !submission.ends_with('\n') {
+        let (blocks, read_backs, mut in_scope) = self.parts(&declared);
+        let (lead, rest) = submission.split_at(declared.lead_end.min(submission.len()));
+        let mut program = blocks;
+        if read_backs.is_empty() || lead.is_empty() {
+            program.push_str(&read_backs);
+            program.push_str(submission);
+        } else {
+            // The lead keeps its lines; the rest starts on the line after
+            // the read-backs, on its own line.
+            program.push_str(lead);
+            program.push('\n');
+            program.push_str(&read_backs);
+            program.push_str(rest.strip_prefix('\n').unwrap_or(rest));
+        }
+        if !program.is_empty() && !program.ends_with('\n') {
             program.push('\n');
         }
         // A redeclared binding is both carried and declared: it is saved once.
@@ -466,18 +545,27 @@ impl AvSession {
         program
     }
 
-    /// What the session puts ahead of a submission: its block declarations
-    /// and its carried bindings, as source. Every line is complete, so the
-    /// submission itself starts at the next line of [`Self::program`]'s
-    /// output — that is where a diagnostic's line is counted from.
-    pub fn preamble(&self, submission: &str) -> String {
-        self.lead(&declarations(submission)).0
+    /// Where the parts of [`Self::program`]'s output sit, in lines.
+    pub fn lines(&self, submission: &str) -> ProgramLines {
+        let declared = declarations(submission);
+        let (blocks, read_backs, _) = self.parts(&declared);
+        let lead_end = declared.lead_end.min(submission.len());
+        ProgramLines {
+            blocks: blocks.matches('\n').count(),
+            lead: if lead_end == 0 {
+                0
+            } else {
+                submission[..lead_end].matches('\n').count() + 1
+            },
+            bindings: read_backs.matches('\n').count(),
+        }
     }
 
-    /// The preamble for a submission with these declarations, and the
-    /// carried bindings it reads back.
-    fn lead(&self, declared: &Declarations) -> (String, Vec<String>) {
-        let mut preamble = String::new();
+    /// The session's block declarations ahead of a submission, and the
+    /// carried bindings it reads back (one `var` line each), plus the names
+    /// read back.
+    fn parts(&self, declared: &Declarations) -> (String, String, Vec<String>) {
+        let mut blocks = String::new();
         let mut order: Vec<(&String, &String)> = self
             .blocks
             .iter()
@@ -490,9 +578,10 @@ impl AvSession {
             if declared.blocks.contains_key(name) || declared.values.contains(name) {
                 continue;
             }
-            preamble.push_str(source);
-            preamble.push('\n');
+            blocks.push_str(source);
+            blocks.push('\n');
         }
+        let mut read_backs = String::new();
         let mut in_scope: Vec<String> = Vec::new();
         for (name, binding) in &self.bindings {
             // A block declared now takes the name over: the binding is
@@ -500,10 +589,10 @@ impl AvSession {
             if declared.blocks.contains_key(name) {
                 continue;
             }
-            let _ = writeln!(preamble, "var {name} = {}", binding.read_back(name));
+            let _ = writeln!(read_backs, "var {name} = {}", binding.read_back(name));
             in_scope.push(name.clone());
         }
-        (preamble, in_scope)
+        (blocks, read_backs, in_scope)
     }
 
     /// The table of one run.
@@ -755,28 +844,67 @@ mod tests {
     }
 
     #[test]
-    fn the_preamble_is_the_program_without_the_submission_and_its_saves() {
+    fn the_lines_say_where_the_submission_sits() {
         let mut session = AvSession::new();
         carry(
             &mut session,
             "fn double(x int) int {\n    return x * 2\n}\nvar n = 5\nvar s = \"hi\"",
             &[("n", Carried::Int(5)), ("s", Carried::Text("hi".into()))],
         );
-        let preamble = session.preamble("n = n + 1\nprint(double(n).to_str())");
+        let blocks = "fn double(x int) int {\n    return x * 2\n}\n";
+        let read_backs = "var n = state_load_int(\"n\")\nvar s = state_load_text(\"s\")\n";
+        let saves = "state_save(\"n\", n)\nstate_save(\"s\", s)\n";
+
+        // A submission without declarations: the read-backs sit between the
+        // carried block and the submission.
+        let submission = "n = n + 1\nprint(double(n).to_str())";
         assert_eq!(
-            preamble,
-            "fn double(x int) int {\n    return x * 2\n}\n\
-             var n = state_load_int(\"n\")\nvar s = state_load_text(\"s\")\n"
+            session.lines(submission),
+            ProgramLines {
+                blocks: 3,
+                lead: 0,
+                bindings: 2,
+            }
         );
-        let program = program(&session, "n = n + 1\nprint(double(n).to_str())");
-        assert!(program.starts_with(&preamble), "{program}");
         assert_eq!(
-            program[preamble.len()..].to_string(),
-            "n = n + 1\nprint(double(n).to_str())\nstate_save(\"n\", n)\nstate_save(\"s\", s)\n"
+            program(&session, submission),
+            format!("{blocks}{read_backs}{submission}\n{saves}")
         );
-        // Every preamble line is complete: the submission starts on the
-        // line after the last one.
-        assert_eq!(preamble.lines().count() + 1, 6);
+        let lines = session.lines(submission);
+        assert_eq!(lines.submission_line(6), Some(1));
+        assert_eq!(lines.submission_line(7), Some(2));
+        assert_eq!(
+            lines.submission_line(5),
+            None,
+            "a read-back is the session's"
+        );
+
+        // A submission that leads with a declaration: that declaration
+        // stands ahead of the read-backs, on its own line.
+        let submission =
+            "type Point { x int }\nvar q = Point { x: 1 }\nprint(\"q-\" + q.x.to_str())";
+        assert_eq!(
+            session.lines(submission),
+            ProgramLines {
+                blocks: 3,
+                lead: 1,
+                bindings: 2,
+            }
+        );
+        assert_eq!(
+            program(&session, submission),
+            format!(
+                "{blocks}type Point {{ x int }}\n{read_backs}var q = Point {{ x: 1 }}\n\
+                 print(\"q-\" + q.x.to_str())\n{saves}state_save(\"q\", q)\n"
+            )
+        );
+        let lines = session.lines(submission);
+        assert_eq!(lines.submission_line(4), Some(1), "the leading declaration");
+        assert_eq!(lines.submission_line(7), Some(2));
+        assert_eq!(lines.submission_line(8), Some(3));
+
+        // A script file's program is the text itself.
+        assert_eq!(ProgramLines::default().submission_line(3), Some(3));
     }
 
     #[test]
