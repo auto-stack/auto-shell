@@ -110,10 +110,11 @@ touched_goals: []
 - [x] T-03 接入交互会话和取消
   - owner_stage: work。消费 T-01 的会话与取消结论，复用 T-02 的回调和权限。固化真实终端驱动，跑 V-03/V-04，兑现 AC-03。
   - **2026-11-29 完成**（代码 `563928e`、`b018b01`，规范 `0f636e0`）：auto-lang PLAN-1157 交付状态携带内建后，`ash --script-engine av` 的交互会话按提交携带绑定（前导源码还原块声明、类型化读取还原绑定、保存尾巴交出每个绑定，只有成功的提交改变会话）；Ctrl+C 取消在途回转——子进程被回收、取消点之后的宿主调用不发生、提示符回来、会话继续可用。V-03/V-04 在真实控制台上通过（`ace_repl` 3 例全绿，5.14s），实测记录见 §8.11，SD-02 已按实测写进规范（§2～§8）。
-- [ ] T-04 跑回归并准备证据
+- [x] T-04 跑回归并准备证据
   - owner_stage: work。依赖 T-02/T-03。跑 V-05 与全部本计划用例，记录独立预期和两仓提交身份，起草 SD-01 及供 PLAN-984/SHELL 使用的逐项证据。兑现 AC-04。
   - **部分交付，未完成**（2026-11-28，`082bb09`）：SD-01 草稿 `docs/specs/script-runtime.md` 的稳定部分（选路、预处理、结局、观察面、平台、逐项支持范围与当前方言）；V-05 的 `-c` 对照一条已通过（§8.7）。见 §8.8。Shell 回调、结构化值、会话与取消四项在规范中标「未支持」；全部用例的重放与 PLAN-984/SHELL 逐项证据仍依赖 T-02 余下部分与 T-03。PLAN-984/SHELL 的逐项覆盖表已按当前状态起草（§8.9，`f515da6`）。
   - **继续交付，未完成**（2026-11-28，`f052702`）：SD-01 按 T-02 余下部分的实测改写——宿主回调与结构化值改为已交付（新的 §6），`exit` 的退出码、策略拒绝的结局、新车道的方言都按实测写明；§8.9 的覆盖表同步更新。会话与取消两项仍标「未支持」，等 T-03。
+  - **2026-11-29 完成**（代码尖端 `8b68213`，其后只有文档提交）：全部用例在当前尖端重放——`ace_script` 14 例、`ace_repl` 3 例全绿，`-p ash` 175 例全绿，`-p auto-shell` 819 过 1 红（既有的 `test_auto_expression_execution`）；五个受控变异各让恰好一条对应用例变红；验证命令、平台、两仓提交身份与 PLAN-984/SHELL 的逐项证据见 §8.12 与 §8.9。兑现 AC-04。
   - **继续交付，未完成**（2026-11-29，`0f636e0`）：SD-02 把会话与取消两项按 T-03 的实测改为已交付（规范新的「会话携带」「取消」两小节，§2、§3、§4、§5、§7、§8 同步）；§8.9 的「取消子进程回收」改为已覆盖。余下：全部用例的重放与 PLAN-984/SHELL 的逐项证据。
 - [ ] T-05 独立复审
   - owner_stage: review。基于冻结提交重放 V-01～05，核对 AC-01～04、受影响入口及 SD-01。兑现 AC-05。
@@ -452,6 +453,50 @@ T-02 中不依赖宿主回调接口的部分。用户尚未就 §10 作出选择
 
 发现（不在本计划范围，记入 §10）：默认引擎交互式 `system()` 的死锁；ash-core 自己的单元测试在基面上编不过（`auto_val::Value` 没有 `as_uint`）；`frontend::tail_cmd::tests::spill_writes_readable_unique_files` 在整轮 `-p ash --lib` 里红、单跑绿（待 T-04 与基面对照）。
 
+#### 8.12 T-04 全量重放与证据（2026-11-29，代码尖端 `8b68213`）
+
+验证命令与身份（冻结，供 PLAN-984/SHELL 回交）：
+
+- 平台：Windows x64（10.0.26200.9974），PowerShell 与 `ping` 为系统自带；Rust 工具链沿 `ash/rust-toolchain`（未在本步改动），`--offline`、`-j 4`。
+- auto-shell：分支 `plan-084-dev`，基线 `46bf489`，代码尖端 `8b68213`（本记录所在的提交在其后，只改文档）；基线修复单独合入 main（`a68d4aa`、`3b8352a`）。
+- auto-lang：master `4743bbd6c`（PLAN-1150 交付 `f217fe68e`、PLAN-1157 交付 `5d72517f3`，均已归档）；ash 经 `.worktrees/auto-lang` 这条 junction 依赖主检出。
+- 命令：`cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script`；`… --test ace_repl`；回归 `cargo test --offline -j 4 --no-fail-fast -p ash` 与 `-p auto-shell`（在 `ash/` 下）。
+
+结果：
+
+| 范围 | 结果 | 用时 | 证据 |
+|---|---|---|---|
+| `ace_script`（V-01、V-02、V-05 及选路/结局/方言用例） | 14 例全绿 | 2.20s | `plan-artifacts/plan-084/t04-ash-regress-2.log` |
+| `ace_repl`（对照、V-03、V-04） | 3 例全绿 | 6.93s（三轮单独跑各 4.3～5.1s） | 同上 |
+| `-p ash`（含上面两组与 `ls_render`、`parity`、`examples_*`、`renderer_golden`、`completion_runtime`、lib 单元） | 175 过、0 红 | 50s | `t04-ash-regress-2.log` |
+| `-p auto-shell`（lib 单元与全部集成目标） | 819 过、1 红 | 47s | `t04-auto-shell-regress.log` |
+
+- 那 1 条红是 §8.6 既有的 `shell::tests::test_auto_expression_execution`（本计划前后相同；§10）。与 §8.10 的记录相比，`-p auto-shell` 从 806 过变为 819 过，多的 13 条是 T-03 的单元用例（`script_session` 14 例减去切片 A 已有的 1 例）。
+- `-p ash` 第一次整轮（`t04-ash-regress.log`）有两处红，都不是产品缺陷：其一，`ace_repl` 在默认的并行线程下两例红（`open CONIN$: 句柄无效`）——驱动要让测试进程离开自己的控制台再挂到 Shell 的控制台上，三例同时做就互相抢；已让这一文件的用例排队（`bb4bef1`），并在打不开控制台句柄时结束 Shell（`8b68213`；此前那次失败留下了一个 `ash.exe`，占着二进制让下一次构建失败）。其二，lib 单元里 `frontend::tail_cmd::tests::within_limit_freezes_full` 红——`tail_cmd.rs` 没被本计划改过，原因是同一文件里的 `env_override_changes_threshold` 改进程级的 `ASH_TAIL_FREEZE_MAX`，与读它的两条用例并发（前一轮红的是 `spill_writes_readable_unique_files`，同一原因）；单独跑这组 9 例全绿。记入 §10。第二轮两处都没有再红。
+- ash-core 自己的单元测试在基面上就编不过（§10）；本计划对它的改动经 `ash` 的构建与 V-04 覆盖。
+
+判据区分力（五个受控变异，`plan-artifacts/plan-084/mutations.py`，日志 `t04-mutations.log`；每个变异构建并跑 `ace_repl` 后用 git 还原，最后还原态 3 例全绿）：
+
+| 变异 | 预期 | 实测 |
+|---|---|---|
+| M1 回调里的命令不放下 AutoScript 锁 | V-04 红（子进程起不来） | V-04 红，其余两例绿 |
+| M2 被打断的命令仍经回退重跑（谓词恒真） | V-04 红 | V-04 红，其余两例绿 |
+| M3 被打断的命令交回成宿主失败 | V-04 红 | V-04 红，其余两例绿 |
+| M4 会话不生成保存尾巴 | V-03 红 | V-03 红，其余两例绿 |
+| M5 Ctrl+C 时不保护 Shell（没有 `AvRunGuard`） | V-04 红 | V-04 红，其余两例绿 |
+
+与 §8.10 的变异检查（V-02）合计，V-01～V-05 各有能让它变红的错误实现。
+
+最终哈希（sha256 前 16 位，尖端）：`ace_script.rs` `ad3f344c605b00eb`；`ace_repl.rs` `8b3eefc7fe76822a`；`console_driver.rs` `081162d1b27c6eea`；`script_session.rs` `095bda53b412f326`；`script_engine_av.rs` `8121e9fec91c2b83`；`signal.rs` `af3f628f72e48393`；`shell.rs` `6bcf40199ada041b`；`repl.rs` `5c21f20f9d31f06c`；`main.rs` `6a56e1c53859fa93`；ash-core `external.rs` `ddc6f9c7b25d5589`；SD `2b32c85a5f921aeb`（`docs/specs/script-runtime.md`）。
+
+未覆盖与具名记录（交 PLAN-984/SHELL 时一并说明）：
+
+- 平台只有 Windows x64；`auto-lang-ace-host` 只在 Windows 编译，其他目标上 `av` 路径具名拒绝（代码路径，未实测）。
+- 仓内 35 个示例脚本在 `av` 上的逐个可用性没有测过（§8.9）。
+- 「标志不进入 `$@`」只经代码路径（规范 §7）。
+- 只有空白或注释的交互提交不运行（`empty`）只经代码路径与单元用例，没有控制台用例。
+- 交互会话里 `exit(code)`、heredoc 的拒绝、`--read-only` 等策略的组合没有控制台用例（CLI 入口各有）；它们走与 CLI 相同的回调与预处理，规范按代码路径写明。
+
 ## 9. 复审记录
 
 - 2026-11-28，`stage: new | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | next: work/T-01`。已核对现有 CLI、旧桥、ACE 接面与上游分工。T-01～06、AC-01～06 待实施或验收。本记录是计划交接。
@@ -507,6 +552,9 @@ T-02 中不依赖宿主回调接口的部分。用户尚未就 §10 作出选择
   - work 阶段负责的 AC 结果：AC-03 由 V-03/V-04 兑现（真实控制台，`ace_repl` 3 例全绿）；AC-01、AC-02 仍由 §8.10 的 V-01/V-02 兑现；AC-04 待 T-04 的全量重放。
   - 本步没有改目标、验收与阈值；SD-02 只把实测到的行为写进规范。计划文件与 `designs/041` 自本步起随分支入库（§4 第 4 条的归属问题仍待用户答复，入库不改变它）。
 
+- 2026-11-29，`stage: work | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | worktree_path: D:/autostack/auto-shell/.worktrees/plan-084-dev | branch: plan-084-dev | base_commit: 46bf489 | code_commit: 8b68213（T-03 `563928e`…`8b68213`）| spec_commit: 0f636e0 | dependency_revisions: auto-lang master 4743bbd6c | task_ids: T-01～T-04 完成 | evidence: §8.11、§8.12、§8.9 | next: review/T-05`。
+  - work 阶段负责的 AC 结果：AC-01～AC-04 全部由工作树内的用例兑现（`ace_script` 14 例、`ace_repl` 3 例、五个变异）；AC-05（评审）、AC-06（合入）待后续阶段。未改目标、验收与阈值。
+
 ## 10. 待澄清事项
 
 - 首轮批处理和交互是否能经现有公开接口共享脚本生命周期，以及交互文本/记录状态能否与 Shell 回调、子进程取消组合。由 T-01 提交实际入口、复现和结论。若需要更改 auto-lang 公共接口，明确具名变更与 owner 后交接，保留本试点相应验收条件。
@@ -529,5 +577,5 @@ T-02 中不依赖宿主回调接口的部分。用户尚未就 §10 作出选择
 
 - **[需路由，非本计划范围]** 默认引擎交互式 `system()` 死锁（2026-11-29，T-03 探针，`plan-artifacts/plan-084/pty/cdb-hang.txt`）：F2 提交运行期间 REPL 持有 AutoScript 锁，`execute_inner` 把 `system()` 的命令送去 `execute_auto`，`ShellHostBridge::system`（`host.rs:138`，持有 `HostState` 的互斥锁）→ … → `ShellHostImpl::begin_run` 再次锁同一把不可重入的锁。两半都来自 Plan 011（`77c062e`），早于本计划。候选路径的回调是 `ShellCallbacks { shell }`，不经那把锁，并在执行命令时暂时放下锁。建议路由给默认引擎宿主桥的属主。
 - **[需路由，非本计划范围]** ash-core 自己的单元测试在基面上编不过（2026-11-29，T-03）：`cd ash-core && cargo test --lib` 得 `E0599: no method named as_uint found for enum auto_val::Value`。本计划对 ash-core 的改动（`execute_external_if`）经 `ash` 的构建与 `ace_repl` 覆盖；ash-core 自身的测试归它的属主。
-- **[待 T-04 核对]** `frontend::tail_cmd::tests::spill_writes_readable_unique_files` 在整轮 `cargo test -p ash --lib` 里红、单跑绿（2026-11-29）。本计划没有碰 `tail_cmd.rs`；T-04 与基面对照后归类。
+- **[需路由，非本计划范围]** `frontend::tail_cmd` 的单元用例在整轮 `cargo test -p ash --lib` 里随负载翻红（2026-11-29，T-03/T-04 各见到一次，分别是 `spill_writes_readable_unique_files` 与 `within_limit_freezes_full`）：同文件的 `env_override_changes_threshold` 改进程级的 `ASH_TAIL_FREEZE_MAX`，与读它的用例并发；这组 9 例单独跑全绿。本计划没有碰 `tail_cmd.rs`。建议路由给它的属主（让这几条用例串行，或不经过进程环境）。
 - **[交接给嵌入宿主的后续]** 会话携带的三个边界（PLAN-1157 实测，SD-02 §6 写明）：保存量的是 JSON 文本，装进容器的 `system()` 输出不按长度计步——30 万行装进对象字面量一次 `run` 之后就超过 1 MiB（`DynTypeNodes`），所以会话里携带很大的命令输出要装在裸绑定里或先裁剪；`\u` 转义的代理对读回两个替换字符，宿主携带非 BMP 文本要写 UTF-8（ash 的 `Carried::Text` 经 `serde_json` 写出原始 UTF-8，不受影响）；类型里有不可携带叶子的绑定让整次提交失败。
