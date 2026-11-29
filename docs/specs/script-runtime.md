@@ -128,7 +128,7 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 | 错误与退出 | 已实测 | §4 |
 | 观察面 | 已实测 | §5 |
 | 方言 | 子集 | 见下方「`av` 当前的方言」 |
-| Shell 宿主回调 | 已实测 | §6。六个回调都经 Shell 执行（`export`、`system_status()` 各有用例）；策略拒绝（命令名与路径两级；路径一级逐个检查 Shell 打开的重定向目标，平台打开的路径（pipeline 段、`shell_query`、后台）与单条外部命令里本 Shell 未接管的剩余文本按结构规则整行拒绝，设备名除外）与宿主失败结束脚本（`av_path_level_refusal…`、`av_command_that_cannot_run…`、会话 `a_path_level_refusal_ends_a_session_submission`）；命令非零退出是结果；pipeline 的段与后台任务经平台回退、按结果交回（探针，无用例）；回调里 `source` 的嵌套派发被拒、外层继续（探针，无用例） |
+| Shell 宿主回调 | 已实测 | §6。六个回调都经 Shell 执行（`export`、`system_status()` 各有用例）；策略拒绝（命令名与路径两级；路径一级逐个检查 Shell 打开的重定向目标，设备名只对 Shell 自己打开的目标不检查；平台打开的路径（pipeline 段、`shell_query`、后台）与单条外部命令里本 Shell 未接管的剩余文本按结构规则整行拒绝，平台打开的行里字面量 `>` 照样拒）与宿主失败结束脚本（`av_path_level_refusal…`、`av_command_that_cannot_run…`、会话 `a_path_level_refusal_ends_a_session_submission`）；命令非零退出是结果；pipeline 的段与后台任务经平台回退、按结果交回（探针，无用例）；回调里 `source` 的嵌套派发被拒、外层继续（探针，无用例） |
 | 结构化值 | 已实测，有边界 | §6。记录可按下标与字段名读；动态值上的限制如上 |
 | 会话 | 已实测（Windows x64），有边界 | §6「会话携带」。跨提交携带文本、`int`、`bool`、`float`、记录、顶层函数与 `type` 声明，后到的 `type`（`fn` 之后、`pub` 修饰的也在内）可用（`v03_…`，十五次提交）；大括号在下一行（含中间隔一行注释）与跨行的声明头也按整段声明携带（`a_declaration_body_on_the_next_line…`）；失败的、`exit` 的、不可携带的、取消的提交不改变会话（`v03_…`、`v04_…`）；没闭合的构造在文本最后一行诊断（`v03_…`）；新进程不继承。边界如 §6 所列 |
 | 取消 | 已实测（Windows x64） | §6「取消」。Ctrl+C（也在 2 秒之后）结束在途的运行：子进程被回收、取消点之后的宿主调用不发生、提示符回来、会话继续可用（`v04_…`）。回调在途时不被打断是 auto-lang PLAN-1157 的实测，本仓按代码路径（用例里 `ping` 立刻退出） |
