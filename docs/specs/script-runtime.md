@@ -3,7 +3,7 @@
 - 规范 ID：`docs/specs/script-runtime.md`（SD-01，PLAN-084 建立；本仓首个 module Spec）
 - 实现：`ash/auto-shell/src/script_engine.rs`、`ash/auto-shell/src/script_engine_av.rs`、`ash/auto-shell/src/script_session.rs`（`AvSession`、`StateCarry`、`RunOutcome`）、`ash/auto-shell/src/signal.rs`（`AvRunGuard`、`run_cancelled`）、`ash/auto-shell/src/shell.rs`（`execute_script_content_as`、`execute_script_in_session`、`execute_capture_for_av`、`execute_query_for_av`）、`ash/auto-shell/src/host.rs`（退出锁存）、`ash/ash/src/frontend/repl.rs`（`set_script_engine`）、`ash/ash/src/main.rs`、`ash-core/src/cmd/external.rs`（`execute_external_if`、`not_started`/`ProgramNotFound`）、`ash-core/src/security.rs`（`DeniedReason` 作为诊断，供调用方按类型区分拒绝）
 - 设计依据：[设计 041](../../designs/041-ace-script-runtime.md)、[设计 039](../../designs/039-shell-structured-interop.md)
-- 状态：全部交付。引擎选路、预处理复用、错误映射、观察面、平台契约、Shell 宿主回调、结构化值、交互会话与执行中取消都已实测，逐项见 §7（每行注明判据是用例还是代码路径）。来源计划：[PLAN-084](../plans/084-ace-av-script-pilot.md) §8。宿主回调车道由 auto-lang 的 PLAN-1150 交付，状态携带内建由 auto-lang 的 PLAN-1157 交付。
+- 状态：全部交付。引擎选路、预处理复用、错误映射、观察面、平台契约、Shell 宿主回调、结构化值、交互会话与执行中取消都已实测，逐项见 §7（每行注明判据是用例还是代码路径）。来源计划：[PLAN-084](../plans/archive/084-ace-av-script-pilot.md) §8。宿主回调车道由 auto-lang 的 PLAN-1150 交付，状态携带内建由 auto-lang 的 PLAN-1157 交付。
 
 ## 1. 范围
 

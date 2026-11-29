@@ -1,6 +1,6 @@
 # 041 — AutoShell 的 ACE 脚本运行时
 
-> 决策日期 2026-11-28。当前 `ash` 仍嵌入 AutoVM。首轮 AV 接入见 [PLAN-084](../docs/plans/084-ace-av-script-pilot.md)。
+> 决策日期 2026-11-28。当前 `ash` 仍嵌入 AutoVM。首轮 AV 接入见 [PLAN-084](../docs/plans/archive/084-ace-av-script-pilot.md)。
 
 ## 1. 应用与脚本的职责
 

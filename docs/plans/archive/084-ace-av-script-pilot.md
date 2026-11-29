@@ -1,10 +1,11 @@
 ---
 plan_id: PLAN-084
-status: reviewed
+status: archived
+completion_kind: delivered
 feature_name: AutoShell AV 脚本接入试点
 author: [agent]
 created_at: 2026-11-28T08:15:23+08:00
-updated_at: 2026-11-29T18:58:00+08:00
+updated_at: 2026-11-29T19:10:00+08:00
 plan_revision: 1
 current_step: 6
 total_steps: 6
@@ -29,13 +30,13 @@ touched_goals: []
 
 ## 2. 架构方案
 
-沿 [设计 041](../../designs/041-ace-script-runtime.md) 在 `auto-shell` 的脚本执行边界接入 ACE。CLI 进程显式选 AV，Rust Shell 保有命令执行和终端。批处理使用合适的公开工程或脚本入口，交互使用满足试点能力的公开 AV 会话。具体接口及两入口的复用方式由 T-01 根据真实行为确定。
+沿 [设计 041](../../../designs/041-ace-script-runtime.md) 在 `auto-shell` 的脚本执行边界接入 ACE。CLI 进程显式选 AV，Rust Shell 保有命令执行和终端。批处理使用合适的公开工程或脚本入口，交互使用满足试点能力的公开 AV 会话。具体接口及两入口的复用方式由 T-01 根据真实行为确定。
 
 脚本侧保留 `system()` 文本捕获与 `>` 结构化查询的区别。回调经原 Shell 权限和执行路径，AV 执行错误终止本次求值并按入口契约报告。执行过程不尝试换引擎重跑。原 CLI 默认仍选择旧路径，先用显式候选完成验收。
 
 ## 3. 技术栈
 
-- 产品入口为 [`ash` crate](../../ash/ash/Cargo.toml)，宿主实现位于 [`auto-shell` crate](../../ash/auto-shell/Cargo.toml)。沿用现有 Rust 命令、Atom 管道和终端。
+- 产品入口为 [`ash` crate](../../../ash/ash/Cargo.toml)，宿主实现位于 [`auto-shell` crate](../../../ash/auto-shell/Cargo.toml)。沿用现有 Rust 命令、Atom 管道和终端。
 - ACE 候选接口来自 auto-lang 的 `auto-lang-core` 和 `auto-lang-ace-host`。以发布在主线的公开嵌入接口与 T-01 的真调用为依据。
 - 回归沿用 Cargo 集成测试及生成的 `CARGO_BIN_EXE_ash`。Windows 交互入口使用可发送真实 Ctrl-C、可观察进程状态的终端或 ConPTY。
 
@@ -52,8 +53,8 @@ touched_goals: []
 3. 分支提交去向：现在单独合入 main。先走独立流程——对当前依赖主干重新验证、独立复审，再 ff-only 落地。main 检出上与本计划无关的未提交改动（`editor_overlay/mod.rs` 的 F5 别名与 `README.md`）不属于本计划，落地不触碰它们；它们的归属仍需其属主处理。
 4. 计划起草文档（本计划文件、`designs/041`、`NEXT.md`、`roadmap.md`、`for-internal.md`、`designs/037`）尚未入库，由谁提交用户未答复，仍待定。
 
-- auto-shell 主线基线为 `46bf489753ac`。[`main.rs`](../../ash/ash/src/main.rs) 的 stdin、脚本文件和交互分支分别创建或持有 Shell。[`shell.rs`](../../ash/auto-shell/src/shell.rs) 用 `AutovmReplSession` 求值，并从会话读变量、函数和显示结果。[`host.rs`](../../ash/auto-shell/src/host.rs) 的旧桥限定在调用线程和求值期间。
-- [设计 039](../../designs/039-shell-structured-interop.md) 和 [PLAN-082](archive/082-shell-structured-interop.md) 定义了原脚本的捕获与命令块行为。试点用同一源码，保留独立预期。现有 `ash` 的输出作为对照。
+- auto-shell 主线基线为 `46bf489753ac`。[`main.rs`](../../../ash/ash/src/main.rs) 的 stdin、脚本文件和交互分支分别创建或持有 Shell。[`shell.rs`](../../../ash/auto-shell/src/shell.rs) 用 `AutovmReplSession` 求值，并从会话读变量、函数和显示结果。[`host.rs`](../../../ash/auto-shell/src/host.rs) 的旧桥限定在调用线程和求值期间。
+- [设计 039](../../../designs/039-shell-structured-interop.md) 和 [PLAN-082](082-shell-structured-interop.md) 定义了原脚本的捕获与命令块行为。试点用同一源码，保留独立预期。现有 `ash` 的输出作为对照。
 - auto-lang 调研基线为 `7a6aab5a4a67`。该仓 PLAN-984/EMBED 已实测通用宿主、项目入口、有限的会话隔离与权限拒绝，PLAN-985 的 M2A-08 已有主线收据 `95c7fbad8`。PLAN-984/SHELL 仍待验收。其完整范围还包括原闭包、`try/catch`、结构化管道和产品回归。本试点按实际覆盖行交证据。
 - auto-lang 的 `docs/specs/ace-migration/m2-os-apps.md` 记录了参考工程入口对 argv/stdin 的具名拒绝。这里的 `ash -s` 应由 Shell 读 stdin 得到源码，再交 ACE。`docs/specs/ace-migration/m2-sessions.md` 所述参考会话以 int/bool 为主，未覆盖本试点要求的持久文本、结构化值和宿主回调。取消、状态和回调需由 T-01 核实适用路径。
 - auto-shell 当前无 `docs/specs/`。现有设计与源码用于确定当前行为，本计划拟在交付时新增脚本运行时规范。
@@ -61,7 +62,7 @@ touched_goals: []
 ## 5. 详细设计
 
 - **选路与输入。** 在 CLI 启动时选择脚本执行层。T-01 冻结试点开关及失败诊断，并登记参与的 CLI 入口。未选择候选时沿当前默认路径。显式选择 AV 后，能力缺失、拒绝和运行错误由该路径报告。复用现有脚本预处理，使 `>` 语法糖走同一套展开规则。
-- **值和错误。** 试点固定 UTF-8 文本、Shell 退出状态及能在脚本里索引和访问字段的记录数组。以 [设计 039](../../designs/039-shell-structured-interop.md) 的可观察行为为基准。对空结果、权限拒绝和绑定或求值失败分别记录预期。继续由 Shell 决定输出目的地、脚本退出和诊断呈现。
+- **值和错误。** 试点固定 UTF-8 文本、Shell 退出状态及能在脚本里索引和访问字段的记录数组。以 [设计 039](../../../designs/039-shell-structured-interop.md) 的可观察行为为基准。对空结果、权限拒绝和绑定或求值失败分别记录预期。继续由 Shell 决定输出目的地、脚本退出和诊断呈现。
 - **回调、状态与取消。** 回调仅能访问当前求值关联的 Shell 及其权限。T-01 核查 ACE 执行与回调的线程、请求/会话生命周期、取消和关闭。T-02/T-03 实现对应所有权边界。已关闭或取消的请求不能触发迟到的 Shell 动作。试点中的读写和进程效果必须走现有 Shell 策略，权限未绑定时明确拒绝。
 - **能力核对。** T-01 用同一真实脚本的最小组成验证文本、记录、回调、会话持久和取消所用的公开接口，并记录提交、实际接口、输出、错误、线程以及剩余缺口。若能力只能在互不组合的专用入口运行，报告缺失公共接面和最小复现，按相应 auto-lang owner 交接。受影响的 T-02/T-03 验收等接口可用后继续。
 
@@ -1004,6 +1005,13 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
   - 这是本计划第一个 `pass`，绑定 `plan_revision: 1` 与 `reviewed_commit: e022e9b`；工作树全程未被改动，上一轮报告的并发写入没有重现。
   - 三条备注已在送审后的一个文档专用提交里处置（R-87 规范格子改写、R-88 记录里注明汇总行、R-89 历史行加交叉引用），见 §8.27。该提交只改 `docs/`，代码与依赖与 `e022e9b` 相同，按 merge 的 documentation-only descendant 规则作为交付提交的文档后代。
 
+- 2026-11-29，`stage: merge | plan_id: PLAN-084 | plan_revision: 1 | delivery_commit: 1eaa7b9 | outcome: pass`。收据键 `PLAN-084:r1`。
+  - `prepared`：评审通过的 `reviewed_commit` `e022e9b`（代码尖端 `432cb12`、规范 `313aa7f`）；main 基线 `3b8352a`（比分支多一个纯注释提交 `ash/Cargo.toml` 头注释）；规范目标 `docs/specs/script-runtime.md` 已在分支内；交付提交是评审提交的**文档后代** `1eaa7b9`——`git diff e022e9b..1eaa7b9 -- ash ash-core designs` 为空，只有 `docs/` 与本计划的记录，符合 merge 的 documentation-only descendant 规则。
+  - `landed`：分支 rebase 到 `3b8352a` 后与 rebase 前**逐补丁相等**（`git range-diff a68d4aa..bad6df4 3b8352a..1eaa7b9`：59/59 全部 `=`，没有 `!`/`<`/`>`），旧→新映射可见于同一输出（`e022e9b→3e8d24f`、`432cb12→87b98c7`、`313aa7f→3132d25`、`bad6df4→1eaa7b9`）；main 以 `--ff-only` 前进到 `1eaa7b9`：`git rev-list --merges 3b8352a..HEAD` 为 0，`git rev-parse main plan-084-dev` 两者相同，共 59 个提交。
+  - `canonical_verified`：`docs/specs/script-runtime.md` 在 main 上（`313aa7f` 的规范内容 + 指向归档计划的链接），sha256 前 16 位 `eac0b81699d4c3e4`；`designs/041-ace-script-runtime.md` 的链接改到 `docs/plans/archive/084-…`，sha256 `f34f74d8a7c156aa`。main 冒烟：`cargo test --offline -j 4 -p ash --test ace_script` 22/22（3.54s），工作树里别的属主的未提交改动（`README.md`、`editor_overlay/mod.rs`、`designs/037`、`docs/for-internal.md`、`docs/plans/NEXT.md`、`docs/roadmap.md`）原样保留、未触碰。
+  - `archived`：`docs/plans/archive/084-ace-av-script-pilot.md`（sha256 前 16 位 `53398aa6b20cc9bc` 在写收据前；本提交后由计划自身内容决定），`status: archived`、`completion_kind: delivered`；计划内相对链接按新层级改写（`../../designs`→`../../../designs`、`../../ash`→`../../../ash`、`archive/082-…`→`082-…`、auto-lang 的路径各加一层）；主检出的未跟踪草稿（`designs/041` 与旧计划文件）在落地前核对为与分支版本相同/被取代后移除。
+  - `cleaned`：见下一条（worktree、分支与 `plan-artifacts/plan-084/` 清理完之后补记）。
+
 ## 10. 待澄清事项
 
 - 首轮批处理和交互是否能经现有公开接口共享脚本生命周期，以及交互文本/记录状态能否与 Shell 回调、子进程取消组合。由 T-01 提交实际入口、复现和结论。若需要更改 auto-lang 公共接口，明确具名变更与 owner 后交接，保留本试点相应验收条件。
@@ -1022,7 +1030,7 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
   - `shell::tests::test_auto_expression_execution` 失败：REPL 对数组字面量的显示退化为 `<obj#…>`（§8.6）。它会让 `cargo test -p auto-shell` 整体报红，CI 的同名步骤也会红。
   - CI 从 GitHub 拉取 auto-lang，而本地 `origin/master` 落后本地 master 426 个提交，CI 的实际结果无法在本地判定。
   - `ash/Cargo.toml` 头注释里「三个成员」一段早已过时（`ash-tui` 已在 PLAN-071 并入），与本次改动无关，未改。
-- **[合入前置，T-06]** 本计划的起草簿记至今没有入库，在主检出上是未提交或未跟踪状态：本计划文件、`designs/041-ace-script-runtime.md`、`docs/plans/NEXT.md`、`docs/roadmap.md`、`docs/for-internal.md`、`designs/037` 的路线更新。SD-01（`082bb09`）里指向设计与本计划的链接要等它们入库才能解析；归档时还要把指向本计划的相对链接改到 `archive/`。我没有替起草方提交这些文件。
+- **[合入前置，T-06，部分解决]** 本计划的起草簿记原来只在主检出的未提交/未跟踪状态。T-06 把属于本计划的部分入库：计划文件、`designs/041-ace-script-runtime.md`、`docs/specs/script-runtime.md` 与指向本计划的链接改写。`docs/plans/NEXT.md`、`docs/roadmap.md`、`docs/for-internal.md`、`designs/037` 的路线更新是主检出上别的属主的未提交改动（§4 第 3、4 条），T-06 按约定没有触碰、也没有提交它们；归档后这两处指针仍待其属主按本计划的 `status: archived` 更新。
 
 - **[需路由，非本计划范围]** 默认引擎交互式 `system()` 死锁（2026-11-29，T-03 探针，`plan-artifacts/plan-084/pty/cdb-hang.txt`）：F2 提交运行期间 REPL 持有 AutoScript 锁，`execute_inner` 把 `system()` 的命令送去 `execute_auto`，`ShellHostBridge::system`（`host.rs:138`，持有 `HostState` 的互斥锁）→ … → `ShellHostImpl::begin_run` 再次锁同一把不可重入的锁。两半都来自 Plan 011（`77c062e`），早于本计划。候选路径的回调是 `ShellCallbacks { shell }`，不经那把锁，并在执行命令时暂时放下锁。建议路由给默认引擎宿主桥的属主。
 - **[需路由，非本计划范围]** ash-core 自己的单元测试在基面上编不过（2026-11-29，T-03）：`cd ash-core && cargo test --lib` 得 `E0599: no method named as_uint found for enum auto_val::Value`。本计划对 ash-core 的改动（`execute_external_if`）经 `ash` 的构建与 `ace_repl` 覆盖；ash-core 自身的测试归它的属主。
