@@ -1403,6 +1403,34 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 "the second redirect did not write"
             );
 
+            // R-78/R-83: an empty quoted target is dropped from the text ash
+            // parses while the platform concatenates what is left — on a
+            // platform-opened line too (the structural rule refuses the `>`).
+            let empty = ash(
+                &sb,
+                &[
+                    "--sandbox",
+                    sb.cwd.to_str().expect("utf-8 cwd"),
+                    "--script-engine",
+                    "av",
+                    "-s",
+                ],
+                Some(
+                    "var v = shell_query(\"cmd /c echo hi > \\\"\\\"..\\\\r83_q.txt\")\n\
+                     print(\"after-\" + \"q\")\n",
+                ),
+            );
+            assert_eq!(empty.code, 1, "stderr: {}", empty.stderr);
+            assert!(
+                empty.stderr.contains("shell.denied"),
+                "stderr: {}",
+                empty.stderr
+            );
+            assert!(
+                !sb._root.join("r83_q.txt").exists(),
+                "the empty quoted target did not write outside"
+            );
+
             // R-76: cmd strips `^` from a redirect target, so `^..\f` is `..\f` for
             // it while a lexical resolve reads a directory named `^..` — the
             // caret is taken off here too, and the real target is outside.
@@ -1448,6 +1476,168 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 read.stdout.ends_with(b"read-ok\n"),
                 "stdout: {:?}",
                 read.stdout
+            );
+        },
+    );
+}
+
+/// R-82: on the single-command path the shell takes over a redirect only when
+/// `parse_redirect` returns one. A target that is an empty quoted string
+/// (`> ""..\x`) is dropped from the cleaned text and returned as "no
+/// redirect", so the platform receives the line with the `>` still live — the
+/// branch that runs the *original* text is the one the structural rule has to
+/// check. Each shape is refused under all three restrictions, and two controls
+/// show the legs bite: with no flag the same line writes outside, and a
+/// redirect the shell opens itself inside the root still works.
+#[test]
+fn av_empty_quoted_target_on_a_single_command_is_refused() {
+    timed(
+        "av_empty_quoted_target_on_a_single_command_is_refused",
+        || {
+            let sb = Sandbox::new();
+            let root = sb.cwd.to_str().expect("utf-8 cwd");
+            // (file name the platform would open, script line)
+            let writes: [(&str, &str); 7] = [
+                (
+                    "r82_out.txt",
+                    "system(\"cmd /c echo hi > \\\"\\\"..\\\\r82_out.txt\")\n",
+                ),
+                (
+                    "r82_app.txt",
+                    "system(\"cmd /c echo hi >> \\\"\\\"..\\\\r82_app.txt\")\n",
+                ),
+                (
+                    "r82_err.txt",
+                    "system(\"cmd /c echo hi 2>\\\"\\\"..\\\\r82_err.txt\")\n",
+                ),
+                (
+                    "r82_eapp.txt",
+                    "system(\"cmd /c echo hi 2>>\\\"\\\"..\\\\r82_eapp.txt\")\n",
+                ),
+                (
+                    "r82_space.txt",
+                    "system(\"cmd /c echo hi > \\\"\\\" ..\\\\r82_space.txt\")\n",
+                ),
+                (
+                    "r82_single.txt",
+                    "system(\"cmd /c echo hi > ''..\\\\r82_single.txt\")\n",
+                ),
+                (
+                    "r82_chain.txt",
+                    "system(\"cmd /c echo hi > \\\"\\\"..\\\\r82_chain.txt && echo x\")\n",
+                ),
+            ];
+            let restrictions: [(Vec<&str>, &str); 3] = [
+                (vec!["--read-only"], "--read-only"),
+                (vec!["--sandbox", root], "--sandbox"),
+                (vec!["--writable", root], "--writable"),
+            ];
+            for (name, line) in writes {
+                for (flags, label) in &restrictions {
+                    let mut args = flags.clone();
+                    args.extend(["--script-engine", "av", "-s"]);
+                    let run = ash(
+                        &sb,
+                        &args,
+                        Some(&format!("{line}print(\"after-\" + \"r82\")\n")),
+                    );
+                    assert!(
+                        run.stdout.is_empty(),
+                        "{label} {line}: nothing after the call runs: {:?}",
+                        run.stdout
+                    );
+                    assert_eq!(run.code, 1, "{label} {line}: stderr: {}", run.stderr);
+                    assert!(
+                        run.stderr.contains("shell.denied"),
+                        "{label} {line}: stderr: {}",
+                        run.stderr
+                    );
+                    assert!(
+                        !sb._root.join(name).exists(),
+                        "{label} {line}: the platform opened the file outside"
+                    );
+                }
+            }
+
+            // A read through the same shape leaves the root too.
+            fs::write(sb._root.join("r82_in.txt"), "secret\n").expect("the outside file");
+            for (flags, label) in &restrictions[1..] {
+                let mut args = flags.clone();
+                args.extend(["--script-engine", "av", "-s"]);
+                let run = ash(
+                    &sb,
+                    &args,
+                    Some(
+                        "var v = system(\"cmd /c findstr secret < \\\"\\\"..\\\\r82_in.txt\")\n\
+                     print(\"after-\" + \"read\")\n",
+                    ),
+                );
+                assert_eq!(run.code, 1, "{label}: stderr: {}", run.stderr);
+                assert!(
+                    run.stderr.contains("shell.denied"),
+                    "{label}: stderr: {}",
+                    run.stderr
+                );
+                assert!(
+                    run.stdout.is_empty(),
+                    "{label}: the outside file was not read: {:?}",
+                    run.stdout
+                );
+            }
+
+            // Control 1: the shape is live — with no restriction the platform
+            // writes the file outside (cmd's `echo hi >` keeps the space).
+            let live = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("system(\"cmd /c echo hi > \\\"\\\"..\\\\r82_live.txt\")\n"),
+            );
+            assert_eq!(live.code, 0, "stderr: {}", live.stderr);
+            assert_eq!(
+                fs::read_to_string(sb._root.join("r82_live.txt"))
+                    .expect("written without a policy")
+                    .trim(),
+                "hi"
+            );
+
+            // Control 2: a redirect the shell opens itself inside the root is the
+            // documented way to write under a restriction.
+            let inside = ash(
+                &sb,
+                &["--sandbox", root, "--script-engine", "av", "-s"],
+                Some("system(\"cmd /c echo hi > r82_inside.txt\")\nprint(\"inside-\" + \"ok\")\n"),
+            );
+            assert_eq!(inside.code, 0, "stderr: {}", inside.stderr);
+            assert!(
+                inside.stdout.ends_with(b"inside-ok\n"),
+                "stdout: {:?}",
+                inside.stdout
+            );
+            assert!(
+                sb.cwd.join("r82_inside.txt").exists(),
+                "the in-root redirect the shell opens still works"
+            );
+
+            // R-83: the structural rule itself. A redirect the platform opens is
+            // refused whole even when its target is inside the root — the modelled
+            // check this rule replaced resolved `in.txt` to the cwd and allowed it
+            // — and the refusal names the rule.
+            let structural = ash(
+            &sb,
+            &["--sandbox", root, "--script-engine", "av", "-s"],
+            Some("var v = shell_query(\"cmd /c echo hi > in_r83.txt\")\nprint(\"after-\" + \"s\")\n"),
+        );
+            assert_eq!(structural.code, 1, "stderr: {}", structural.stderr);
+            assert!(
+                structural.stderr.contains("shell.denied")
+                    && structural.stderr.contains("platform-line"),
+                "stderr: {}",
+                structural.stderr
+            );
+            assert!(
+                structural.stdout.is_empty() && !sb.cwd.join("in_r83.txt").exists(),
+                "nothing after the refused call ran: {:?}",
+                structural.stdout
             );
         },
     );

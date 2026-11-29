@@ -1015,8 +1015,17 @@ impl Shell {
         // after the redirects this shell opens is checked as the platform will
         // see it — a redirect or an expansion there is refused under a path
         // restriction. The redirect this shell opens is checked at its open.
+        // PLAN-084 R-82: with no redirect taken over (`redirect == None`) the
+        // branches below run the *original* text, so that is what is checked —
+        // `parse_redirect` drops a redirect whose target is empty (`> ""..\x`)
+        // from `clean_input` while the `>` stays live for the platform.
         if is_external {
-            self.check_redirect_targets(&clean_input)?;
+            let checked = if redirect.is_some() {
+                clean_input.as_str()
+            } else {
+                input
+            };
+            self.check_redirect_targets(checked)?;
         }
 
         let args_vec: Vec<String> = args.to_vec();
