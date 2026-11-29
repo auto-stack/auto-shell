@@ -175,9 +175,17 @@ fn switch_rejects_unknown_names_and_missing_values() {
         let sb = Sandbox::new();
         let script = sb.script("free.ash", FREE_SCRIPT);
 
-        let unknown = ash(&sb, &["--script-engine", "bogus", script.to_str().unwrap()], None);
+        let unknown = ash(
+            &sb,
+            &["--script-engine", "bogus", script.to_str().unwrap()],
+            None,
+        );
         assert_eq!(unknown.code, 2, "usage error");
-        assert!(unknown.stdout.is_empty(), "nothing runs: {:?}", unknown.stdout);
+        assert!(
+            unknown.stdout.is_empty(),
+            "nothing runs: {:?}",
+            unknown.stdout
+        );
         assert!(
             unknown.stderr.contains("unknown engine `bogus`"),
             "stderr: {}",
@@ -204,7 +212,11 @@ fn switch_rejects_unknown_names_and_missing_values() {
             option_as_value.stderr
         );
 
-        assert!(sb.trace().is_empty(), "no engine dispatched: {:?}", sb.trace());
+        assert!(
+            sb.trace().is_empty(),
+            "no engine dispatched: {:?}",
+            sb.trace()
+        );
     });
 }
 
@@ -222,24 +234,30 @@ fn switch_rejects_unknown_names_and_missing_values() {
 /// dispatched (the flag has no effect on the command path).
 #[test]
 fn v05_rust_command_path_is_identical_with_the_flag_on_and_off() {
-    timed("v05_rust_command_path_is_identical_with_the_flag_on_and_off", || {
-        let sb = Sandbox::new();
-        // (command, expected exit): a structured pipeline, a builtin echo and
-        // a failing external command (the system-shell fallback path).
-        for (command, code) in [
-            ("ls | sort .name", 0),
-            ("echo hello", 0),
-            ("nosuchcmd_zz", 1),
-        ] {
-            let off = ash(&sb, &["-c", command], None);
-            let on = ash(&sb, &["--script-engine", "av", "-c", command], None);
-            assert_eq!(on.stdout, off.stdout, "stdout differs for `{command}`");
-            assert_eq!(on.stderr, off.stderr, "stderr differs for `{command}`");
-            assert_eq!(on.code, off.code, "exit differs for `{command}`");
-            assert_eq!(off.code, code, "existing exit contract for `{command}`");
-        }
-        assert!(sb.trace().is_empty(), "no script engine on the command path");
-    });
+    timed(
+        "v05_rust_command_path_is_identical_with_the_flag_on_and_off",
+        || {
+            let sb = Sandbox::new();
+            // (command, expected exit): a structured pipeline, a builtin echo and
+            // a failing external command (the system-shell fallback path).
+            for (command, code) in [
+                ("ls | sort .name", 0),
+                ("echo hello", 0),
+                ("nosuchcmd_zz", 1),
+            ] {
+                let off = ash(&sb, &["-c", command], None);
+                let on = ash(&sb, &["--script-engine", "av", "-c", command], None);
+                assert_eq!(on.stdout, off.stdout, "stdout differs for `{command}`");
+                assert_eq!(on.stderr, off.stderr, "stderr differs for `{command}`");
+                assert_eq!(on.code, off.code, "exit differs for `{command}`");
+                assert_eq!(off.code, code, "existing exit contract for `{command}`");
+            }
+            assert!(
+                sb.trace().is_empty(),
+                "no script engine on the command path"
+            );
+        },
+    );
 }
 
 /// V-05's second leg: the pilot script on the DEFAULT engine is unchanged —
@@ -260,12 +278,19 @@ fn v05_default_engine_still_runs_the_pilot_script() {
         assert_eq!(file.code, 0);
 
         // The explicit default name selects the same path.
-        let explicit = ash(&sb, &["--script-engine", "autovm", "-s"], Some(PILOT_SCRIPT));
+        let explicit = ash(
+            &sb,
+            &["--script-engine", "autovm", "-s"],
+            Some(PILOT_SCRIPT),
+        );
         assert_eq!(explicit.stdout, b"a.txt:b.txt\nmarker\n");
         assert_eq!(explicit.code, 0);
 
         let trace = sb.trace();
-        assert!(trace.iter().all(|line| line.starts_with("engine=autovm ")), "{trace:?}");
+        assert!(
+            trace.iter().all(|line| line.starts_with("engine=autovm ")),
+            "{trace:?}"
+        );
         assert_eq!(
             trace,
             vec![
@@ -294,13 +319,21 @@ fn av_runs_a_callback_free_script_from_stdin_and_file() {
         assert_eq!(stdin.code, 0);
 
         let script = sb.script("free.ash", FREE_SCRIPT);
-        let file = ash(&sb, &["--script-engine", "av", script.to_str().unwrap()], None);
+        let file = ash(
+            &sb,
+            &["--script-engine", "av", script.to_str().unwrap()],
+            None,
+        );
         assert_eq!(file.stdout, FREE_STDOUT);
         assert!(file.stderr.is_empty(), "stderr: {}", file.stderr);
         assert_eq!(file.code, 0);
 
         // The flag may follow the script name (it is never a script argument).
-        let after = ash(&sb, &[script.to_str().unwrap(), "--script-engine", "av"], None);
+        let after = ash(
+            &sb,
+            &[script.to_str().unwrap(), "--script-engine", "av"],
+            None,
+        );
         assert_eq!(after.stdout, FREE_STDOUT);
         assert_eq!(after.code, 0);
 
@@ -319,52 +352,63 @@ fn av_runs_a_callback_free_script_from_stdin_and_file() {
 /// is a named diagnostic that names its line.
 #[test]
 fn av_diagnostics_name_the_unsupported_construct_and_its_line() {
-    timed("av_diagnostics_name_the_unsupported_construct_and_its_line", || {
-        let sb = Sandbox::new();
-        // stderr stream.
-        let eprint = ash(&sb, &["--script-engine", "av", "-s"], Some("eprint(\"warn\")\n"));
-        assert!(eprint.stdout.is_empty());
-        assert_eq!(eprint.stderr, "warn\n");
-        assert_eq!(eprint.code, 0);
+    timed(
+        "av_diagnostics_name_the_unsupported_construct_and_its_line",
+        || {
+            let sb = Sandbox::new();
+            // stderr stream.
+            let eprint = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("eprint(\"warn\")\n"),
+            );
+            assert!(eprint.stdout.is_empty());
+            assert_eq!(eprint.stderr, "warn\n");
+            assert_eq!(eprint.code, 0);
 
-        // A construct outside the profile: compile-time diagnostic naming the
-        // construct's own line (line 1 is a leading comment the pass keeps as
-        // a blank line, so it agrees with the original).
-        let unsupported = ash(
-            &sb,
-            &["--script-engine", "av", "-s"],
-            Some("// leading comment\nvar i = 0\nwhile i < 3 {\n    i = i + 1\n}\nprint(i)\n"),
-        );
-        assert!(unsupported.stdout.is_empty(), "nothing runs");
-        assert_eq!(unsupported.code, 1);
-        assert!(
-            unsupported.stderr.contains(
-                "Error: script engine 'av': text diagnostic `source.unsupported` \
+            // A construct outside the profile: compile-time diagnostic naming the
+            // construct's own line (line 1 is a leading comment the pass keeps as
+            // a blank line, so it agrees with the original).
+            let unsupported = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("// leading comment\nvar i = 0\nwhile i < 3 {\n    i = i + 1\n}\nprint(i)\n"),
+            );
+            assert!(unsupported.stdout.is_empty(), "nothing runs");
+            assert_eq!(unsupported.code, 1);
+            assert!(
+                unsupported.stderr.contains(
+                    "Error: script engine 'av': text diagnostic `source.unsupported` \
                  (line 3 of the rewritten program): `while` is not part of this source profile"
-            ),
-            "stderr: {}",
-            unsupported.stderr
-        );
+                ),
+                "stderr: {}",
+                unsupported.stderr
+            );
 
-        // A runtime trap stops the program before the next statement.
-        let trap = ash(
-            &sb,
-            &["--script-engine", "av", "-s"],
-            Some("print(1 / 0)\nprint(\"unreachable\")\n"),
-        );
-        assert!(trap.stdout.is_empty(), "unreachable must not print");
-        assert_eq!(trap.code, 1);
-        assert!(trap.stderr.contains("av.trap/DivByZero"), "stderr: {}", trap.stderr);
+            // A runtime trap stops the program before the next statement.
+            let trap = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("print(1 / 0)\nprint(\"unreachable\")\n"),
+            );
+            assert!(trap.stdout.is_empty(), "unreachable must not print");
+            assert_eq!(trap.code, 1);
+            assert!(
+                trap.stderr.contains("av.trap/DivByZero"),
+                "stderr: {}",
+                trap.stderr
+            );
 
-        assert_eq!(
-            sb.trace(),
-            vec![
-                "engine=av entry=stdin outcome=ok",
-                "engine=av entry=stdin outcome=text/source.unsupported",
-                "engine=av entry=stdin outcome=run/av.trap/DivByZero",
-            ]
-        );
-    });
+            assert_eq!(
+                sb.trace(),
+                vec![
+                    "engine=av entry=stdin outcome=ok",
+                    "engine=av entry=stdin outcome=text/source.unsupported",
+                    "engine=av entry=stdin outcome=run/av.trap/DivByZero",
+                ]
+            );
+        },
+    );
 }
 
 /// Empty and comment-only scripts are successful no-ops.
@@ -380,7 +424,10 @@ fn av_empty_and_comment_only_scripts_are_no_ops() {
         }
         assert_eq!(
             sb.trace(),
-            vec!["engine=av entry=stdin outcome=empty", "engine=av entry=stdin outcome=empty"]
+            vec![
+                "engine=av entry=stdin outcome=empty",
+                "engine=av entry=stdin outcome=empty"
+            ]
         );
     });
 }
@@ -396,7 +443,10 @@ fn av_refuses_heredoc_command_lines_by_name() {
             &["--script-engine", "av", "-s"],
             Some("cat <<EOF\nbody\nEOF\nprint(\"x\")\n"),
         );
-        assert!(run.stdout.is_empty(), "neither the heredoc nor the print runs");
+        assert!(
+            run.stdout.is_empty(),
+            "neither the heredoc nor the print runs"
+        );
         assert_eq!(run.code, 1);
         assert!(
             run.stderr.contains(
@@ -405,7 +455,10 @@ fn av_refuses_heredoc_command_lines_by_name() {
             "stderr: {}",
             run.stderr
         );
-        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=unsupported/heredoc"]);
+        assert_eq!(
+            sb.trace(),
+            vec!["engine=av entry=stdin outcome=unsupported/heredoc"]
+        );
     });
 }
 
@@ -446,7 +499,10 @@ fn av_instruction_budget_is_a_named_failure() {
             "stderr: {}",
             run.stderr
         );
-        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=resource/InstrSteps"]);
+        assert_eq!(
+            sb.trace(),
+            vec!["engine=av entry=stdin outcome=resource/InstrSteps"]
+        );
     });
 }
 
@@ -466,7 +522,10 @@ fn av_dialect_subset_and_its_named_exclusions() {
                          print(f(41))\nprint(label(total))\nprint(f\"hi ${name}\")\nprint(7.5)\nprint(\"a b\".split(\" \")[1])\n\
                          print(\"中文😀\")\n";
         let run = ash(&sb, &["--script-engine", "av", "-s"], Some(supported));
-        assert_eq!(run.stdout, "6\n42\nmid\nhi ash\n7.5\nb\n中文😀\n".as_bytes());
+        assert_eq!(
+            run.stdout,
+            "6\n42\nmid\nhi ash\n7.5\nb\n中文😀\n".as_bytes()
+        );
         assert!(run.stderr.is_empty(), "stderr: {}", run.stderr);
         assert_eq!(run.code, 0);
 
@@ -534,11 +593,17 @@ fn av_dialect_subset_and_its_named_exclusions() {
             // (the code itself may contain a slash, as a trap's does).
             let (_stage, code_name) = code.split_once('/').unwrap();
             assert!(
-                refused.stderr.contains(&format!("diagnostic `{code_name}`")),
+                refused
+                    .stderr
+                    .contains(&format!("diagnostic `{code_name}`")),
                 "{script:?}: stderr: {}",
                 refused.stderr
             );
-            assert!(refused.stderr.contains(fragment), "{script:?}: stderr: {}", refused.stderr);
+            assert!(
+                refused.stderr.contains(fragment),
+                "{script:?}: stderr: {}",
+                refused.stderr
+            );
             assert_eq!(
                 sb.trace().last().map(String::as_str),
                 Some(format!("engine=av entry=stdin outcome={code}").as_str()),
@@ -561,13 +626,25 @@ fn v01_pilot_script_runs_on_av_from_stdin_and_file() {
     timed("v01_pilot_script_runs_on_av_from_stdin_and_file", || {
         let sb = Sandbox::new();
         let stdin = ash(&sb, &["--script-engine", "av", "-s"], Some(PILOT_SCRIPT));
-        assert_eq!(stdin.stdout, b"a.txt:b.txt\nmarker\n", "stderr: {}", stdin.stderr);
+        assert_eq!(
+            stdin.stdout, b"a.txt:b.txt\nmarker\n",
+            "stderr: {}",
+            stdin.stderr
+        );
         assert!(stdin.stderr.is_empty(), "{}", stdin.stderr);
         assert_eq!(stdin.code, 0);
 
         let script = sb.script("pilot.ash", PILOT_SCRIPT);
-        let file = ash(&sb, &["--script-engine", "av", script.to_str().unwrap()], None);
-        assert_eq!(file.stdout, b"a.txt:b.txt\nmarker\n", "stderr: {}", file.stderr);
+        let file = ash(
+            &sb,
+            &["--script-engine", "av", script.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(
+            file.stdout, b"a.txt:b.txt\nmarker\n",
+            "stderr: {}",
+            file.stderr
+        );
         assert!(file.stderr.is_empty(), "{}", file.stderr);
         assert_eq!(file.code, 0);
 
@@ -585,18 +662,21 @@ fn v01_pilot_script_runs_on_av_from_stdin_and_file() {
 /// console in program order, and the run reports success.
 #[test]
 fn av_gt_line_output_reaches_the_console_in_program_order() {
-    timed("av_gt_line_output_reaches_the_console_in_program_order", || {
-        let sb = Sandbox::new();
-        let run = ash(
-            &sb,
-            &["--script-engine", "av", "-s"],
-            Some("print(\"before\")\n> echo hi\nprint(\"after\")\n"),
-        );
-        assert_eq!(run.stdout, b"before\nhi\nafter\n", "stderr: {}", run.stderr);
-        assert!(run.stderr.is_empty(), "{}", run.stderr);
-        assert_eq!(run.code, 0);
-        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=ok"]);
-    });
+    timed(
+        "av_gt_line_output_reaches_the_console_in_program_order",
+        || {
+            let sb = Sandbox::new();
+            let run = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("print(\"before\")\n> echo hi\nprint(\"after\")\n"),
+            );
+            assert_eq!(run.stdout, b"before\nhi\nafter\n", "stderr: {}", run.stderr);
+            assert!(run.stderr.is_empty(), "{}", run.stderr);
+            assert_eq!(run.code, 0);
+            assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=ok"]);
+        },
+    );
 }
 
 /// `exit(code)` ends the script on the `av` path with that exit code, the
@@ -622,81 +702,247 @@ fn av_exit_code_is_the_scripts_own_request() {
 /// the script.
 #[test]
 fn v02_permission_empty_query_and_errors_are_told_apart_without_fallback() {
-    timed("v02_permission_empty_query_and_errors_are_told_apart_without_fallback", || {
-        let sb = Sandbox::new();
+    timed(
+        "v02_permission_empty_query_and_errors_are_told_apart_without_fallback",
+        || {
+            let sb = Sandbox::new();
 
-        // Permission: under --read-only the shell's policy refuses the write
-        // before anything is created, and the refusal is the script's own
-        // diagnostic with a non-zero exit; nothing after it runs.
-        let denied = ash(
-            &sb,
-            &["--read-only", "--script-engine", "av", "-s"],
-            Some("var out = system(\"touch marker.txt\")\nprint(\"unreachable\")\n"),
-        );
-        assert!(!sb.cwd.join("marker.txt").exists(), "the marker file must not exist");
-        assert!(denied.stdout.is_empty(), "nothing after the refused call runs");
-        assert_eq!(denied.code, 1);
-        assert!(
-            denied.stderr.starts_with(
-                "Error: script engine 'av': run diagnostic `av.error` \
+            // Permission: under --read-only the shell's policy refuses the write
+            // before anything is created, and the refusal is the script's own
+            // diagnostic with a non-zero exit; nothing after it runs.
+            let denied = ash(
+                &sb,
+                &["--read-only", "--script-engine", "av", "-s"],
+                Some("var out = system(\"touch marker.txt\")\nprint(\"unreachable\")\n"),
+            );
+            assert!(
+                !sb.cwd.join("marker.txt").exists(),
+                "the marker file must not exist"
+            );
+            assert!(
+                denied.stdout.is_empty(),
+                "nothing after the refused call runs"
+            );
+            assert_eq!(denied.code, 1);
+            assert!(
+                denied.stderr.starts_with(
+                    "Error: script engine 'av': run diagnostic `av.error` \
                  (line 1 of the rewritten program): shell.denied: \
                  security: write command 'touch' blocked by --read-only"
-            ),
+                ),
+                "stderr: {}",
+                denied.stderr
+            );
+
+            // Control: the default engine prints the same refusal and carries on
+            // with empty output (its existing behaviour, unchanged here). The
+            // two engines are told apart by the exit code and what runs.
+            let control = ash(
+                &sb,
+                &["--read-only", "-s"],
+                Some("var out = system(\"touch marker.txt\")\nprint(\"unreachable\")\n"),
+            );
+            assert!(!sb.cwd.join("marker.txt").exists());
+            assert_eq!(control.stdout, b"unreachable\n");
+            assert_eq!(control.code, 0);
+
+            // Host failure: a command the shell cannot run ends the script the
+            // same way, with the host's own text.
+            let failed = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("var out = system(\"nosuchcmd_zz\")\nprint(\"unreachable\")\n"),
+            );
+            assert!(
+                failed.stdout.is_empty(),
+                "nothing after the failed call runs"
+            );
+            assert_eq!(failed.code, 1);
+            assert!(
+                failed.stderr.contains("shell.failed"),
+                "stderr: {}",
+                failed.stderr
+            );
+
+            // A legitimate empty query is a success and the script goes on.
+            let empty = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("var rows = > ls | grep zzz_no_match\nprint(\"ok\")\n"),
+            );
+            assert_eq!(empty.stdout, b"ok\n", "stderr: {}", empty.stderr);
+            assert!(empty.stderr.is_empty(), "{}", empty.stderr);
+            assert_eq!(empty.code, 0);
+
+            // A source error is a diagnostic with a non-zero exit; nothing runs.
+            let error = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("print(nosuchfn(1))\n"),
+            );
+            assert!(error.stdout.is_empty());
+            assert_eq!(error.code, 1);
+            assert!(
+                error.stderr.contains("nosuchfn"),
+                "stderr: {}",
+                error.stderr
+            );
+
+            // Five dispatch records: four candidate scripts and the one control.
+            // Every candidate script went to `av` and to nothing else.
+            let trace = sb.trace();
+            assert_eq!(
+                trace,
+                vec![
+                    "engine=av entry=stdin outcome=run/av.error",
+                    "engine=autovm entry=stdin outcome=ok",
+                    "engine=av entry=stdin outcome=run/av.error",
+                    "engine=av entry=stdin outcome=ok",
+                    "engine=av entry=stdin outcome=bind/source.undefined",
+                ]
+            );
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// T-05 round 1 (R-01, R-02, R-04, R-05): what the review's probes found the
+// spec stating stronger than the code
+// ---------------------------------------------------------------------------
+
+/// R-01: a command that ran and exited non-zero is a result on `av`, as on
+/// the default engine — the script goes on and `system_status()` reads the
+/// code — and its effects happen once: no second run through the platform
+/// fallback. Only a command that cannot run at all is a host failure.
+#[test]
+fn av_nonzero_exit_is_a_result_and_the_command_runs_once() {
+    timed(
+        "av_nonzero_exit_is_a_result_and_the_command_runs_once",
+        || {
+            let sb = Sandbox::new();
+            let run = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some(
+                    "system(\"cmd /c \\\"echo once>>count.txt & exit /b 3\\\"\")\n\
+                 print(\"status-\" + system_status().to_str())\n\
+                 print(\"after-\" + \"call\")\n",
+                ),
+            );
+            assert_eq!(
+                run.stdout, b"status-3\nafter-call\n",
+                "stderr: {}",
+                run.stderr
+            );
+            assert!(run.stderr.is_empty(), "{}", run.stderr);
+            assert_eq!(run.code, 0);
+            let count = fs::read_to_string(sb.cwd.join("count.txt")).expect("count.txt");
+            assert_eq!(
+                count.trim(),
+                "once",
+                "the command ran exactly once: {count:?}"
+            );
+            assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=ok"]);
+        },
+    );
+}
+
+/// A command that cannot run at all stays a host failure: the script ends
+/// with the shell's reason and nothing after it runs.
+#[test]
+fn av_command_that_cannot_run_is_still_a_host_failure() {
+    timed("av_command_that_cannot_run_is_still_a_host_failure", || {
+        let sb = Sandbox::new();
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some("system(\"nosuchcmd_zz\")\nprint(\"after-\" + \"call\")\n"),
+        );
+        assert!(run.stdout.is_empty(), "stdout: {:?}", run.stdout);
+        assert!(
+            run.stderr.contains("shell.failed: program not found"),
             "stderr: {}",
-            denied.stderr
+            run.stderr
         );
-
-        // Control: the default engine prints the same refusal and carries on
-        // with empty output (its existing behaviour, unchanged here). The
-        // two engines are told apart by the exit code and what runs.
-        let control = ash(
-            &sb,
-            &["--read-only", "-s"],
-            Some("var out = system(\"touch marker.txt\")\nprint(\"unreachable\")\n"),
-        );
-        assert!(!sb.cwd.join("marker.txt").exists());
-        assert_eq!(control.stdout, b"unreachable\n");
-        assert_eq!(control.code, 0);
-
-        // Host failure: a command the shell cannot run ends the script the
-        // same way, with the host's own text.
-        let failed = ash(
-            &sb,
-            &["--script-engine", "av", "-s"],
-            Some("var out = system(\"nosuchcmd_zz\")\nprint(\"unreachable\")\n"),
-        );
-        assert!(failed.stdout.is_empty(), "nothing after the failed call runs");
-        assert_eq!(failed.code, 1);
-        assert!(failed.stderr.contains("shell.failed"), "stderr: {}", failed.stderr);
-
-        // A legitimate empty query is a success and the script goes on.
-        let empty = ash(
-            &sb,
-            &["--script-engine", "av", "-s"],
-            Some("var rows = > ls | grep zzz_no_match\nprint(\"ok\")\n"),
-        );
-        assert_eq!(empty.stdout, b"ok\n", "stderr: {}", empty.stderr);
-        assert!(empty.stderr.is_empty(), "{}", empty.stderr);
-        assert_eq!(empty.code, 0);
-
-        // A source error is a diagnostic with a non-zero exit; nothing runs.
-        let error = ash(&sb, &["--script-engine", "av", "-s"], Some("print(nosuchfn(1))\n"));
-        assert!(error.stdout.is_empty());
-        assert_eq!(error.code, 1);
-        assert!(error.stderr.contains("nosuchfn"), "stderr: {}", error.stderr);
-
-        // Five dispatch records: four candidate scripts and the one control.
-        // Every candidate script went to `av` and to nothing else.
-        let trace = sb.trace();
+        assert_eq!(run.code, 1);
         assert_eq!(
-            trace,
-            vec![
-                "engine=av entry=stdin outcome=run/av.error",
-                "engine=autovm entry=stdin outcome=ok",
-                "engine=av entry=stdin outcome=run/av.error",
-                "engine=av entry=stdin outcome=ok",
-                "engine=av entry=stdin outcome=bind/source.undefined",
-            ]
+            sb.trace(),
+            vec!["engine=av entry=stdin outcome=run/av.error"]
         );
+    });
+}
+
+/// R-02: a host call longer than the lane's default wall (2 s) is not cut
+/// off — ash gives a run a day, since a shell script has no time limit on
+/// the default engine.
+#[test]
+fn av_long_host_calls_are_not_capped_at_two_seconds() {
+    timed("av_long_host_calls_are_not_capped_at_two_seconds", || {
+        let sb = Sandbox::new();
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some("system(\"ping -n 3 127.0.0.1\")\nprint(\"after-\" + \"long\")\n"),
+        );
+        assert!(
+            run.stdout.ends_with(b"after-long\n"),
+            "stdout: {:?}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+        assert!(run.stderr.is_empty(), "{}", run.stderr);
+        assert_eq!(run.code, 0);
+        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=ok"]);
+    });
+}
+
+/// R-04: a diagnostic at the end of the text (a bracket left open) names
+/// the text's last line — there is no session around a CLI entry's text.
+#[test]
+fn av_diagnostic_at_the_end_of_the_text_names_its_last_line() {
+    timed(
+        "av_diagnostic_at_the_end_of_the_text_names_its_last_line",
+        || {
+            let sb = Sandbox::new();
+            let run = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some("print(\"a\")\nvar x = (1\n"),
+            );
+            assert!(run.stdout.is_empty(), "stdout: {:?}", run.stdout);
+            assert!(
+                run.stderr
+                    .contains("text diagnostic `source.syntax` (line 2 of the rewritten program)"),
+                "stderr: {}",
+                run.stderr
+            );
+            assert!(!run.stderr.contains("session's"), "{}", run.stderr);
+            assert_eq!(run.code, 1);
+            assert_eq!(
+                sb.trace(),
+                vec!["engine=av entry=stdin outcome=text/source.syntax"]
+            );
+        },
+    );
+}
+
+/// R-05: `export(k, v)` reaches the shell's environment — the next
+/// `system()` sees it through `$k`.
+#[test]
+fn av_export_reaches_the_shell_environment() {
+    timed("av_export_reaches_the_shell_environment", || {
+        let sb = Sandbox::new();
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some(
+                "export(\"ASH_PROBE_084\", \"V\")\n\
+                 var got = system(\"echo $ASH_PROBE_084\")\n\
+                 print(\"got-\" + got)\n",
+            ),
+        );
+        assert_eq!(run.stdout, b"got-V\n", "stderr: {}", run.stderr);
+        assert!(run.stderr.is_empty(), "{}", run.stderr);
+        assert_eq!(run.code, 0);
+        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=ok"]);
     });
 }

@@ -134,6 +134,9 @@ fn exit_code_of(message: &str) -> Option<i32> {
     message.strip_prefix(EXIT_PREFIX)?.trim().parse().ok()
 }
 
+/// How long one run on the candidate may take, host calls included.
+const RUN_WALL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// One `AceRequest` through the public shell bridge, on the caller's thread.
 #[cfg(windows)]
 fn execute(
@@ -151,7 +154,12 @@ fn execute(
         capabilities: &[],
         grants: &[],
         provider: None,
-        wall: None,
+        // The wall is the one budget the public surface lets ash choose, and
+        // the lane's default (2 s) would end any `system()` that takes longer
+        // after it ran, and turn a Ctrl+C later than that into a resource
+        // failure. A shell script has no time limit on the default engine;
+        // the interactive one ends through Ctrl+C.
+        wall: Some(RUN_WALL),
         cancel,
         console: true,
         args: &[],
@@ -195,11 +203,14 @@ struct ShellCallbacks<'a, 'b> {
 #[cfg(windows)]
 impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_, '_> {
     /// `system()` and `shell_run()`: the command runs with plain-text
-    /// rendering and its stdout is captured. A command that Ctrl+C ended
-    /// is the interrupted run's own business: its status comes back as an
-    /// ordinary result, so the run ends as cancelled on the flag (the
-    /// executor reads it once this callback returns) and not as a host
-    /// failure.
+    /// rendering and what the shell captured of it comes back. A command
+    /// that ran and exited non-zero is a result, not a host failure — the
+    /// bridge's own contract for `ShellRun::status`: the script goes on and
+    /// `system_status()` reads the code. A command that Ctrl+C ended is the
+    /// interrupted run's own business: its status comes back the same way,
+    /// so the run ends as cancelled on the flag (the executor reads it once
+    /// this callback returns) and not as a host failure. Only a command that
+    /// could not run at all is a host failure.
     fn run(
         &mut self,
         cmd: &str,
@@ -207,10 +218,29 @@ impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_, '_> {
         auto_lang_ace_host::shell_bridge::ShellRun,
         auto_lang_ace_host::shell_bridge::ShellHostError,
     > {
-        let captured = self.shell.execute_capture_for_av(cmd);
-        let stdout = match captured {
+        use crate::shell::AvCaptureError;
+        let stdout = match self.shell.execute_capture_for_av(cmd) {
             Ok(stdout) => stdout,
-            Err(crate::shell::AvCaptureError::Failed(_)) if crate::signal::run_cancelled() => None,
+            // The command ran: its exit code is the result (a Ctrl+C that
+            // ended it included — the shell recorded the code it died with).
+            // Only what could not run at all is a host failure.
+            Err(AvCaptureError::Failed(report)) => {
+                let status = if crate::signal::run_cancelled() {
+                    Some(self.shell.last_exit_code())
+                } else {
+                    crate::shell::reported_exit_code(&report.to_string())
+                };
+                match status {
+                    Some(status) if status != 0 => {
+                        return Ok(auto_lang_ace_host::shell_bridge::ShellRun {
+                            status,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    _ => return Err(capture_error(AvCaptureError::Failed(report))),
+                }
+            }
             Err(error) => return Err(capture_error(error)),
         };
         Ok(auto_lang_ace_host::shell_bridge::ShellRun {
@@ -342,7 +372,12 @@ fn render(
             let where_ = span
                 .map(|span| {
                     let line = line_of(program, span.start);
-                    let relative = line.saturating_sub(first_line - 1);
+                    let mut relative = line.saturating_sub(first_line - 1);
+                    // A diagnostic at the end of the text (a bracket, a string
+                    // or a block left open) belongs to the text's last line.
+                    if span.start as usize >= program.len() {
+                        relative = user_lines.max(1);
+                    }
                     if (1..=user_lines.max(1)).contains(&relative) {
                         format!(" (line {relative} of the rewritten program)")
                     } else {

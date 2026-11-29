@@ -18,8 +18,8 @@
 //! staged and merged only on success).
 //!
 //! What the scanner reads off a submission is lexical and top-level only:
-//! block declarations (`fn`, `record`, `struct`, `enum`; replayed as source,
-//! by name) and `var`/`let` bindings (saved by name) — unless the binding is
+//! block declarations (`fn`, `type`, `enum`; replayed as source, by name)
+//! and `var`/`let` bindings (saved by name) — unless the binding is
 //! initialized with a closure literal, which the dynamic cast cannot pack.
 //! Measured on the lane (auto-lang PLAN-1157 §4): redeclaring a variable in
 //! the same scope is allowed and sees the earlier binding, so every carried
@@ -352,7 +352,9 @@ impl<'a> Scanner<'a> {
                 continue;
             };
             match word {
-                "fn" | "record" | "struct" | "enum" => {
+                // Auto's declarations: a function, a nominal record
+                // (`type Name { … }`) or an enum.
+                "fn" | "type" | "enum" => {
                     if let Some(name) = self.declared_name() {
                         let source = self.block_from(start);
                         found.blocks.insert(name.to_owned(), source.to_owned());
@@ -483,9 +485,9 @@ impl AvSession {
             .collect();
         order.sort_by_key(|(name, _)| self.blocks[*name].0);
         for (name, source) in order {
-            // A binding declared now takes the name over, the other way
-            // round: the block is not replayed.
-            if declared.values.contains(name) {
+            // A block or a binding declared now takes the name over: the
+            // carried block is not replayed ahead of it.
+            if declared.blocks.contains_key(name) || declared.values.contains(name) {
                 continue;
             }
             preamble.push_str(source);
@@ -775,6 +777,55 @@ mod tests {
         // Every preamble line is complete: the submission starts on the
         // line after the last one.
         assert_eq!(preamble.lines().count() + 1, 6);
+    }
+
+    #[test]
+    fn a_type_declaration_is_a_carried_block_ahead_of_its_users() {
+        let mut session = AvSession::new();
+        carry(
+            &mut session,
+            "type Note { id int; title Str }
+fn title_of(x Note) Str {
+    return x.title
+}
+var note = Note { id: 1, title: \"hello\" }",
+            &[(
+                "note",
+                Carried::Records("{\"id\":1,\"title\":\"hello\"}".into()),
+            )],
+        );
+        let text = program(&session, "print(title_of(note))");
+        let type_at = text.find("type Note").unwrap();
+        let fn_at = text.find("fn title_of").unwrap();
+        let binding_at = text.find("var note = state_load").unwrap();
+        assert!(type_at < fn_at && fn_at < binding_at, "{text}");
+        assert_eq!(session.carried(), vec!["Note", "title_of", "note"]);
+    }
+
+    #[test]
+    fn a_block_declared_now_is_not_replayed_ahead_of_itself() {
+        let mut session = AvSession::new();
+        carry(
+            &mut session,
+            "fn twice(x int) int {
+    return x * 2
+}",
+            &[],
+        );
+        assert_eq!(
+            program(
+                &session,
+                "fn twice(x int) int {
+    return x + x
+}
+print(twice(2).to_str())"
+            ),
+            "fn twice(x int) int {
+    return x + x
+}
+print(twice(2).to_str())
+"
+        );
     }
 
     #[test]

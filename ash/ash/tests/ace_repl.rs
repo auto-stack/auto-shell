@@ -110,9 +110,11 @@ fn the_default_engine_runs_an_editor_submission() {
     });
 }
 
-/// V-03: a session on the candidate carries text and host records from one
-/// submission to the next. A failed submission leaves the earlier bindings
-/// readable, and a new session (a second `ash`) reads none of them.
+/// V-03: a session on the candidate carries text, host records, the other
+/// scalars, functions and type declarations from one submission to the next.
+/// A failed submission, a binding the session cannot carry and an `exit`
+/// leave the session as it was, and a new session (a second `ash`) reads
+/// none of it.
 #[test]
 fn v03_the_candidate_session_carries_bindings_across_submissions() {
     timed(
@@ -124,28 +126,56 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
             let child = candidate(&scratch);
             let before = scratch.trace().len();
 
-            // Text defined now, read next time; the records come from the host's
-            // own pipe.
-            child.submit(
-            "var rows = > ls | sort .name\nvar greeting = \"你好\"\nprint(greeting + \":\" + rows[0].name)",
-        );
+            // Declared now, read next time: the records come from the host's
+            // own pipe, the type and the functions are replayed as source.
+            // (Declarations precede statements in a submission.)
+            child.submit(concat!(
+                "type Note { id int }\n",
+                "fn twice(x int) int {\n    return x * 2\n}\n",
+                "fn id_of(x Note) int {\n    return x.id\n}\n",
+                "var rows = > ls | sort .name\n",
+                "var greeting = \"你好\"\n",
+                "var count = 3\n",
+                "var on = true\n",
+                "var ratio = 1.5\n",
+                "print(greeting + \":\" + rows[0].name)",
+            ));
             assert!(
                 child.wait_for("你好:a.txt"),
                 "first submission:\n{}",
                 child.screen()
             );
-            child.submit("print(greeting + \"/\" + rows[1].name)");
+            child.submit(concat!(
+                "print(greeting + \"/\" + rows[1].name)\n",
+                "print(\"twice-\" + twice(count).to_str())\n",
+                "if on {\n    print(\"on-true\")\n} else {\n    print(\"on-false\")\n}\n",
+                "print(\"ratio-\" + ratio.to_str())\n",
+                "print(\"note-\" + id_of(Note { id: 7 }).to_str())",
+            ));
             assert!(
                 child.wait_for("你好/b.txt"),
                 "second submission:\n{}",
                 child.screen()
             );
+            for printed in ["twice-6", "on-true", "ratio-1.5", "note-7"] {
+                assert!(
+                    child.wait_for(printed),
+                    "{printed} is missing:\n{}",
+                    child.screen()
+                );
+            }
 
-            // A failed submission: nothing after it is carried, and what was
-            // carried before still reads. The diagnostic is counted from the
-            // ones already on screen (a startup file's error would be one).
+            // A failed submission: nothing of it is carried — neither its
+            // binding nor its function — and what was carried before still
+            // reads. The diagnostic is counted from the ones already on
+            // screen (a startup file's error would be one).
             let errors = diagnostic_count(&child.screen());
-            child.submit("var n = missing + 1\nprint(\"unreachable-\" + \"text\")");
+            child.submit(concat!(
+                "fn later_fn() int {\n    return 1\n}\n",
+                "var later = 1\n",
+                "var n = missing + 1\n",
+                "print(\"unreachable-\" + \"text\")",
+            ));
             assert!(
                 child.wait_until(|screen| diagnostic_count(screen) > errors),
                 "the failed submission's diagnostic:\n{}",
@@ -157,20 +187,45 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
                 diagnostic.contains("bind diagnostic `source.undefined`"),
                 "an undefined name is a bind diagnostic: {diagnostic}"
             );
-            // Its line is the submission's own: the two carried bindings
-            // ahead of it in the program do not count.
+            // Its line is the submission's own: the carried declarations
+            // and bindings ahead of it in the program do not count.
             assert!(
-                diagnostic.contains("(line 1 of the rewritten program)"),
+                diagnostic.contains("(line 5 of the rewritten program)"),
                 "the diagnostic counts lines from the submission: {diagnostic}"
             );
             assert!(
-                !child.screen().contains("unreachable-text"),
+                !screen.contains("unreachable-text"),
                 "nothing after the failure ran"
             );
-            child.submit("print(greeting + \"!\" + rows[0].name)");
+            child.submit("print(state_load_text(\"later\"))");
             assert!(
-                child.wait_for("你好!a.txt"),
-                "after the failure:\n{}",
+                child.wait_for("nothing saved under `later`"),
+                "the failed submission's binding was not carried:\n{}",
+                child.screen()
+            );
+            let errors = diagnostic_count(&child.screen());
+            child.submit("print(later_fn().to_str())");
+            assert!(
+                child.wait_until(|screen| {
+                    last_diagnostic(screen).contains("no function named `later_fn`")
+                        && diagnostic_count(screen) > errors
+                }),
+                "the failed submission's function was not carried:\n{}",
+                child.screen()
+            );
+
+            // `exit(code)` ends the submission with that status; what it
+            // declared on the way is not carried either.
+            child.submit("var gone = 2\nexit(3)");
+            assert!(
+                child.wait_for_prompt(),
+                "no prompt after the exit:\n{}",
+                child.screen()
+            );
+            child.submit("print(state_load_text(\"gone\"))");
+            assert!(
+                child.wait_for("nothing saved under `gone`"),
+                "the exit submission's binding was not carried:\n{}",
                 child.screen()
             );
 
@@ -209,24 +264,32 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
             );
 
             let trace = scratch.trace();
-            assert_eq!(trace.len(), before + 6, "{trace:?}");
             assert!(
-                trace[before..]
-                    .iter()
-                    .all(|line| line.starts_with("engine=av entry=repl ")),
-                "{trace:?}"
+                trace.len() == before + 9,
+                "nine dispatches, one per submission: {trace:?}"
             );
-            assert!(trace[before].ends_with("outcome=ok"), "{trace:?}");
-            assert!(trace[before + 1].ends_with("outcome=ok"), "{trace:?}");
-            assert!(
-                trace[before + 2].contains("bind/"),
-                "the failure is a bind diagnostic: {trace:?}"
+            let outcomes: Vec<String> = trace[before..]
+                .iter()
+                .map(|line| {
+                    line.strip_prefix("engine=av entry=repl ")
+                        .expect("every dispatch is the candidate's")
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(
+                outcomes,
+                [
+                    "outcome=ok",
+                    "outcome=ok",
+                    "outcome=bind/source.undefined",
+                    "outcome=run/av.error",
+                    "outcome=bind/source.undefined",
+                    "outcome=exit/3",
+                    "outcome=run/av.error",
+                    "outcome=bind/source.shell-host-argument",
+                    "outcome=ok",
+                ]
             );
-            assert!(
-                trace[before + 4].contains("bind/source.shell-host-argument"),
-                "the non-carryable binding fails at its save: {trace:?}"
-            );
-            assert!(trace[before + 5].ends_with("outcome=ok"), "{trace:?}");
             child.close();
 
             // A new session is a new process: it reads none of the bindings.
@@ -253,7 +316,9 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
 ///
 /// The child is `ping`: it ends at once on the console's Ctrl+C event
 /// (`ping`, unlike a PowerShell sleep, does not swallow it). It is up once
-/// the process list shows `PING.EXE` under the shell.
+/// the process list shows `PING.EXE` under the shell. The Ctrl+C comes
+/// later than the lane's default wall clock (2 s): a run is ended by the
+/// flag, not by the clock.
 #[test]
 fn v04_ctrl_c_cancels_the_run_and_reaps_the_child() {
     timed("v04_ctrl_c_cancels_the_run_and_reaps_the_child", || {
@@ -261,17 +326,25 @@ fn v04_ctrl_c_cancels_the_run_and_reaps_the_child() {
         let child = candidate(&scratch);
         let before = scratch.trace().len();
 
-        // Two host calls: the long one, then one with a side effect.
-        child.submit(
-            "system(\"ping -n 60 127.0.0.1\")\n\
-             system(\"cmd /c echo late> late.txt\")",
-        );
+        // A function and a binding the cancelled submission declares, then
+        // two host calls: the long one, then one with a side effect.
+        child.submit(concat!(
+            "fn late_fn() int {\n    return 1\n}\n",
+            "var late_binding = 1\n",
+            "system(\"ping -n 60 127.0.0.1\")\n",
+            "system(\"cmd /c echo late> late.txt\")",
+        ));
         let ping = child
             .child_named("PING.EXE")
             .unwrap_or_else(|| panic!("the child process did not start:\n{}", child.screen()));
         assert!(
             child.processed_input(),
             "the console is in cooked mode during the run, so Ctrl+C is the console event"
+        );
+        std::thread::sleep(Duration::from_millis(2_500));
+        assert!(
+            console_driver::alive(ping),
+            "the long call is still running: the clock did not end it"
         );
 
         child.ctrl_c();
@@ -290,7 +363,14 @@ fn v04_ctrl_c_cancels_the_run_and_reaps_the_child() {
             "the call after the cancelled one did not run"
         );
 
-        // The prompt is back and the session still works.
+        // The prompt is back; the cancelled submission carried nothing; the
+        // session still works.
+        child.submit("print(state_load_text(\"late_binding\"))");
+        assert!(
+            child.wait_for("nothing saved under `late_binding`"),
+            "the cancelled submission's binding was not carried:\n{}",
+            child.screen()
+        );
         child.submit("print(\"after-\" + \"cancel\")");
         assert!(
             child.wait_for("after-cancel"),
@@ -303,16 +383,22 @@ fn v04_ctrl_c_cancels_the_run_and_reaps_the_child() {
             child.screen()
         );
         let trace = scratch.trace();
-        assert_eq!(trace.len(), before + 2, "{trace:?}");
+        assert_eq!(trace.len(), before + 3, "{trace:?}");
         assert!(
             trace[before].ends_with("outcome=cancelled"),
             "the run is recorded as cancelled: {trace:?}"
         );
-        assert!(trace[before + 1].ends_with("outcome=ok"), "{trace:?}");
+        assert!(
+            trace[before + 1].ends_with("outcome=run/av.error"),
+            "the missing binding is the host's refusal: {trace:?}"
+        );
+        assert!(trace[before + 2].ends_with("outcome=ok"), "{trace:?}");
         assert!(child.exit_code().is_none(), "the shell survived the Ctrl+C");
         child.close();
 
-        // Closed: no late callback can act.
+        // Closed: no late callback can act. A bounded look — the guarantee
+        // is that nothing of the run outlives `close` (the run ended at the
+        // cancel, before the shell was ended).
         std::thread::sleep(Duration::from_millis(300));
         assert!(!scratch.cwd.join("late.txt").exists());
     });

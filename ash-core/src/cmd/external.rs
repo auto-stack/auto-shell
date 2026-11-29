@@ -116,18 +116,20 @@ pub fn execute_external_tailed(
 /// On Windows: Tries command directly → PowerShell → CMD
 /// On Unix: Tries command directly → sh (or bash/zsh if available)
 pub fn execute_external(input: &str, current_dir: &Path, capture_output: bool) -> Result<Option<String>> {
-    execute_external_if(input, current_dir, capture_output, &|| true)
+    execute_external_if(input, current_dir, capture_output, &|_| true)
 }
 
 /// [`execute_external`], asking `retry` before a platform fallback replaces
-/// a direct attempt that failed. A caller that interrupts the command (a
-/// cancelled run) answers false, so the interrupted command is not run
-/// again through PowerShell or CMD; the direct attempt's error comes back.
+/// a direct attempt that failed. `retry` sees the direct attempt's error and
+/// answers whether the command may run again through PowerShell or CMD; a
+/// caller that interrupts the command (a cancelled run) or that must not let
+/// its effects happen twice answers false, and the direct attempt's error
+/// comes back.
 pub fn execute_external_if(
     input: &str,
     current_dir: &Path,
     capture_output: bool,
-    retry: &dyn Fn() -> bool,
+    retry: &dyn Fn(&miette::Report) -> bool,
 ) -> Result<Option<String>> {
     // Parse command and arguments
     let parts = parse_command(input);
@@ -143,7 +145,7 @@ pub fn execute_external_if(
     let direct_result = try_execute_command(cmd_name, args, current_dir, capture_output);
 
     // If direct execution failed, try platform-specific fallbacks
-    if direct_result.is_err() && retry() {
+    if direct_result.as_ref().is_err_and(retry) {
         #[cfg(windows)]
         {
             // Windows: Try PowerShell, then CMD

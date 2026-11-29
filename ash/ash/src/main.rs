@@ -221,10 +221,14 @@ fn main() -> Result<()> {
                 println!("  ash -c <cmd> --json      Pipeline result as JSON");
                 println!("  ash -s --json           Each command as NDJSON");
                 println!("  ash <script.at> --json  Script output as NDJSON");
-            println!("  --bash-compat     Render structured commands (ls/grep/wc/ps) as");
-            println!("                    bash-style plain text instead of a table");
-            println!("  --script-engine <name>  Engine for `ash -s`, `ash <script>` and the F2");
-            println!("                    AutoScript editor: autovm (default) or av (ACE/AV pilot, PLAN-084)");
+                println!("  --bash-compat     Render structured commands (ls/grep/wc/ps) as");
+                println!("                    bash-style plain text instead of a table");
+                println!(
+                    "  --script-engine <name>  Engine for `ash -s`, `ash <script>` and the F2 editor"
+                );
+                println!(
+                    "                    AutoScript editor: autovm (default) or av (ACE/AV pilot)"
+                );
                 println!();
                 println!("  SECURITY (Plan 008):");
                 println!("  --allow <cmd>     Only allow listed commands (default-deny)");

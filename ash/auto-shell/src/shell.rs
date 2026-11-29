@@ -206,6 +206,12 @@ pub struct Shell {
     /// emits exactly ONE stderr line per denial. Interactive paths never set
     /// it — the REPL keeps its immediate print.
     suppress_denial_print: bool,
+    /// PLAN-084 T-03: true while `execute_capture_for_av` runs a command the
+    /// candidate's script handed to the shell. Only then is a command that
+    /// exited non-zero not run again through the platform fallback: the
+    /// candidate reports that exit as a result, and the command's effects
+    /// must not happen twice.
+    av_capture: bool,
     /// PLAN-081 T-02: latch set when script execution hits an error the loop
     /// otherwise swallows (AutoLang block error, `> cmd` failure, capture
     /// assignment failure). Scripts keep running to completion (bash-style),
@@ -481,6 +487,7 @@ impl Shell {
             policy,
             last_denial: None,
             suppress_denial_print: false,
+            av_capture: false,
             script_had_error: false,
             script_engine: ScriptEngine::AutoVm,
             script_entry: ScriptEntry::Repl,
@@ -728,7 +735,11 @@ impl Shell {
             entry.as_str(),
             outcome
         );
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
             let _ = file.write_all(line.as_bytes());
         }
     }
@@ -1094,11 +1105,15 @@ impl Shell {
         let result = if let Some(tx) = self.live_tail_tx.clone() {
             external::execute_external_tailed(input, &self.current_dir, &tx)
         } else {
-            // PLAN-084 T-03: a command that Ctrl+C interrupted during an
-            // `av` run is not run again through PowerShell or CMD — the run
-            // is being cancelled, not retried.
-            external::execute_external_if(input, &self.current_dir, false, &|| {
-                !crate::signal::run_cancelled()
+            // PLAN-084 T-03: under the `av` candidate's capture a command is
+            // not run again through PowerShell or CMD once it ran — a Ctrl+C
+            // that ended it cancels the run, and a non-zero exit is its
+            // result — so its effects never happen twice. Every other caller
+            // keeps the fallback as it was.
+            external::execute_external_if(input, &self.current_dir, false, &|direct| {
+                !(self.av_capture
+                    && (crate::signal::run_cancelled()
+                        || crate::shell::reported_exit_code(&direct.to_string()).is_some()))
             })
         };
         if let Err(ref e) = result {
@@ -1386,8 +1401,11 @@ impl Shell {
         // hands to the shell is a command: it runs under the same detection
         // as the CLI's `system()`.
         let lock = self.locked_mode.take();
+        let was_capture = self.av_capture;
+        self.av_capture = true;
         let interpolated = self.interpolate_auto_vars(input);
         let result = self.execute(&interpolated);
+        self.av_capture = was_capture;
         self.locked_mode = lock;
         self.suppress_denial_print = false;
         self.bash_compat = was_compat;
@@ -4956,14 +4974,21 @@ impl Shell {
 /// External command errors follow the pattern `"... exit code: N"`.
 /// If no code can be parsed, returns 1 (generic failure).
 fn extract_exit_code(error_msg: &str) -> i32 {
-    // Look for "exit code: <number>" anywhere in the message
-    if let Some(pos) = error_msg.rfind("exit code: ") {
-        let rest = &error_msg[pos + "exit code: ".len()..];
-        if let Ok(code) = rest.trim().parse::<i32>() {
-            return code;
-        }
-    }
-    1
+    reported_exit_code(error_msg).unwrap_or(1)
+}
+
+/// PLAN-084: the exit code a command reported, when the error text carries
+/// one ("exit code: <number>" — how the external runner spells a command
+/// that ran and exited non-zero). `None` for an error that says the command
+/// could not run at all.
+pub(crate) fn reported_exit_code(error_msg: &str) -> Option<i32> {
+    let pos = error_msg.rfind("exit code: ")?;
+    let rest = error_msg[pos + "exit code: ".len()..].trim_start();
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse().ok()
 }
 
 /// Parsed heredoc start: `command <<MARKER`
