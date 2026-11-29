@@ -4,7 +4,7 @@ status: executing
 feature_name: AutoShell AV 脚本接入试点
 author: [agent]
 created_at: 2026-11-28T08:15:23+08:00
-updated_at: 2026-11-29T14:45:00+08:00
+updated_at: 2026-11-29T15:10:00+08:00
 plan_revision: 1
 current_step: 5
 total_steps: 6
@@ -118,7 +118,7 @@ touched_goals: []
   - **2026-11-29 完成**（代码尖端 `8b68213`，其后只有文档提交）：全部用例在当前尖端重放——`ace_script` 14 例、`ace_repl` 3 例全绿，`-p ash` 175 例全绿，`-p auto-shell` 819 过 1 红（既有的 `test_auto_expression_execution`）；五个受控变异各让恰好一条对应用例变红；验证命令、平台、两仓提交身份与 PLAN-984/SHELL 的逐项证据见 §8.12 与 §8.9。兑现 AC-04。
 - [ ] T-05 独立复审
   - owner_stage: review。基于冻结提交重放 V-01～05，核对 AC-01～04、受影响入口及 SD-01。兑现 AC-05。
-  - 第一轮（对 `fcf1929`）、第二轮（对 `2ab59de`）与第三轮（对 `20ea977`）都是 `needs_fix`，发现与返修见 §8.13～§8.15 与 §9；第四轮待跑：对返修 3（`07cc5e0` 代码、`d7b2683` 规范）之后的提交重放。
+  - 第一轮（对 `fcf1929`）、第二轮（对 `2ab59de`）、第三轮（对 `20ea977`）与第四轮（对 `c8eac30`）都是 `needs_fix`，发现与返修见 §8.13～§8.16 与 §9；第五轮待跑：对返修 4（`b74fb30` 代码、`6a2833f` 规范）之后的提交重放。
 - [ ] T-06 合入和归档
   - owner_stage: merge。核冻结结果与规范，归档时更新计划及关联文档内的相对链接，交付 PLAN-984/SHELL 引用。兑现 AC-06。
 
@@ -594,6 +594,32 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
 
 写返修 3 时学到的：`miette::miette!(Struct { .. })` 走的是 ad-hoc 包装（`MessageError<M>`），`chain()` 里的项按标准库的 `downcast_ref` 认不出 `M`——`Report::new` 加 `impl Diagnostic` 才让类型在链上可见（R-30 的第一次尝试因此失败，单元用例立即红）。另外，这里工具的命令层会把 `printf '%s'` 参数里的 `\\` 吃掉一个（探针写了三次才用 `\x5c` 写对），带反斜杠的脚本探针要用 `\x5c` 拼。
 
+#### 8.16 T-05 第四轮复审与返修 4（2026-11-29，评审 `c8eac30`，返修 `b74fb30`，规范 `6a2833f`）
+
+第四轮独立复审（报告 `plan-artifacts/plan-084/review-4/review-report.md`）：R-30～R-33 在实际报告的形态上关闭，且用简报点名的形状去打破未果（路径一级的拒绝在 `system`/`shell_run`/`shell_query`、CLI 与会话里都结束脚本；缺失程序的每种写法与上下文都按规范分类；大括号在下一行的各种布局整段携带、行号精确）。没有阻断，两条该修——R-39 是规范承诺了、代码没有做的一处真实绕过——另有三条备注。处置如下。
+
+| 发现 | 级别 | 处置 |
+|---|---|---|
+| R-39 路径策略从不作用于外部命令的重定向目标：`--read-only` + `system("cmd /c echo hi > f")` 写出 `f` 并退出 0；`--sandbox` 写（与 `<` 读）到沙箱外；`--writable` 写到所有根之外。规范第 75 行与 §7 把这些形状列为拒绝 | 该修（高） | `execute_external_with_redirect` 在打开 `redirect.stdin/stdout/stderr` 之前逐个 `resolve_path`（stdin 用 `for_write=false`，stdout/stderr 用 `true`），拒绝产生的 `denied_path` 报告经 `is_path_refusal` 变成 `AvCaptureError::Denied`：脚本以 `shell.denied` 结束、什么也不写。同一个洞对默认引擎一并补上（`--read-only`/`--sandbox` 下的外部重定向现在也被拒）。用例 `av_path_level_refusal_is_a_denial_and_ends_the_script` 加三条外部腿（read-only 的 stdout、sandbox 的写、sandbox 的 stdin 读）；会话腿 `a_path_level_refusal_ends_a_session_submission`（ace_repl 新增） |
+| R-40 第 75 行「默认引擎下同一命令打印同一行拒绝后按空输出继续」只对命令名一级成立；路径一级在默认引擎上是静默的（没有诊断行，状态 1，脚本继续，什么也不写） | 该修（低） | 规范按来源拆开写；V-02 的对照仍只覆盖命令名一级（照实说） |
+| R-41 回调里 `source` 一个脚本（或 `.\` 前缀的现有文件被当脚本读）会再进一次脚本引擎，被车道以 `denied host.reentry` 拒绝；外层脚本继续，`system_status()` 读到 1，CLI 因脚本级锁存退出 1，追踪多一条 `entry=repl` 记录 | 备注 | 文档化，不改行为：§4 加一句（这张表是一次派发自己的结局）、§5 加嵌套记录、§6 加 `source` 条目。默认引擎在同一形状上挂住，并入 §10 默认引擎那条 |
+| R-42 计划新增的一行测试代码有 `unused_mut` 告警（`script_session.rs:1239`） | 备注 | 去掉 `mut`；其余同类告警都在 auto-lang 的源码里 |
+| R-43 宿主失败的重定向在程序启动前就把目标截断（与 bash 相同）；计划新用例没看这个文件 | 备注 | 文档化并钉住：用例先写入 `important`，失败后断言目标是空的 |
+
+返修 4 后在 `b74fb30` 上重放（`plan-artifacts/plan-084/repair-4/*.log`；auto-lang 主线 `c646dbf6`，相对 `7432eea92` 只有文档改动）：
+
+| 范围 | 结果 | 用时 |
+|---|---|---|
+| `ace_script` | 21 例全绿（两条腿加宽：外部重定向的三条形状；宿主失败用例断言目标被截断） | 3.33s |
+| `ace_repl` | 5 例全绿：对照 0.47s、R-32 腿 2.33s、会话拒绝腿 1.05s、V-03（十五次提交）9.59s、V-04（Ctrl+C 在 2.5 秒）4.93s | 18.4s |
+| `-p ash`（`--no-fail-fast`） | 184 过、0 红（这一轮 `tail_cmd` 的抖动没有出现；第四轮复审在它那边见到 183/0 与 181/2，同一毫秒撞名） | 约 65s |
+| `-p auto-shell`（`--no-fail-fast`） | 827 过、1 红（既有的 `test_auto_expression_execution`） | 约 55s |
+| 单元 | `script_session` 19 例、`shell` 的两条修复用例全绿；`unused_mut` 告警已清 | <0.1s |
+
+哈希（sha256 前 16 位，`b74fb30`）：`ace_script.rs` `3e0e2f2e4cb11bb4`；`ace_repl.rs` `a6ab6fb97b0c0581`；`console_driver.rs` `081162d1b27c6eea`（未变）；`script_session.rs` `a45ac68a4732d26b`；`script_engine_av.rs` `de0642ea736a78dd`（未变）；`signal.rs` `af3f628f72e48393`（未变）；`shell.rs` `56c6e009802f7391`；`repl.rs` `5c21f20f9d31f06c`（未变）；`main.rs` `49e6903277b8492f`（未变）；ash-core `external.rs` `8cb6c2a40ce10d26`（未变）；ash-core `security.rs` `0aa104425dd63ddb`（未变）。规范在 `6a2833f`。
+
+这一轮值得记住的：R-30 的返修用内建 `echo` 做腿，正好绕过了唯一的缺口——外部命令的重定向走的是另一条打开文件的路径（`execute_external_with_redirect`），它当时连 `resolve_path` 都没有。规范写「路径一级的拒绝」时，代码里的每条路径都要有腿；一条腿只证明那一条。另外，第四轮复审把默认引擎的静默行为量了出来，这说明「默认引擎不变」这类断言也要按来源分，不能整句概括。
+
 ## 9. 复审记录
 
 - 2026-11-28，`stage: new | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | next: work/T-01`。已核对现有 CLI、旧桥、ACE 接面与上游分工。T-01～06、AC-01～06 待实施或验收。本记录是计划交接。
@@ -665,6 +691,11 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
   - 返修 3 没有改目标与验收；规范按实测把宿主机失败的适用范围写准（两种写法、重定向与链；pipeline 与后台是结果），并写明路径一级的拒绝与会话声明的大括号位置。验收阈值不变。
   - 一处契约选择留给复审判断：pipeline 的段与后台任务在直接启动找不到程序时交给平台回退、按结果交回（§8.15 的 R-31 行）。若复审认为这仍应与单条命令一致地算宿主失败，需要把回退决定下推到流式启动处——那会让 `dir | …` 在候选上失效，属于另一轮的行为改动，本返修没有做。
 
+- 2026-11-29，`stage: review | plan_id: PLAN-084 | plan_revision: 1 | reviewed_commit: c8eac30 | outcome: needs_fix | next: work/T-03（返修 4）`。第四轮独立复审（报告 `plan-artifacts/plan-084/review-4/review-report.md`）：R-30～R-33 关闭且未能用简报点名的形状打破；两条该修（外部命令的重定向目标从不经过路径策略，规范却承诺了——一处真实绕过；默认引擎那句按来源不成立）、三条备注，处置见 §8.16。
+- 2026-11-29，`stage: work | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | worktree_path: D:/autostack/auto-shell/.worktrees/plan-084-dev | branch: plan-084-dev | base_commit: 46bf489 | code_commit: b74fb30（返修 4）| spec_commit: 6a2833f | dependency_revisions: auto-lang master c646dbf6（相对返修 3 构建用的 7432eea92 只有文档改动） | task_ids: T-01～T-04 完成；T-05 返修 4 完成 | evidence: §8.16 | next: review/T-05（第五轮）`。
+  - 返修 4 没有改目标与验收；它补上的是规范已经承诺、代码没做的一条路径（外部命令的重定向目标），并把默认引擎的静默行为、嵌套 `source` 的拒绝与重定向目标的截断写准。验收阈值不变。
+  - 这条修复对默认引擎也生效（`--read-only`/`--sandbox`/`--writable` 下的外部重定向现在被拒），是有意的行为变化；`-p ash` 184/0、`-p auto-shell` 827/1 里没有新增红。
+
 ## 10. 待澄清事项
 
 - 首轮批处理和交互是否能经现有公开接口共享脚本生命周期，以及交互文本/记录状态能否与 Shell 回调、子进程取消组合。由 T-01 提交实际入口、复现和结论。若需要更改 auto-lang 公共接口，明确具名变更与 owner 后交接，保留本试点相应验收条件。
@@ -693,5 +724,5 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
 - **[需路由，非本计划范围]** `tests/examples_parity.rs` 在整轮 `-p ash` 里随负载抖红（2026-11-29，第一轮复审 R-10）：`ls_equivalence` 与 `find_maxdepth_equivalence` 共用一个夹具目录——目录名是 pid 加纳秒，两个线程会读到同一纳秒（复审量到约 13% 的同步轮次；单独跑 30 次里 1 次）。建议路由给它的属主（夹具目录名加进程内的序号）。
 - **[需路由，非本计划范围]** 提示符处收到控制台的 Ctrl+C 事件会结束 Shell（两个引擎都是，`ctrl_handler` 在没有运行在途时返回 0；基线如此；第一轮复审 R-15 用探针复现，退出码 `0xC000013A`）。本计划的「Shell 存活」只对在途的 `av` 运行成立。建议路由给 REPL 信号处理的属主。
 - **[需路由，非本计划范围]** `ai::suggest` 的两条单元用例共用进程级 `PENDING`（`suggest.rs:22`，`take_pending_drains_so_not_shown_twice` 与 `take_pending_is_none_when_empty` 在并行线程上填充并取走它）：第三轮复审在整轮 `-p auto-shell` 里见到一次翻红，单独跑 10 次全绿。`ai/` 本计划未碰。建议路由给它的属主（每条用例持有自己的表，或加锁）。
-- **[需路由，非本计划范围]** 默认引擎 `ash -s` 在脚本的字符串里有非法转义时挂住（2026-11-29，第三轮复审 R-36：`system(".\hello.bat")` 无输出，`timeout` 下两次都是 124）。候选上同一脚本是 `text.invalid-escape` 诊断（`av_command_that_cannot_run…` 的邻居用例、本节反斜杠探针都跑过）。默认引擎的那条路径本计划未改（按代码路径，它的预处理不经过这条诊断）。建议路由给默认引擎脚本入口的属主。
+- **[需路由，非本计划范围]** 默认引擎 `ash -s` 在两种脚本上挂住：字符串里有非法转义（2026-11-29，第三轮复审 R-36：`system(".\hello.bat")` 无输出，`timeout` 下两次都是 124），以及 `system()` 里读写一个 `.\` 前缀的现有非脚本文件（第四轮复审 R-41：`system(".\note.txt")` 无输出 120 秒后被结束）。候选上两者都有结局：前者是 `text.invalid-escape` 诊断，后者是嵌套派发被拒（`denied host.reentry`，§6）。默认引擎的那条路径本计划未改。建议路由给默认引擎脚本入口的属主。
 - **[需路由，非本计划范围]** `ash -c '.\some.exe'` 把该文件当脚本读并报「stream did not contain valid UTF-8」（两个引擎都是，退出 1；第三轮复审 R-37）。这是 `try_source_script_path` 对 `.\` 前缀的既有处理，与本计划的选路无关。建议路由给脚本入口的属主。
