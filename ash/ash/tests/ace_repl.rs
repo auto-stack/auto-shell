@@ -16,8 +16,17 @@ mod console_driver;
 use console_driver::{ash_bin, ConsoleChild, Scratch};
 use std::time::{Duration, Instant};
 
+/// The console is the test process's own: the driver detaches from it and
+/// attaches to each shell's console, so the tests of this file take turns
+/// whatever `--test-threads` says (run in parallel, two of them lost the
+/// console: "open CONIN$: invalid handle").
+static CONSOLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Run a test body and report its wall time (setup and cleanup included).
 fn timed<T>(name: &str, body: impl FnOnce() -> T) -> T {
+    let _turn = CONSOLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let start = Instant::now();
     let value = body();
     eprintln!("timing {name}: {} ms", start.elapsed().as_millis());
