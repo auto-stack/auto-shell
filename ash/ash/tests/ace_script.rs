@@ -1189,6 +1189,57 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 !sb._root.join("p084_escape.txt").exists(),
                 "the expansion target did not escape the sandbox"
             );
+
+            // R-59/R-60: a compound line holds more than one command — a
+            // second redirect, or a `cd` before a redirect, changes where the
+            // platform opens the file — so under a path restriction the line
+            // is refused whole.
+            for script in [
+                "system(\"cmd /c echo hi > ../p084_compound.txt && echo b > in.txt &\")\n\
+                 print(\"after-\" + \"x\")\n",
+                "system(\"cmd /c cd .. & echo hi > p084_cd.txt | findstr x\")\n\
+                 print(\"after-\" + \"y\")\n",
+            ] {
+                let run = ash(
+                    &sb,
+                    &[
+                        "--sandbox",
+                        sb.cwd.to_str().expect("utf-8 cwd"),
+                        "--script-engine",
+                        "av",
+                        "-s",
+                    ],
+                    Some(script),
+                );
+                assert_eq!(run.code, 1, "stderr: {}", run.stderr);
+                assert!(
+                    run.stderr.contains("shell.denied"),
+                    "stderr: {}",
+                    run.stderr
+                );
+            }
+            assert!(
+                !sb._root.join("p084_compound.txt").exists(),
+                "the compound line did not write outside the sandbox"
+            );
+            assert!(
+                !sb.cwd.join("p084_cd.txt").exists() && !sb._root.join("p084_cd.txt").exists(),
+                "the cd line did not write"
+            );
+
+            // `2>&1` is fd duplication, not a separator: a redirect with it
+            // is still a single command and stays allowed.
+            let dup = ash(
+                &sb,
+                &["--read-only", "--script-engine", "av", "-s"],
+                Some("system(\"cmd /c echo hi > NUL 2>&1\")\nprint(\"dup-\" + \"ok\")\n"),
+            );
+            assert_eq!(dup.code, 0, "stderr: {}", dup.stderr);
+            assert!(
+                dup.stdout.ends_with(b"dup-ok\n"),
+                "stdout: {:?}",
+                dup.stdout
+            );
         },
     );
 }

@@ -289,19 +289,22 @@ fn denied_path(rule_id: &'static str, path: Option<PathBuf>, message: String) ->
 }
 
 /// PLAN-084 R-45/R-49: whether a path names a Windows device rather than a
-/// file — exactly `CON`, `PRN`, `AUX`, `NUL`, `COM1`…`COM9`, `LPT1`…`LPT9`,
-/// in any directory, with trailing dots and spaces trimmed as Windows does
-/// (`NUL.` is the device). The path policy and `canonicalize_or_parent` do not
-/// apply: there is no file to guard, and the `\\?\` form would turn the
-/// device into a literal file. The extension is not stripped and `CLOCK$` is
-/// not in the list: on this Windows build `NUL.txt` (and `NUL.log`) are
-/// ordinary files and `CLOCK$` is a file name (measured), so they are
-/// path-checked like any other file (PLAN-084 R-49, R-53).
+/// file — exactly `CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`…`COM9`,
+/// `LPT1`…`LPT9`, in any directory, with trailing dots and spaces trimmed as
+/// Windows does (`NUL.` is the device). The path policy and
+/// `canonicalize_or_parent` do not apply: there is no file to guard, and the
+/// `\\?\` form would turn the device into a literal file. The extension is not
+/// stripped and `CLOCK$` is not in the list: on this Windows build `NUL.txt`
+/// (and `NUL.log`) are ordinary files and `CLOCK$` is a file name (measured),
+/// so they are path-checked like any other file (PLAN-084 R-49, R-53).
 fn is_windows_device(path: &str) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let name = name.trim_end_matches(['.', ' ']);
     let upper = name.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     let bytes = upper.as_bytes();
@@ -309,6 +312,42 @@ fn is_windows_device(path: &str) -> bool {
         && (bytes[..3] == *b"COM" || bytes[..3] == *b"LPT")
         && bytes[3].is_ascii_digit()
         && bytes[3] != b'0'
+}
+
+/// PLAN-084 R-59/R-60: whether a command text carries a separator the
+/// platform shell applies itself — `|`, `||`, `&&`, or a bare `&`. Quoted
+/// text is skipped, and the fd-duplication forms `>&` and `<&` are not
+/// separators.
+fn has_compound_operator(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(q) if byte == b'\\' && q == b'"' => i += 2,
+            Some(q) => {
+                if byte == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if byte == b'"' || byte == b'\'' {
+                    quote = Some(byte);
+                } else if byte == b'|' {
+                    return true;
+                } else if byte == b'&' {
+                    let prev = text[..i].trim_end().as_bytes().last().copied();
+                    if !matches!(prev, Some(b'>') | Some(b'<')) && bytes.get(i + 1) != Some(&b'>') {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 /// Plan 009 (MS2-B): Canonicalize a path, resolving symlinks. If the path
@@ -1495,6 +1534,23 @@ impl Shell {
         let Some(redirect) = redirect else {
             return Ok(());
         };
+        // PLAN-084 R-59/R-60: one `parse_redirect` covers one command. A line
+        // with a command separator (`&&`, `||`, `|`, a bare `&`) holds more
+        // than one command — each may carry its own redirect, and a `cd`
+        // before a redirect changes the directory the platform resolves it
+        // against. ash does not replay the platform's separators and `cd`, so
+        // while a path restriction is in force such a line is refused whole.
+        if self.path_policy_active() && has_compound_operator(command) {
+            return Err(denied_path(
+                "compound",
+                None,
+                format!(
+                    "security: redirect in a compound command line '{}' cannot be \
+                     resolved by ash; refused under the path policy",
+                    command.trim()
+                ),
+            ));
+        }
         if let Some(ref path) = redirect.stdin {
             self.check_platform_target(path, false)?;
         }
@@ -1523,16 +1579,28 @@ impl Shell {
     /// `$(…)` and backticks — so a token ash resolves as a literal path can
     /// end up somewhere else. As ash cannot reproduce those expansions, a
     /// target containing one of their sigils is refused while a path
-    /// restriction is in force (fail closed); with no restriction the
-    /// platform's own behaviour is unchanged.
+    /// restriction covers it (fail closed); with none the platform's own
+    /// behaviour is unchanged. `--read-only` restricts writes only, so a read
+    /// target escapes the rule (the honest consequence: under a restriction a
+    /// legitimate name carrying one of these characters is refused too).
     fn check_platform_target(&self, path: &str, for_write: bool) -> Result<()> {
-        if self.path_policy_active() && path.contains(['%', '$', '`', '!']) {
+        // A device is not a file: no policy, no expansion (PLAN-084 R-62).
+        if cfg!(windows) && is_windows_device(path) {
+            return Ok(());
+        }
+        let restricted = if for_write {
+            self.path_policy_active()
+        } else {
+            self.policy.sandbox_dir.is_some() || !self.policy.writable_roots.is_empty()
+        };
+        if restricted && path.contains(['%', '$', '`', '!']) {
             return Err(denied_path(
                 "expansion",
                 Some(PathBuf::from(path)),
                 format!(
-                    "security: redirect target '{}' contains a shell expansion \
-                     (%, $, ` or !); refused under the path policy",
+                    "security: redirect target '{}' contains a character the \
+                     platform shell may expand (%, $, ` or !); refused under the \
+                     path policy",
                     path
                 ),
             ));
