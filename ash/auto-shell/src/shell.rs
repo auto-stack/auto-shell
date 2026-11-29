@@ -289,16 +289,19 @@ fn denied_path(rule_id: &'static str, path: Option<PathBuf>, message: String) ->
 }
 
 /// PLAN-084 R-45/R-49: whether a path names a Windows device rather than a
-/// file — exactly `CON`, `PRN`, `AUX`, `NUL`, `CLOCK$`, `COM1`…`COM9`,
-/// `LPT1`…`LPT9`, in any directory. The path policy and
-/// `canonicalize_or_parent` do not apply: there is no file to guard, and the
-/// `\\?\` form would turn the device into a literal file. The extension is
-/// not stripped: on this Windows build `NUL.txt` (and `NUL.log`) are
-/// ordinary files (measured), so they are path-checked like any other file.
+/// file — exactly `CON`, `PRN`, `AUX`, `NUL`, `COM1`…`COM9`, `LPT1`…`LPT9`,
+/// in any directory, with trailing dots and spaces trimmed as Windows does
+/// (`NUL.` is the device). The path policy and `canonicalize_or_parent` do not
+/// apply: there is no file to guard, and the `\\?\` form would turn the
+/// device into a literal file. The extension is not stripped and `CLOCK$` is
+/// not in the list: on this Windows build `NUL.txt` (and `NUL.log`) are
+/// ordinary files and `CLOCK$` is a file name (measured), so they are
+/// path-checked like any other file (PLAN-084 R-49, R-53).
 fn is_windows_device(path: &str) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let name = name.trim_end_matches(['.', ' ']);
     let upper = name.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$") {
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
         return true;
     }
     let bytes = upper.as_bytes();
@@ -1493,18 +1496,48 @@ impl Shell {
             return Ok(());
         };
         if let Some(ref path) = redirect.stdin {
-            self.resolve_path(path, false)?;
+            self.check_platform_target(path, false)?;
         }
         if let Some(ref path) = redirect.stdout {
-            self.resolve_path(path, true)?;
+            self.check_platform_target(path, true)?;
         }
         match &redirect.stderr {
             Some(StderrRedirect::File(path)) | Some(StderrRedirect::Append(path)) => {
-                self.resolve_path(path, true)?;
+                self.check_platform_target(path, true)?;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whether a path restriction is in force (the two other restrictions do
+    /// not change which paths a redirect may take).
+    fn path_policy_active(&self) -> bool {
+        self.policy.read_only
+            || self.policy.sandbox_dir.is_some()
+            || !self.policy.writable_roots.is_empty()
+    }
+
+    /// PLAN-084 R-54: a target the *platform* shell opens is expanded by it
+    /// first — cmd reads `%VAR%` and `%CD%`, PowerShell reads `$env:…`,
+    /// `$(…)` and backticks — so a token ash resolves as a literal path can
+    /// end up somewhere else. As ash cannot reproduce those expansions, a
+    /// target containing one of their sigils is refused while a path
+    /// restriction is in force (fail closed); with no restriction the
+    /// platform's own behaviour is unchanged.
+    fn check_platform_target(&self, path: &str, for_write: bool) -> Result<()> {
+        if self.path_policy_active() && path.contains(['%', '$', '`', '!']) {
+            return Err(denied_path(
+                "expansion",
+                Some(PathBuf::from(path)),
+                format!(
+                    "security: redirect target '{}' contains a shell expansion \
+                     (%, $, ` or !); refused under the path policy",
+                    path
+                ),
+            ));
+        }
+        self.resolve_path(path, for_write).map(|_| ())
     }
 
     /// PLAN-084: [`Self::execute_query`] with the denial surfacing of

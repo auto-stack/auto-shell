@@ -1109,6 +1109,23 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                     run.stdout
                 );
             }
+            // R-56: a trailing dot is trimmed as Windows does — `NUL.` is the
+            // device too.
+            for command in ["echo x > NUL.", "cmd /c echo x > NUL."] {
+                let run = ash(
+                    &sb,
+                    &["--read-only", "--script-engine", "av", "-s"],
+                    Some(&format!(
+                        "system(\"{command}\")\nprint(\"nuldot-\" + \"done\")\n"
+                    )),
+                );
+                assert_eq!(run.code, 0, "{command}: stderr: {}", run.stderr);
+                assert!(
+                    run.stdout.ends_with(b"nuldot-done\n"),
+                    "{command}: stdout: {:?}",
+                    run.stdout
+                );
+            }
             let names: Vec<String> = fs::read_dir(&sb.cwd)
                 .expect("the sandbox cwd")
                 .map(|entry| {
@@ -1122,6 +1139,55 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
             assert!(
                 !names.iter().any(|name| name.eq_ignore_ascii_case("NUL")),
                 "no literal NUL file: {names:?}"
+            );
+
+            // R-53: CLOCK$ is an ordinary file on this build; the query path
+            // keeps the `$` (unlike system, whose variable pass eats it), so
+            // it is the path that used to write it under --read-only.
+            let clock = ash(
+                &sb,
+                &["--read-only", "--script-engine", "av", "-s"],
+                Some(
+                    "var v = shell_query(\"cmd /c echo hi > CLOCK$\")\nprint(\"after-\" + \"c\")\n",
+                ),
+            );
+            assert_eq!(clock.code, 1, "stderr: {}", clock.stderr);
+            assert!(
+                clock.stderr.contains("shell.denied"),
+                "stderr: {}",
+                clock.stderr
+            );
+            assert!(
+                !sb.cwd.join("CLOCK$").exists(),
+                "CLOCK$ is a file and was not written"
+            );
+
+            // R-54: the platform expands %VAR%/%CD% in a target before it
+            // opens it; ash refuses such a target while a path restriction is
+            // in force (fail closed), so `%CD%/..` cannot leave the sandbox.
+            let escaped = ash(
+                &sb,
+                &[
+                    "--sandbox",
+                    sb.cwd.to_str().expect("utf-8 cwd"),
+                    "--script-engine",
+                    "av",
+                    "-s",
+                ],
+                Some(
+                    "var v = shell_query(\"cmd /c echo hi > %CD%/../p084_escape.txt\")\n\
+                     print(\"after-\" + \"e\")\n",
+                ),
+            );
+            assert_eq!(escaped.code, 1, "stderr: {}", escaped.stderr);
+            assert!(
+                escaped.stderr.contains("shell.denied"),
+                "stderr: {}",
+                escaped.stderr
+            );
+            assert!(
+                !sb._root.join("p084_escape.txt").exists(),
+                "the expansion target did not escape the sandbox"
             );
         },
     );
