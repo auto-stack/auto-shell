@@ -523,7 +523,44 @@ fn a_path_level_refusal_ends_a_session_submission() {
             "no prompt after the run:\n{}",
             child.screen()
         );
-        assert_eq!(scratch.trace().len(), before + 2, "{:?}", scratch.trace());
+
+        // R-44: a query's redirect is opened by the platform shell too; the
+        // policy applies to its target and the submission ends the same way.
+        let errors = diagnostic_count(&child.screen());
+        child.submit("var v = shell_query(\"cmd /c echo hi > s_q.txt\")");
+        assert!(
+            child.wait_until(|screen| diagnostic_count(screen) > errors),
+            "the query refusal's diagnostic:\n{}",
+            child.screen()
+        );
+        assert!(
+            last_diagnostic(&child.screen()).contains("shell.denied"),
+            "{}",
+            child.screen()
+        );
+        assert!(
+            !scratch.cwd.join("s_q.txt").exists(),
+            "the refused query write must not happen"
+        );
+
+        // R-44: a pipeline stage's redirect, through shell_run in a session.
+        let errors = diagnostic_count(&child.screen());
+        child.submit("shell_run(\"cmd /c echo hi > s_p.txt | findstr x\")");
+        assert!(
+            child.wait_until(|screen| diagnostic_count(screen) > errors),
+            "the pipeline refusal's diagnostic:\n{}",
+            child.screen()
+        );
+        assert!(
+            last_diagnostic(&child.screen()).contains("shell.denied"),
+            "{}",
+            child.screen()
+        );
+        assert!(
+            !scratch.cwd.join("s_p.txt").exists(),
+            "the refused pipeline write must not happen"
+        );
+        assert_eq!(scratch.trace().len(), before + 4, "{:?}", scratch.trace());
         child.close();
     });
 }

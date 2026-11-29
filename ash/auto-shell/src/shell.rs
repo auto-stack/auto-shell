@@ -288,6 +288,25 @@ fn denied_path(rule_id: &'static str, path: Option<PathBuf>, message: String) ->
     })
 }
 
+/// PLAN-084 R-45: whether a path names a Windows device rather than a file —
+/// `CON`, `PRN`, `AUX`, `NUL`, `CLOCK$`, `COM1`…`COM9`, `LPT1`…`LPT9`, in any
+/// directory and with any extension (`NUL.txt` is the device too). The path
+/// policy and `canonicalize_or_path` do not apply: there is no file to guard,
+/// and the `\\?\` form would turn the device into a literal file.
+fn is_windows_device(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (bytes[..3] == *b"COM" || bytes[..3] == *b"LPT")
+        && bytes[3].is_ascii_digit()
+        && bytes[3] != b'0'
+}
+
 /// Plan 009 (MS2-B): Canonicalize a path, resolving symlinks. If the path
 /// itself doesn't exist (e.g. a file about to be created), canonicalize the
 /// nearest existing ancestor and append the remaining components. This lets
@@ -1462,6 +1481,31 @@ impl Shell {
         self.last_command_missing
     }
 
+    /// PLAN-084 R-44: apply the path policy to a redirect the shell does not
+    /// take over itself — a pipeline stage's, which the platform shell opens
+    /// (the stage's text is passed through unchanged). The targets are only
+    /// resolved, not opened; the same `denied_path` report a redirect the
+    /// shell opens produces comes back as a refusal.
+    fn check_redirect_targets(&self, command: &str) -> Result<()> {
+        let (_, redirect) = parse_redirect(command);
+        let Some(redirect) = redirect else {
+            return Ok(());
+        };
+        if let Some(ref path) = redirect.stdin {
+            self.resolve_path(path, false)?;
+        }
+        if let Some(ref path) = redirect.stdout {
+            self.resolve_path(path, true)?;
+        }
+        match &redirect.stderr {
+            Some(StderrRedirect::File(path)) | Some(StderrRedirect::Append(path)) => {
+                self.resolve_path(path, true)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// PLAN-084: [`Self::execute_query`] with the denial surfacing of
     /// [`Self::execute_capture_for_av`].
     pub(crate) fn execute_query_for_av(
@@ -1768,6 +1812,13 @@ impl Shell {
             let cmd_name = &parts[0];
             let args = &parts[1..];
 
+            // PLAN-084 R-44: a redirect left on a pipeline stage is opened by
+            // the platform shell, not by ash (the stage keeps its text), so
+            // the shell's path policy is applied to its targets here. A
+            // refusal comes back as an error and `is_path_refusal` ends the
+            // candidate's script with it.
+            self.check_redirect_targets(cmd)?;
+
             // Plan 008 (MS2-A): security policy check for each pipeline stage.
             // Pipe-stages (filter/sort/...) are internal data ops — skip them.
             let args_vec: Vec<String> = args.to_vec();
@@ -1918,6 +1969,12 @@ impl Shell {
     /// absolute path.
     pub fn resolve_path(&self, arg: &str, for_write: bool) -> Result<PathBuf> {
         use std::path::Path;
+        // PLAN-084 R-45: a Windows device name is not a file on disk — `NUL`
+        // discards, `CON` is the console — so the path policy does not apply
+        // and it must not be canonicalised: `\\?\C:\…\NUL` is a literal file.
+        if cfg!(windows) && is_windows_device(arg) {
+            return Ok(PathBuf::from(arg));
+        }
         let p = Path::new(arg);
         let joined = if p.is_absolute() {
             p.to_path_buf()

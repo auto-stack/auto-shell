@@ -1014,6 +1014,74 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 "outside\n",
                 "the refused read does not change the file"
             );
+
+            // R-44: a query and a pipeline stage keep their redirect text, so
+            // the platform shell would open the file — the policy applies to
+            // those targets too.
+            for script in [
+                "var v = shell_query(\"cmd /c echo hi > q_out.txt\")\nprint(\"after-\" + \"q\")\n",
+                "system(\"cmd /c echo hi > p_out.txt | findstr x\")\nprint(\"after-\" + \"p\")\n",
+            ] {
+                let before = sb.trace().len();
+                let run = ash(
+                    &sb,
+                    &["--read-only", "--script-engine", "av", "-s"],
+                    Some(script),
+                );
+                assert!(
+                    run.stdout.is_empty(),
+                    "nothing after the refused call runs: {:?}",
+                    run.stdout
+                );
+                assert_eq!(run.code, 1, "stderr: {}", run.stderr);
+                assert!(
+                    run.stderr.contains("shell.denied"),
+                    "stderr: {}",
+                    run.stderr
+                );
+                assert_eq!(sb.trace().len(), before + 1, "{:?}", sb.trace());
+            }
+            assert!(
+                !sb.cwd.join("q_out.txt").exists(),
+                "the query did not write"
+            );
+            assert!(
+                !sb.cwd.join("p_out.txt").exists(),
+                "the pipeline stage did not write"
+            );
+
+            // R-45: a device name is not a path — `> NUL` is allowed under
+            // --read-only and creates no file (a literal `NUL` would be the
+            // canonicalised `\\?\…\NUL`).
+            for command in ["echo x > NUL", "cmd /c echo x > NUL"] {
+                let run = ash(
+                    &sb,
+                    &["--read-only", "--script-engine", "av", "-s"],
+                    Some(&format!(
+                        "system(\"{command}\")\nprint(\"nul-\" + \"done\")\n"
+                    )),
+                );
+                assert_eq!(run.code, 0, "{command}: stderr: {}", run.stderr);
+                assert!(
+                    run.stdout.ends_with(b"nul-done\n"),
+                    "{command}: stdout: {:?}",
+                    run.stdout
+                );
+            }
+            let names: Vec<String> = fs::read_dir(&sb.cwd)
+                .expect("the sandbox cwd")
+                .map(|entry| {
+                    entry
+                        .expect("an entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            assert!(
+                !names.iter().any(|name| name.eq_ignore_ascii_case("NUL")),
+                "no literal NUL file: {names:?}"
+            );
         },
     );
 }
