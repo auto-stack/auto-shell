@@ -1,13 +1,13 @@
 # Spec：ash 脚本运行时——引擎选路与 ACE/AV 候选路径
 
 - 规范 ID：`docs/specs/script-runtime.md`（SD-01，PLAN-084 建立；本仓首个 module Spec）
-- 实现：`ash/auto-shell/src/script_engine.rs`、`ash/auto-shell/src/script_engine_av.rs`、`ash/auto-shell/src/shell.rs`（`execute_script_content_as`、`execute_capture_for_av`、`execute_query_for_av`）、`ash/auto-shell/src/host.rs`（退出锁存）、`ash/ash/src/main.rs`
+- 实现：`ash/auto-shell/src/script_engine.rs`、`ash/auto-shell/src/script_engine_av.rs`、`ash/auto-shell/src/script_session.rs`（`AvSession`、`StateCarry`、`RunOutcome`）、`ash/auto-shell/src/signal.rs`（`AvRunGuard`、`run_cancelled`）、`ash/auto-shell/src/shell.rs`（`execute_script_content_as`、`execute_script_in_session`、`execute_capture_for_av`、`execute_query_for_av`）、`ash/auto-shell/src/host.rs`（退出锁存）、`ash/ash/src/frontend/repl.rs`（`set_script_engine`）、`ash/ash/src/main.rs`、`ash-core/src/cmd/external.rs`（`execute_external_if`）
 - 设计依据：[设计 041](../../designs/041-ace-script-runtime.md)、[设计 039](../../designs/039-shell-structured-interop.md)
-- 状态：部分交付。引擎选路、预处理复用、错误映射、观察面、平台契约、Shell 宿主回调与结构化值已实测；交互会话与执行中取消尚未接入，逐项见 §7。来源计划：[PLAN-084](../plans/084-ace-av-script-pilot.md) §8。宿主回调车道由 auto-lang 的 PLAN-1150 交付。
+- 状态：全部交付。引擎选路、预处理复用、错误映射、观察面、平台契约、Shell 宿主回调、结构化值、交互会话与执行中取消都已实测，逐项见 §7。来源计划：[PLAN-084](../plans/084-ace-av-script-pilot.md) §8。宿主回调车道由 auto-lang 的 PLAN-1150 交付，状态携带内建由 auto-lang 的 PLAN-1157 交付。
 
 ## 1. 范围
 
-约束 `ash -s` 与 `ash <script>` 用哪个引擎求值 Auto 脚本，以及显式选择 ACE/AV 候选路径时的输入、输出、结局和支持范围。不约束 `ash -c`（Rust 命令路径）、命令管道与 Atom 数据面，也不承诺旧脚本在 AV 上的完整兼容。
+约束 `ash -s` 与 `ash <script>` 用哪个引擎求值 Auto 脚本，显式选择 ACE/AV 候选路径时的输入、输出、结局和支持范围，以及候选路径上的交互式 AutoScript（F2 编辑器）会话与执行中取消。不约束 `ash -c`（Rust 命令路径）、命令管道与 Atom 数据面，也不承诺旧脚本在 AV 上的完整兼容。
 
 ## 2. 引擎选路
 
@@ -19,16 +19,16 @@
 | 未知名或缺值 | stderr 输出 `ash: --script-engine: …`，退出码 2，脚本不执行 |
 | 脚本参数 | 标志及其值不是脚本参数，不出现在 `$@` |
 | `ash -c` | Rust 命令路径，不受标志影响 |
-| 交互式会话 | 尚不支持 `av`。`ash --script-engine av` 没有脚本入口时具名拒绝，退出码 2 |
+| 交互式会话 | `av`：`ash --script-engine av` 没有脚本入口时启动交互会话，F2 编辑器的每次提交作为一个程序在候选上运行（入口 `repl`），绑定经状态携带内建在提交之间保留（§6「会话携带」），Ctrl+C 取消在途的运行（§6「取消」）。提示符处直接输入的行、Ctrl+O 与 AI 对话走原来的路径，不受标志影响。`autovm`：历史行为 |
 
 选路永不隐式发生：引擎只由这个标志决定，失败不会改选另一个引擎。
 
 ## 3. 入口与预处理
 
-- 入口有 `ash -s`（stdin）与 `ash <script>`（文件；`source` 内建命令走同一入口）。
+- 入口有 `ash -s`（stdin）、`ash <script>`（文件；`source` 内建命令走同一入口）与交互式的 F2 编辑器（候选上的一次提交，Ctrl+Enter）。
 - 两个引擎共用同一个预处理遍。`>` 五形态按设计 039 展开为 `shell_run(..)` 与 `shell_query(..)`，空行与注释行的处理不变。
 - `autovm`：Auto 块按遍历顺序逐块送入会话，这是历史行为。
-- `av`：整份脚本汇成一个程序（收集模式），遍历结束后执行一次。因此必须在预处理期执行的 heredoc 命令行无法保持输出顺序，在 `av` 上被具名拒绝。
+- `av`：整份脚本汇成一个程序（收集模式），遍历结束后执行一次。因此必须在预处理期执行的 heredoc 命令行无法保持输出顺序，在 `av` 上被具名拒绝。交互式的一次提交同理：它与会话的前导和保存尾巴拼成一个程序（§6）。
 
 ## 4. `av` 路径的执行与结局
 
@@ -39,11 +39,12 @@
 | `Success` | console 字节按捕获原样写入，含 `shell_run` 的输出，按程序顺序 | 0 |
 | `exit(code)`（`av.exit`） | 已捕获的 console 字节先写出，stderr 没有附加行 | 脚本自己的 `code`，经 Shell 既有的退出锁存 |
 | `Diagnostic`、`Denied`、`ResourceDenied`、其余 `HostFailure` | console 字节照常写出；stderr 追加一行 `Error: script engine 'av': <stage> diagnostic `<code>` (line N of the rewritten program): <message>` | 1 |
-| `Cancelled` | 同上一行。当前不可达：ash 尚未传入取消标志（§7） | 1 |
+| `Cancelled` | CLI 入口（`-s`、文件）当前不可达：ash 不传取消标志。交互会话里可达：没有失败诊断，提示符处打印一行 `  已取消`，不锁存失败 | CLI 1；交互 130（这次提交的状态码） |
 
 - 两个流分别缓冲，先写全部 stdout 再写全部 stderr，`print` 与 `eprint` 的交错顺序不保留。
+- 诊断里的行号从用户的文本起算：脚本是改写后的程序，交互提交是改写后的提交本身（会话加在前面的前导与加在后面的保存不计）。
 - 空脚本或仅含注释的脚本：无输出，退出码 0。
-- 诊断里的行号指改写后的程序。收集模式把空行与注释行保留为空行，所以多数情况下它与原脚本的行号一致。
+- 收集模式把空行与注释行保留为空行，所以多数情况下行号与原脚本的行号一致。落在会话加的前导或保存尾巴里的诊断不说行号，说「in the session's declarations or saves around it」。
 - 零回退：`av` 上的任何失败都不会重试 AutoVM 或系统 Shell。
 
 ## 5. 观察面
@@ -54,7 +55,7 @@
 engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 ```
 
-`outcome` 为 `ok`、`error`、`empty`、`unsupported/heredoc`、`exit/<code>`，或失败的 `<stage>/<code>`（如 `bind/source.undefined`、`run/av.trap/DivByZero`、`resource/InstrSteps`）。未设置时不记录任何内容。它是引擎归属与零回退的判据。
+`outcome` 为 `ok`、`error`、`empty`、`unsupported/heredoc`、`exit/<code>`、`cancelled`（交互式 `av` 的运行被 Ctrl+C 取消：没有失败诊断，也不锁存），或失败的 `<stage>/<code>`（如 `bind/source.undefined`、`run/av.trap/DivByZero`、`resource/InstrSteps`）。未设置时不记录任何内容。它是引擎归属与零回退的判据。交互式 `av` 的每条记录都是 `engine=av entry=repl`；只有空白或注释的提交记 `empty`、不运行（经代码路径，未单独实测）。
 
 ## 6. 宿主回调与值
 
@@ -82,6 +83,30 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 - 空查询是成功的空列表，脚本继续。
 - 每次调用交回的文本至多 1 MiB（auto-lang 的上限），超限是资源拒绝，不截断成成功。
 
+### 会话携带（交互式 `av`）
+
+六个状态携带内建来自 auto-lang 的 PLAN-1157（`shell.host/1`）：`state_save(key, value)`、`state_load(key)`、`state_load_int(key)`、`state_load_text(key)`、`state_load_bool(key)`、`state_load_float(key)`。ash 的交互会话把它们当作携带表，每次提交由 `AvSession::program` 拼成一个程序：
+
+1. 会话里已声明的块（顶层 `fn`、`record`、`struct`、`enum`）按首次声明的顺序以**源码**重新声明；
+2. 每个携带的绑定按类型读回：`var k = state_load_text("k")`（`int`、`bool`、`float` 同理；记录与动态值用 `state_load`）；
+3. 用户的提交原文；
+4. 保存尾巴：对作用域内的每个顶层绑定一句 `state_save("k", k)`（闭包字面量初始化的绑定除外，它擦除不了）。
+
+- 只有成功的运行改变会话：失败、取消、`exit` 的提交不带走任何东西，先前的绑定照常可读。
+- 新进程是新的会话：第二个 `ash` 读不到第一个的绑定——`state_load_text("greeting")` 得宿主失败 `run/av.error`，消息 `shell.failed: nothing saved under \`greeting\``。
+- 可携带的值域、拒绝与上限都是 PLAN-1157 的（见 auto-lang `docs/specs/ace-migration/m2-host.md` 的 PLAN-1157 节）。ash 侧的三条后果：
+  - 类型里有不可携带叶子的绑定（如 `var narrow = [1u8]`）在保存尾巴处得绑定期诊断 `source.shell-host-argument`（``(`u8`): only `int` has a typed read``），它不落在提交的任何一行上，诊断说「in the session's declarations or saves around it」；整次提交失败——提交里自己的语句也不运行——不提交任何绑定，先前的绑定照常可读；
+  - 顶层 `fn` 不走携带表，由前导源码还原；提交里重新声明 `fn X` 时，绑定 `X` 让出这个名字，提交里声明 `var X` 时，块 `X` 让出；
+  - 类型化列表、元组与记录取回后是动态值（可 `rows[0].name`，没有 `.len()`），`double` 取回经 `state_load_float` 窄成 `float`；UTF-8 文本（含非 ASCII）逐字往返。
+- 交互会话里脚本经 `system()`/`shell_run()`/`shell_query()` 交给 Shell 的命令，沿 CLI 上同一回调的路径执行（参数插值、策略、渲染），不受 F2 会话所持 AutoScript 锁的影响——锁只说明键入的行怎么读。
+
+### 取消（交互式 `av`）
+
+- 运行在途时 ash 忽略 Ctrl+C（`signal::AvRunGuard` 期间处理函数只抬起这次运行的取消标志）。标志由 AV 的调度器轮询：回调返回之后、下一条语句之前当拍可见（auto-lang PLAN-1157 §5.3）。
+- 回调里启动的子进程由控制台事件自己结束：`system("ping -n 60 127.0.0.1")` 的 `ping` 在 Ctrl+C 时退出并被回收；被 Ctrl+C 打断的命令不会再经 PowerShell 或 CMD 重跑（`execute_external_if` 在运行已取消时不再回退），它以普通结果交回，运行在标志上以 `Cancelled` 结束，不是宿主失败。
+- 观察面：一行 `outcome=cancelled`；提示符处 `  已取消`，这次提交的状态码 130；其后的宿主调用不再发生（取消点之后的 `system()` 不产生文件），下一次提交照常成功，Shell 存活；Shell 被结束之后也没有迟到的副作用。
+- 默认引擎（`autovm`）的 Ctrl+C 行为不变。
+
 ## 7. 支持范围
 
 | 契约面 | 状态 | 说明 |
@@ -93,8 +118,8 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 | 方言 | 子集 | 见下方「`av` 当前的方言」 |
 | Shell 宿主回调 | 已实测 | §6。六个回调都经 Shell 执行；策略拒绝与宿主失败结束脚本 |
 | 结构化值 | 已实测，有边界 | §6。记录可按下标与字段名读；动态值上的限制如上 |
-| 会话 | 未支持 | 交互式多轮状态。公开会话车道只携带 int/bool（ACE-SES-1、ACE-SES-2） |
-| 取消 | 未接入 | AV 的取消标志在执行中可被观察，但 ash 尚未把 Ctrl-C 接到这条路径 |
+| 会话 | 已实测（Windows x64），有边界 | §6「会话携带」。跨提交携带文本、`int`、`bool`、`float`、记录与顶层函数声明；失败、取消、`exit` 的提交不改变会话；新进程不继承。类型里有不可携带叶子的绑定让整次提交失败 |
+| 取消 | 已实测（Windows x64） | §6「取消」。Ctrl+C 结束在途的运行：子进程被回收、取消点之后的宿主调用不发生、提示符回来、会话继续可用。回调在途时不被打断（回调自己返回） |
 | 预算 | 固定 | 指令步数上限 100 万（超限得 `resource/InstrSteps`），每次调用的文本 1 MiB，公开请求面只能调整墙钟（ACE-LIM-1） |
 | 平台 | Windows x64 | `auto-lang-ace-host` 只在 Windows 编译。其他目标上 `av` 路径具名拒绝，该分支未实测 |
 
@@ -110,4 +135,5 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 ## 8. 验证入口
 
 - `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script`：经真实 `ash` 进程覆盖 §2～§7，每条断言对应一行契约。V-01 是 `v01_pilot_script_runs_on_av_from_stdin_and_file`，V-02 是 `v02_permission_empty_query_and_errors_are_told_apart_without_fallback`。
+- `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_repl`：`ash` 在自己的隐藏控制台上运行，测试加入该控制台、向 F2 编辑器打字、逐行读回屏幕（`ash/ash/tests/support/console_driver.rs`）。对照 `the_default_engine_runs_an_editor_submission`（默认引擎，0.46s）；V-03 `v03_the_candidate_session_carries_bindings_across_submissions`（3.3s，六次提交：两次往返、一次绑定失败、一次不可携带的绑定、两次读回）；V-04 `v04_ctrl_c_cancels_the_run_and_reaps_the_child`（1.35s）。判据是屏幕上脚本打印的文本（编辑器会回显脚本，所以等待的文本都是运行时拼出来的）、`ASH_ENGINE_TRACE` 记录、磁盘文件与子进程的存活。
 - `cargo test --manifest-path ash/Cargo.toml -p auto-shell`：选路类型的单元用例，以及默认引擎下的脚本回归。
