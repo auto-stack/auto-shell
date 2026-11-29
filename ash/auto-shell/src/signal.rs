@@ -42,6 +42,22 @@ fn raise_cancel_flag() {
     }
 }
 
+/// Whether the interactive `av` run in flight has its cancel flag raised —
+/// a Ctrl+C reached the shell while it was executing. False when no such
+/// run is in flight, so the command paths of the prompt and the CLI keep
+/// their platform fallbacks. Called on the run's thread (from a host
+/// callback's command path), where the run's guard is still alive.
+pub fn run_cancelled() -> bool {
+    if !AV_RUNNING.load(Ordering::SeqCst) {
+        return false;
+    }
+    let flag = CANCEL.load(Ordering::SeqCst);
+    // SAFETY: registered by `AvRunGuard::new` on this thread and cleared by
+    // its `drop` on this thread, which cannot have run yet; the Ctrl+C
+    // handler's thread only stores into the flag.
+    !flag.is_null() && unsafe { (*flag).load(Ordering::SeqCst) }
+}
+
 /// While alive: an interactive `av` run is in flight — ASH survives Ctrl+C,
 /// and the flag is raised by it. Unlike [`CtrlCGuard`], this holds across
 /// the guard the single-command path takes around each host callback.

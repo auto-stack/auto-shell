@@ -25,7 +25,8 @@
 //! the same scope is allowed and sees the earlier binding, so every carried
 //! binding can be read back as is; a carried variable clashes with a `fn`
 //! of the same name declared later (`text/source.syntax`), so that binding
-//! is dropped.
+//! is dropped — and a binding declared now takes a carried block's name
+//! over the same way.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -72,6 +73,18 @@ impl Carried {
 pub trait StateCarry {
     fn save(&mut self, key: &str, value: Carried);
     fn load(&mut self, key: &str) -> Result<String, String>;
+}
+
+/// How a run on the `av` candidate ended, for the caller that shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+    Success,
+    /// The run's cancel flag was raised: not a failure, nothing latched.
+    Cancelled,
+    /// `exit(code)` asked for the code.
+    Exit(i32),
+    /// A diagnostic was printed and the failure latched.
+    Failed(i32),
 }
 
 /// What a submission declares at its top level.
@@ -381,6 +394,13 @@ fn declarations(source: &str) -> Declarations {
     Scanner::new(source).scan()
 }
 
+/// Whether a submission holds nothing but whitespace and comments.
+pub fn is_blank_or_comments(source: &str) -> bool {
+    let mut scanner = Scanner::new(source);
+    scanner.skip_space();
+    scanner.peek().is_none()
+}
+
 /// The interactive session: its carry table and its block declarations.
 #[derive(Debug, Default)]
 pub struct AvSession {
@@ -427,27 +447,7 @@ impl AvSession {
     /// bindings, the submission, then the save of every binding in scope.
     pub fn program(&self, submission: &str) -> String {
         let declared = declarations(submission);
-        let mut program = String::new();
-        let mut order: Vec<(&String, &String)> = self
-            .blocks
-            .iter()
-            .map(|(name, (_, source))| (name, source))
-            .collect();
-        order.sort_by_key(|(name, _)| self.blocks[*name].0);
-        for (_, source) in order {
-            program.push_str(source);
-            program.push('\n');
-        }
-        let mut in_scope: Vec<String> = Vec::new();
-        for (name, binding) in &self.bindings {
-            // A block declared now takes the name over: the binding is
-            // neither read back nor saved again.
-            if declared.blocks.contains_key(name) {
-                continue;
-            }
-            let _ = writeln!(program, "var {name} = {}", binding.read_back(name));
-            in_scope.push(name.clone());
-        }
+        let (mut program, mut in_scope) = self.lead(&declared);
         program.push_str(submission);
         if !submission.is_empty() && !submission.ends_with('\n') {
             program.push('\n');
@@ -464,6 +464,46 @@ impl AvSession {
         program
     }
 
+    /// What the session puts ahead of a submission: its block declarations
+    /// and its carried bindings, as source. Every line is complete, so the
+    /// submission itself starts at the next line of [`Self::program`]'s
+    /// output — that is where a diagnostic's line is counted from.
+    pub fn preamble(&self, submission: &str) -> String {
+        self.lead(&declarations(submission)).0
+    }
+
+    /// The preamble for a submission with these declarations, and the
+    /// carried bindings it reads back.
+    fn lead(&self, declared: &Declarations) -> (String, Vec<String>) {
+        let mut preamble = String::new();
+        let mut order: Vec<(&String, &String)> = self
+            .blocks
+            .iter()
+            .map(|(name, (_, source))| (name, source))
+            .collect();
+        order.sort_by_key(|(name, _)| self.blocks[*name].0);
+        for (name, source) in order {
+            // A binding declared now takes the name over, the other way
+            // round: the block is not replayed.
+            if declared.values.contains(name) {
+                continue;
+            }
+            preamble.push_str(source);
+            preamble.push('\n');
+        }
+        let mut in_scope: Vec<String> = Vec::new();
+        for (name, binding) in &self.bindings {
+            // A block declared now takes the name over: the binding is
+            // neither read back nor saved again.
+            if declared.blocks.contains_key(name) {
+                continue;
+            }
+            let _ = writeln!(preamble, "var {name} = {}", binding.read_back(name));
+            in_scope.push(name.clone());
+        }
+        (preamble, in_scope)
+    }
+
     /// The table of one run.
     pub fn stage(&self) -> Staged<'_> {
         Staged {
@@ -478,9 +518,17 @@ impl AvSession {
     }
 
     /// A successful run: its staged saves and its block declarations join
-    /// the session.
+    /// the session. A name declared now belongs to what was declared now:
+    /// a block replaces a binding of the same name, a binding replaces a
+    /// block.
     pub fn commit(&mut self, staged: BTreeMap<String, Carried>, submission: &str) {
         let declared = declarations(submission);
+        for name in &declared.values {
+            self.blocks.remove(name);
+        }
+        for name in declared.blocks.keys() {
+            self.bindings.remove(name);
+        }
         self.bindings.extend(staged);
         for (name, source) in declared.blocks {
             let order = match self.blocks.get(&name) {
@@ -639,6 +687,94 @@ mod tests {
             ),
             "fn double(x int) int {\n    return x * 2\n}\nprint(double(4).to_str())\n"
         );
+        // And after that submission the name is the block's alone: the
+        // binding is neither read back nor saved again.
+        carry(
+            &mut session,
+            "fn double(x int) int {\n    return x * 2\n}\nprint(double(4).to_str())",
+            &[],
+        );
+        assert_eq!(session.carried(), vec!["double"]);
+        assert_eq!(
+            program(&session, "print(double(5).to_str())"),
+            "fn double(x int) int {\n    return x * 2\n}\nprint(double(5).to_str())\n"
+        );
+    }
+
+    #[test]
+    fn a_binding_declared_now_takes_its_name_over_from_a_block() {
+        let mut session = AvSession::new();
+        carry(
+            &mut session,
+            "fn double(x int) int {\n    return x * 2\n}",
+            &[],
+        );
+        // The block is not replayed ahead of the binding that takes its name.
+        assert_eq!(
+            program(&session, "var double = 3\nprint(double.to_str())"),
+            "var double = 3\nprint(double.to_str())\nstate_save(\"double\", double)\n"
+        );
+        carry(
+            &mut session,
+            "var double = 3",
+            &[("double", Carried::Int(3))],
+        );
+        assert_eq!(session.carried(), vec!["double"]);
+        assert_eq!(
+            program(&session, "print(double.to_str())"),
+            "var double = state_load_int(\"double\")\nprint(double.to_str())\n\
+             state_save(\"double\", double)\n"
+        );
+    }
+
+    #[test]
+    fn a_submission_of_comments_only_is_blank() {
+        for source in [
+            "",
+            "  \n\t",
+            "// nothing\n",
+            "/* nor\n this */",
+            "# nor this",
+            "// a\n/* b */\n# c\n",
+        ] {
+            assert!(is_blank_or_comments(source), "{source:?}");
+        }
+        // `#` opens a line comment for the scanner only when nothing but
+        // space precedes it on its line; anywhere else it may close a raw
+        // string (`r"…"#`), so such a submission is not taken for blank.
+        for source in [
+            "// a\nprint(1) // b\n",
+            "var raw = r\"x\"#",
+            " }",
+            "// a\n/* b */ # c\n",
+        ] {
+            assert!(!is_blank_or_comments(source), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn the_preamble_is_the_program_without_the_submission_and_its_saves() {
+        let mut session = AvSession::new();
+        carry(
+            &mut session,
+            "fn double(x int) int {\n    return x * 2\n}\nvar n = 5\nvar s = \"hi\"",
+            &[("n", Carried::Int(5)), ("s", Carried::Text("hi".into()))],
+        );
+        let preamble = session.preamble("n = n + 1\nprint(double(n).to_str())");
+        assert_eq!(
+            preamble,
+            "fn double(x int) int {\n    return x * 2\n}\n\
+             var n = state_load_int(\"n\")\nvar s = state_load_text(\"s\")\n"
+        );
+        let program = program(&session, "n = n + 1\nprint(double(n).to_str())");
+        assert!(program.starts_with(&preamble), "{program}");
+        assert_eq!(
+            program[preamble.len()..].to_string(),
+            "n = n + 1\nprint(double(n).to_str())\nstate_save(\"n\", n)\nstate_save(\"s\", s)\n"
+        );
+        // Every preamble line is complete: the submission starts on the
+        // line after the last one.
+        assert_eq!(preamble.lines().count() + 1, 6);
     }
 
     #[test]

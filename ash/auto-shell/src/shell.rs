@@ -1094,7 +1094,12 @@ impl Shell {
         let result = if let Some(tx) = self.live_tail_tx.clone() {
             external::execute_external_tailed(input, &self.current_dir, &tx)
         } else {
-            external::execute_external(input, &self.current_dir, false)
+            // PLAN-084 T-03: a command that Ctrl+C interrupted during an
+            // `av` run is not run again through PowerShell or CMD — the run
+            // is being cancelled, not retried.
+            external::execute_external_if(input, &self.current_dir, false, &|| {
+                !crate::signal::run_cancelled()
+            })
         };
         if let Err(ref e) = result {
             self.last_exit_code = extract_exit_code(&e.to_string());
@@ -1374,8 +1379,16 @@ impl Shell {
         self.bash_compat = true;
         self.suppress_denial_print = true;
         self.last_denial = None;
+        // PLAN-084 T-03: the input-mode lock says how typed input is read. An
+        // F2 session holds the AutoScript lock while its submission runs, and
+        // under it every line went to the Auto VM — `system("ping -n 60
+        // 127.0.0.1")` was parsed as an Auto expression. A command the script
+        // hands to the shell is a command: it runs under the same detection
+        // as the CLI's `system()`.
+        let lock = self.locked_mode.take();
         let interpolated = self.interpolate_auto_vars(input);
         let result = self.execute(&interpolated);
+        self.locked_mode = lock;
         self.suppress_denial_print = false;
         self.bash_compat = was_compat;
         if let Some(reason) = self.last_denial.take() {
@@ -3047,6 +3060,92 @@ impl Shell {
             return Ok(());
         }
         crate::script_engine_av::run(self, &program, entry)
+    }
+
+    /// PLAN-084 T-03: one interactive submission on the `av` candidate,
+    /// inside a session. The session assembles the program (its carried
+    /// declarations and bindings, the submission, the save of every binding
+    /// in scope); the same preprocessing pass rewrites it; the run reaches
+    /// the bridge with the session's carry table and, when given, the
+    /// caller's cancel flag. Only a successful run changes the session.
+    pub fn execute_script_in_session(
+        &mut self,
+        content: &str,
+        session: &mut crate::script_session::AvSession,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> crate::script_session::RunOutcome {
+        use crate::script_session::{is_blank_or_comments, AvSession, RunOutcome};
+        self.reset_script_state();
+        if is_blank_or_comments(content) {
+            // An empty or comment-only submission is a successful no-op: the
+            // carried bindings are not read back and saved again for it.
+            self.trace_script_engine(ScriptEngine::Av, ScriptEntry::Repl, "empty");
+            return RunOutcome::Success;
+        }
+        // The program and the run's table are read off the session as it
+        // is; the run fills the table, and only a success merges it back.
+        let mut staged = session.stage();
+        let program = session.program(content);
+        // Diagnostics count lines from the submission: the session's preamble
+        // is ahead of it and its saves after it.
+        let first_line = session.preamble(content).lines().count() + 1;
+        let user_lines = content.lines().count();
+        let carry: Option<&mut dyn crate::script_session::StateCarry> = Some(&mut staged);
+        let outcome = self.run_program_in_session(&program, carry, cancel, first_line, user_lines);
+        let staged = AvSession::into_staged(staged);
+        if outcome == RunOutcome::Success {
+            session.commit(staged, content);
+        }
+        outcome
+    }
+
+    /// The run of one assembled program with a carry table.
+    fn run_program_in_session(
+        &mut self,
+        content: &str,
+        carry: Option<&mut dyn crate::script_session::StateCarry>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        first_line: usize,
+        user_lines: usize,
+    ) -> crate::script_session::RunOutcome {
+        self.av_unsupported = None;
+        self.av_collect = Some(String::new());
+        let prepped = self.execute_script_content_autovm(content);
+        let unsupported = self.av_unsupported.take();
+        if let Err(e) = &prepped {
+            // The preprocessing pass failed, as it can on the default engine:
+            // reported the way the REPL reports it, and nothing was run.
+            eprintln!("Error: {e}");
+            return crate::script_session::RunOutcome::Failed(1);
+        }
+        let program = self.av_collect.take().unwrap_or_default();
+        if let Some(what) = unsupported {
+            self.av_script_failed(
+                ScriptEntry::Repl,
+                "unsupported/heredoc",
+                &format!(
+                    "heredoc command line {what} has no ordering-preserving form on this \
+                     path (one program per script); use a `> cmd` line instead"
+                ),
+            );
+            return crate::script_session::RunOutcome::Failed(1);
+        }
+        if program.trim().is_empty() {
+            // An empty or comment-only submission is a successful no-op.
+            self.trace_script_engine(ScriptEngine::Av, ScriptEntry::Repl, "empty");
+            return crate::script_session::RunOutcome::Success;
+        }
+        crate::script_engine_av::run_with(
+            self,
+            &program,
+            ScriptEntry::Repl,
+            crate::script_engine_av::RunOptions {
+                cancel,
+                carry,
+                first_line,
+                user_lines,
+            },
+        )
     }
 
     /// The historical path: Auto blocks flushed to the persistent AutoVM

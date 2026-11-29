@@ -16,18 +16,69 @@
 //! `export` and `exit`.
 
 use crate::script_engine::ScriptEntry;
+use crate::script_session::{Carried, RunOutcome, StateCarry};
 use crate::shell::Shell;
 use auto_lang_core::{AceOutcome, AceRunReport};
 use miette::Result;
+use std::sync::atomic::AtomicBool;
 
 /// `exit(code)` on this path: the `av.exit` host failure whose message
 /// carries the requested code (auto-lang's PLAN-973 convention).
 const EXIT_CODE: &str = "av.exit";
 const EXIT_PREFIX: &str = "process exit requested: ";
 
-/// Run one rewritten script program on the AV candidate path.
+/// The bridge's refusal text for a host that carries no state.
+const NO_STATE_CARRY: &str = "state carry is not supported by this host";
+
+/// How one run reaches the bridge.
+pub(crate) struct RunOptions<'a, 'b> {
+    /// The interactive run's cancel flag (the CLI leaves it unset).
+    pub cancel: Option<&'a AtomicBool>,
+    /// The interactive session's carry table. The CLI has none: the state
+    /// builtins refuse there, as they do on a host that carries no state.
+    pub carry: Option<&'b mut dyn StateCarry>,
+    /// The 1-based line of the program at which the user's own text starts
+    /// (an interactive session puts its carried declarations and bindings
+    /// ahead of it), and how many lines that text has (an interactive
+    /// session appends its saves after it). Diagnostic lines are reported
+    /// relative to the text.
+    pub first_line: usize,
+    pub user_lines: usize,
+}
+
+/// Run one rewritten script program on the AV candidate path. The CLI has
+/// no session and no cancel flag; every outcome is recorded and latched by
+/// the run, and nothing is retried on another engine.
 pub(crate) fn run(shell: &mut Shell, program: &str, entry: ScriptEntry) -> Result<()> {
-    let report = match execute(shell, program) {
+    run_with(
+        shell,
+        program,
+        entry,
+        RunOptions {
+            cancel: None,
+            carry: None,
+            first_line: 1,
+            user_lines: program.lines().count(),
+        },
+    );
+    Ok(())
+}
+
+/// One run on the AV candidate path: the console bytes are written before
+/// any diagnostic, then the outcome is recorded and latched.
+pub(crate) fn run_with(
+    shell: &mut Shell,
+    program: &str,
+    entry: ScriptEntry,
+    options: RunOptions<'_, '_>,
+) -> RunOutcome {
+    let RunOptions {
+        cancel,
+        carry,
+        first_line,
+        user_lines,
+    } = options;
+    let report = match execute(shell, program, cancel, carry) {
         Ok(report) => report,
         Err(code) => {
             shell.av_script_failed(
@@ -35,7 +86,7 @@ pub(crate) fn run(shell: &mut Shell, program: &str, entry: ScriptEntry) -> Resul
                 code,
                 "the reference ACE executor is not available in this process",
             );
-            return Ok(());
+            return RunOutcome::Failed(1);
         }
     };
 
@@ -48,22 +99,33 @@ pub(crate) fn run(shell: &mut Shell, program: &str, entry: ScriptEntry) -> Resul
     match &report.outcome {
         AceOutcome::Success { .. } => {
             shell.trace_script_engine(crate::script_engine::ScriptEngine::Av, entry, "ok");
-            Ok(())
+            RunOutcome::Success
         }
         // `exit(code)`: the script asked to end. The request goes through the
         // same latch the default engine's `exit()` uses, so the CLI exits
         // with that code.
         AceOutcome::HostFailure { code, message } if code == EXIT_CODE => {
             match exit_code_of(message) {
-                Some(code) => shell.av_script_exit(entry, code),
-                None => shell.av_script_failed(entry, EXIT_CODE, message),
+                Some(code) => {
+                    shell.av_script_exit(entry, code);
+                    RunOutcome::Exit(code)
+                }
+                None => {
+                    shell.av_script_failed(entry, EXIT_CODE, message);
+                    RunOutcome::Failed(1)
+                }
             }
-            Ok(())
+        }
+        // A run cancelled through its flag is not a failure: the dispatch is
+        // recorded and no error latch is set.
+        AceOutcome::Cancelled => {
+            shell.trace_script_engine(crate::script_engine::ScriptEngine::Av, entry, "cancelled");
+            RunOutcome::Cancelled
         }
         failed => {
-            let (code, message) = render(failed, program);
+            let (code, message) = render(failed, program, first_line, user_lines);
             shell.av_script_failed(entry, &code, &message);
-            Ok(())
+            RunOutcome::Failed(1)
         }
     }
 }
@@ -74,7 +136,12 @@ fn exit_code_of(message: &str) -> Option<i32> {
 
 /// One `AceRequest` through the public shell bridge, on the caller's thread.
 #[cfg(windows)]
-fn execute(shell: &mut Shell, program: &str) -> std::result::Result<AceRunReport, &'static str> {
+fn execute(
+    shell: &mut Shell,
+    program: &str,
+    cancel: Option<&AtomicBool>,
+    carry: Option<&mut dyn StateCarry>,
+) -> std::result::Result<AceRunReport, &'static str> {
     use auto_lang_core::AceRequest;
     // The lane takes its console authority from `console` alone; grants,
     // argv, stdin text and capabilities are refused by name, so none is sent.
@@ -85,20 +152,25 @@ fn execute(shell: &mut Shell, program: &str) -> std::result::Result<AceRunReport
         grants: &[],
         provider: None,
         wall: None,
-        cancel: None,
+        cancel,
         console: true,
         args: &[],
         input: None,
     };
     Ok(auto_lang_ace_host::shell_bridge::run_shell_script(
         &request,
-        &mut ShellCallbacks { shell },
+        &mut ShellCallbacks { shell, carry },
     ))
 }
 
 /// `auto-lang-ace-host` is a Windows-only crate: this target has no ACE lane.
 #[cfg(not(windows))]
-fn execute(_shell: &mut Shell, _program: &str) -> std::result::Result<AceRunReport, &'static str> {
+fn execute(
+    _shell: &mut Shell,
+    _program: &str,
+    _cancel: Option<&AtomicBool>,
+    _carry: Option<&mut dyn StateCarry>,
+) -> std::result::Result<AceRunReport, &'static str> {
     Err("ace.host/lane-unavailable")
 }
 
@@ -111,14 +183,23 @@ fn execute(_shell: &mut Shell, _program: &str) -> std::result::Result<AceRunRepo
 /// host: `system()` returns what it captured, and `shell_run`'s output is
 /// written to the run's console by the executor, in program order.
 #[cfg(windows)]
-struct ShellCallbacks<'a> {
+struct ShellCallbacks<'a, 'b> {
     shell: &'a mut Shell,
+    /// The interactive session's carry table behind `state_save` and the
+    /// `state_load*` builtins; `None` keeps the bridge's refusing default.
+    /// Its borrow is the caller's, independent of the shell's (a `&mut dyn`
+    /// borrow is invariant, so the two cannot be folded into one lifetime).
+    carry: Option<&'b mut dyn StateCarry>,
 }
 
 #[cfg(windows)]
-impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_> {
+impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_, '_> {
     /// `system()` and `shell_run()`: the command runs with plain-text
-    /// rendering and its stdout is captured.
+    /// rendering and its stdout is captured. A command that Ctrl+C ended
+    /// is the interrupted run's own business: its status comes back as an
+    /// ordinary result, so the run ends as cancelled on the flag (the
+    /// executor reads it once this callback returns) and not as a host
+    /// failure.
     fn run(
         &mut self,
         cmd: &str,
@@ -126,10 +207,12 @@ impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_> {
         auto_lang_ace_host::shell_bridge::ShellRun,
         auto_lang_ace_host::shell_bridge::ShellHostError,
     > {
-        let stdout = self
-            .shell
-            .execute_capture_for_av(cmd)
-            .map_err(capture_error)?;
+        let captured = self.shell.execute_capture_for_av(cmd);
+        let stdout = match captured {
+            Ok(stdout) => stdout,
+            Err(crate::shell::AvCaptureError::Failed(_)) if crate::signal::run_cancelled() => None,
+            Err(error) => return Err(capture_error(error)),
+        };
         Ok(auto_lang_ace_host::shell_bridge::ShellRun {
             status: self.shell.last_exit_code(),
             stdout: stdout.unwrap_or_default().into_bytes(),
@@ -165,6 +248,50 @@ impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_> {
         self.shell.set_env_var(key, value);
         Ok(())
     }
+
+    /// `state_save`: the interactive session's carry table. Without a
+    /// session the builtin refuses, as it does on a host that carries no
+    /// state.
+    fn save(
+        &mut self,
+        key: &str,
+        value: auto_lang_ace_host::shell_bridge::StateValue,
+    ) -> std::result::Result<(), auto_lang_ace_host::shell_bridge::ShellHostError> {
+        use auto_lang_ace_host::shell_bridge::StateValue;
+        let carried = match value {
+            StateValue::Text(text) => Carried::Text(text),
+            StateValue::Int(int) => Carried::Int(int),
+            StateValue::Bool(bool) => Carried::Bool(bool),
+            StateValue::Float(float) => Carried::Float(float),
+            StateValue::Records(json) => Carried::Records(json),
+        };
+        match self.carry.as_mut() {
+            Some(carry) => {
+                carry.save(key, carried);
+                Ok(())
+            }
+            None => Err(no_carry()),
+        }
+    }
+
+    /// `state_load*`: the JSON text the session keeps under the key.
+    fn load(
+        &mut self,
+        key: &str,
+    ) -> std::result::Result<String, auto_lang_ace_host::shell_bridge::ShellHostError> {
+        match self.carry.as_mut() {
+            Some(carry) => carry
+                .load(key)
+                .map_err(auto_lang_ace_host::shell_bridge::ShellHostError::Failed),
+            None => Err(no_carry()),
+        }
+    }
+}
+
+/// The refusal of a run without a carry table.
+#[cfg(windows)]
+fn no_carry() -> auto_lang_ace_host::shell_bridge::ShellHostError {
+    auto_lang_ace_host::shell_bridge::ShellHostError::Failed(NO_STATE_CARRY.into())
 }
 
 /// A capture that produced nothing: the security policy's denials keep their
@@ -195,8 +322,16 @@ fn write_console(stdout: &[u8], stderr: &[u8]) {
     }
 }
 
-/// `(trace code, stderr message)` for a non-success outcome.
-fn render(outcome: &AceOutcome, program: &str) -> (String, String) {
+/// `(trace code, stderr message)` for a non-success outcome. The user's own
+/// text starts at `first_line` of `program` and spans `user_lines` lines (a
+/// script file: 1 and all of them); a diagnostic names its line relative to
+/// that text, or says it fell in what the session added around it.
+fn render(
+    outcome: &AceOutcome,
+    program: &str,
+    first_line: usize,
+    user_lines: usize,
+) -> (String, String) {
     match outcome {
         AceOutcome::Diagnostic {
             stage,
@@ -206,10 +341,13 @@ fn render(outcome: &AceOutcome, program: &str) -> (String, String) {
         } => {
             let where_ = span
                 .map(|span| {
-                    format!(
-                        " (line {} of the rewritten program)",
-                        line_of(program, span.start)
-                    )
+                    let line = line_of(program, span.start);
+                    let relative = line.saturating_sub(first_line - 1);
+                    if (1..=user_lines.max(1)).contains(&relative) {
+                        format!(" (line {relative} of the rewritten program)")
+                    } else {
+                        " (in the session's declarations or saves around it)".to_string()
+                    }
                 })
                 .unwrap_or_default();
             (

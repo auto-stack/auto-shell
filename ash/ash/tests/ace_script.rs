@@ -208,22 +208,10 @@ fn switch_rejects_unknown_names_and_missing_values() {
     });
 }
 
-/// The flag applies to the script entries only: an interactive session on the
-/// `av` candidate is refused by name instead of mixing engines in one REPL.
-#[test]
-fn interactive_session_is_refused_by_name_on_the_candidate() {
-    timed("interactive_session_is_refused_by_name_on_the_candidate", || {
-        let sb = Sandbox::new();
-        let run = ash(&sb, &["--script-engine", "av"], None);
-        assert_eq!(run.code, 2, "usage error");
-        assert!(run.stdout.is_empty(), "no REPL banner");
-        assert!(
-            run.stderr.contains("interactive AutoScript sessions are not available yet"),
-            "stderr: {}",
-            run.stderr
-        );
-    });
-}
+// PLAN-084 T-03: the interactive session on the candidate is no longer
+// refused by name — it is driven on a real console in `ace_repl.rs` (V-03,
+// V-04 and a default-engine control). A piped `ash` cannot stand in for it:
+// the session reads the console, not stdin.
 
 // ---------------------------------------------------------------------------
 // V-05 control — the Rust command path

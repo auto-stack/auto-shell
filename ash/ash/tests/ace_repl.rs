@@ -4,7 +4,7 @@
 //! into the F2 editor and reads the screen back (see `support/console_driver`).
 //! The oracle is the screen (text the script printed, never text the script
 //! contains — the editor echoes the script back), the `ASH_ENGINE_TRACE`
-//! records and files on disk.
+//! records, files on disk and the child processes' liveness.
 //!
 //! An interactive `ash` reads the user's home as any interactive start does
 //! (`~/.ashrc`, config, plugins); the process is ended rather than exited, so
@@ -14,49 +14,264 @@
 mod console_driver;
 
 use console_driver::{ash_bin, ConsoleChild, Scratch};
+use std::time::{Duration, Instant};
+
+/// Run a test body and report its wall time (setup and cleanup included).
+fn timed<T>(name: &str, body: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let value = body();
+    eprintln!("timing {name}: {} ms", start.elapsed().as_millis());
+    value
+}
+
+/// `ash` on the candidate engine, up to its first prompt. The banner alone
+/// is not enough: the startup file's dispatch is traced after it, and a
+/// trace count taken in between is short by one.
+fn candidate(scratch: &Scratch) -> ConsoleChild {
+    let child = ConsoleChild::spawn(
+        &ash_bin(),
+        &["--script-engine", "av"],
+        &scratch.cwd,
+        &scratch.env(),
+    );
+    at_prompt(&child);
+    child
+}
+
+fn at_prompt(child: &ConsoleChild) {
+    assert!(
+        child.wait_for("AutoShell v0.1.0"),
+        "no banner:\n{}",
+        child.screen()
+    );
+    assert!(child.wait_for_prompt(), "no prompt:\n{}", child.screen());
+}
+
+const DIAGNOSTIC: &str = "Error: script engine 'av'";
+
+/// How many `av` diagnostics are on the screen.
+fn diagnostic_count(screen: &str) -> usize {
+    screen.matches(DIAGNOSTIC).count()
+}
+
+/// The screen from its last `av` diagnostic on — what the submission that
+/// just failed wrote.
+fn last_diagnostic(screen: &str) -> &str {
+    screen
+        .rmatch_indices(DIAGNOSTIC)
+        .next()
+        .map_or("", |(at, _)| &screen[at..])
+}
 
 /// Control: the default engine runs an editor submission and returns to the
 /// prompt. The printed text is built at run time so the editor's echo of the
 /// script cannot satisfy the wait.
 #[test]
 fn the_default_engine_runs_an_editor_submission() {
-    let start = std::time::Instant::now();
-    let scratch = Scratch::new("control");
-    let child = ConsoleChild::spawn(&ash_bin(), &[], &scratch.cwd, &scratch.env());
-    let up = start.elapsed();
-    assert!(
-        child.wait_for("AutoShell v0.1.0"),
-        "no banner:\n{}",
-        child.screen()
-    );
-    let banner = start.elapsed();
-    let before = scratch.trace().len();
+    timed("the_default_engine_runs_an_editor_submission", || {
+        let scratch = Scratch::new("control");
+        let child = ConsoleChild::spawn(&ash_bin(), &[], &scratch.cwd, &scratch.env());
+        at_prompt(&child);
+        let before = scratch.trace().len();
 
-    child.submit(r#"print("repl-" + "smoke")"#);
-    let submitted = start.elapsed();
-    assert!(
-        child.wait_for("repl-smoke"),
-        "no output:\n{}",
-        child.screen()
-    );
-    eprintln!(
-        "timing the_default_engine_runs_an_editor_submission: spawn {up:?}, banner {:?}, submit {:?}, output {:?}, total {:?}",
-        banner - up,
-        submitted - banner,
-        start.elapsed() - submitted,
-        start.elapsed()
-    );
+        child.submit(r#"print("repl-" + "smoke")"#);
+        assert!(
+            child.wait_for("repl-smoke"),
+            "no output:\n{}",
+            child.screen()
+        );
+        assert!(
+            child.wait_for_prompt(),
+            "no prompt after the run:\n{}",
+            child.screen()
+        );
 
-    let trace = scratch.trace();
-    assert_eq!(
-        trace.len(),
-        before + 1,
-        "one dispatch for one submission: {trace:?}"
+        let trace = scratch.trace();
+        assert_eq!(
+            trace.len(),
+            before + 1,
+            "one dispatch for one submission: {trace:?}"
+        );
+        assert_eq!(
+            trace.last().map(String::as_str),
+            Some("engine=autovm entry=repl outcome=ok")
+        );
+        assert!(child.exit_code().is_none(), "the shell keeps running");
+        child.close();
+    });
+}
+
+/// V-03: a session on the candidate carries text and host records from one
+/// submission to the next. A failed submission leaves the earlier bindings
+/// readable, and a new session (a second `ash`) reads none of them.
+#[test]
+fn v03_the_candidate_session_carries_bindings_across_submissions() {
+    timed(
+        "v03_the_candidate_session_carries_bindings_across_submissions",
+        || {
+            let scratch = Scratch::new("v03");
+            std::fs::write(scratch.cwd.join("a.txt"), "aaa\n").expect("a.txt");
+            std::fs::write(scratch.cwd.join("b.txt"), "bbbb\n").expect("b.txt");
+            let child = candidate(&scratch);
+            let before = scratch.trace().len();
+
+            // Text defined now, read next time; the records come from the host's
+            // own pipe.
+            child.submit(
+            "var rows = > ls | sort .name\nvar greeting = \"你好\"\nprint(greeting + \":\" + rows[0].name)",
+        );
+            assert!(
+                child.wait_for("你好:a.txt"),
+                "first submission:\n{}",
+                child.screen()
+            );
+            child.submit("print(greeting + \"/\" + rows[1].name)");
+            assert!(
+                child.wait_for("你好/b.txt"),
+                "second submission:\n{}",
+                child.screen()
+            );
+
+            // A failed submission: nothing after it is carried, and what was
+            // carried before still reads. The diagnostic is counted from the
+            // ones already on screen (a startup file's error would be one).
+            let errors = diagnostic_count(&child.screen());
+            child.submit("var n = missing + 1\nprint(\"unreachable-\" + \"text\")");
+            assert!(
+                child.wait_until(|screen| diagnostic_count(screen) > errors),
+                "the failed submission's diagnostic:\n{}",
+                child.screen()
+            );
+            let screen = child.screen();
+            let diagnostic = last_diagnostic(&screen);
+            assert!(
+                diagnostic.contains("bind diagnostic `source.undefined`"),
+                "an undefined name is a bind diagnostic: {diagnostic}"
+            );
+            // Its line is the submission's own: the two carried bindings
+            // ahead of it in the program do not count.
+            assert!(
+                diagnostic.contains("(line 1 of the rewritten program)"),
+                "the diagnostic counts lines from the submission: {diagnostic}"
+            );
+            assert!(
+                !child.screen().contains("unreachable-text"),
+                "nothing after the failure ran"
+            );
+            child.submit("print(greeting + \"!\" + rows[0].name)");
+            assert!(
+                child.wait_for("你好!a.txt"),
+                "after the failure:\n{}",
+                child.screen()
+            );
+            assert!(
+                child.wait_for_prompt(),
+                "no prompt after the last run:\n{}",
+                child.screen()
+            );
+
+            let trace = scratch.trace();
+            assert_eq!(trace.len(), before + 4, "{trace:?}");
+            assert!(
+                trace[before..]
+                    .iter()
+                    .all(|line| line.starts_with("engine=av entry=repl ")),
+                "{trace:?}"
+            );
+            assert!(trace[before].ends_with("outcome=ok"), "{trace:?}");
+            assert!(trace[before + 1].ends_with("outcome=ok"), "{trace:?}");
+            assert!(
+                trace[before + 2].contains("bind/"),
+                "the failure is a bind diagnostic: {trace:?}"
+            );
+            assert!(trace[before + 3].ends_with("outcome=ok"), "{trace:?}");
+            child.close();
+
+            // A new session is a new process: it reads none of the bindings.
+            let other = candidate(&scratch);
+            other.submit("print(state_load_text(\"greeting\"))");
+            assert!(
+                other.wait_for("nothing saved under `greeting`"),
+                "the new session has no carried text:\n{}",
+                other.screen()
+            );
+            assert!(
+                !other.screen().contains("你好"),
+                "nothing of the old session"
+            );
+            other.close();
+        },
     );
-    assert_eq!(
-        trace.last().map(String::as_str),
-        Some("engine=autovm entry=repl outcome=ok")
-    );
-    assert!(child.exit_code().is_none(), "the shell keeps running");
-    child.close();
+}
+
+/// V-04: Ctrl+C during a run that started a foreground child process. The
+/// child exits and is reaped, nothing after the cancelled call runs (in the
+/// script or after the shell closed), the prompt returns and the next
+/// submission succeeds.
+///
+/// The child is `ping`: it ends at once on the console's Ctrl+C event
+/// (`ping`, unlike a PowerShell sleep, does not swallow it). It is up once
+/// the process list shows `PING.EXE` under the shell.
+#[test]
+fn v04_ctrl_c_cancels_the_run_and_reaps_the_child() {
+    timed("v04_ctrl_c_cancels_the_run_and_reaps_the_child", || {
+        let scratch = Scratch::new("v04");
+        let child = candidate(&scratch);
+        let before = scratch.trace().len();
+
+        // Two host calls: the long one, then one with a side effect.
+        child.submit(
+            "system(\"ping -n 60 127.0.0.1\")\n\
+             system(\"cmd /c echo late> late.txt\")",
+        );
+        let ping = child
+            .child_named("PING.EXE")
+            .unwrap_or_else(|| panic!("the child process did not start:\n{}", child.screen()));
+        assert!(
+            child.processed_input(),
+            "the console is in cooked mode during the run, so Ctrl+C is the console event"
+        );
+
+        child.ctrl_c();
+        assert!(
+            child.wait_for("已取消"),
+            "the cancelled run is reported:\n{}",
+            child.screen()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while console_driver::alive(ping) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!console_driver::alive(ping), "the child exited");
+        assert!(
+            !scratch.cwd.join("late.txt").exists(),
+            "the call after the cancelled one did not run"
+        );
+
+        // The prompt is back and the session still works.
+        child.submit("print(\"after-\" + \"cancel\")");
+        assert!(
+            child.wait_for("after-cancel"),
+            "the session continues:\n{}",
+            child.screen()
+        );
+        assert!(
+            child.wait_for_prompt(),
+            "no prompt after the run:\n{}",
+            child.screen()
+        );
+        let trace = scratch.trace();
+        assert_eq!(trace.len(), before + 2, "{trace:?}");
+        assert!(
+            trace[before].ends_with("outcome=cancelled"),
+            "the run is recorded as cancelled: {trace:?}"
+        );
+        assert!(trace[before + 1].ends_with("outcome=ok"), "{trace:?}");
+        assert!(child.exit_code().is_none(), "the shell survived the Ctrl+C");
+        child.close();
+
+        // Closed: no late callback can act.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!scratch.cwd.join("late.txt").exists());
+    });
 }

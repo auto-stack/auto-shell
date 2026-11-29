@@ -116,6 +116,19 @@ pub fn execute_external_tailed(
 /// On Windows: Tries command directly → PowerShell → CMD
 /// On Unix: Tries command directly → sh (or bash/zsh if available)
 pub fn execute_external(input: &str, current_dir: &Path, capture_output: bool) -> Result<Option<String>> {
+    execute_external_if(input, current_dir, capture_output, &|| true)
+}
+
+/// [`execute_external`], asking `retry` before a platform fallback replaces
+/// a direct attempt that failed. A caller that interrupts the command (a
+/// cancelled run) answers false, so the interrupted command is not run
+/// again through PowerShell or CMD; the direct attempt's error comes back.
+pub fn execute_external_if(
+    input: &str,
+    current_dir: &Path,
+    capture_output: bool,
+    retry: &dyn Fn() -> bool,
+) -> Result<Option<String>> {
     // Parse command and arguments
     let parts = parse_command(input);
 
@@ -130,7 +143,7 @@ pub fn execute_external(input: &str, current_dir: &Path, capture_output: bool) -
     let direct_result = try_execute_command(cmd_name, args, current_dir, capture_output);
 
     // If direct execution failed, try platform-specific fallbacks
-    if direct_result.is_err() {
+    if direct_result.is_err() && retry() {
         #[cfg(windows)]
         {
             // Windows: Try PowerShell, then CMD

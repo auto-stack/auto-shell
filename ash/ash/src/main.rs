@@ -223,8 +223,8 @@ fn main() -> Result<()> {
                 println!("  ash <script.at> --json  Script output as NDJSON");
             println!("  --bash-compat     Render structured commands (ls/grep/wc/ps) as");
             println!("                    bash-style plain text instead of a table");
-            println!("  --script-engine <name>  Engine for `ash -s` / `ash <script>`:");
-            println!("                    autovm (default) or av (ACE/AV pilot, PLAN-084)");
+            println!("  --script-engine <name>  Engine for `ash -s`, `ash <script>` and the F2");
+            println!("                    AutoScript editor: autovm (default) or av (ACE/AV pilot, PLAN-084)");
                 println!();
                 println!("  SECURITY (Plan 008):");
                 println!("  --allow <cmd>     Only allow listed commands (default-deny)");
@@ -294,18 +294,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // PLAN-084: the interactive AutoScript session on the `av` candidate is
-    // not delivered yet (T-03 — the public ACE session lane carries no text
-    // or host callbacks). Refuse by name rather than start a REPL whose
-    // submissions would silently mix engines.
-    if script_engine == ScriptEngine::Av {
-        eprintln!(
-            "ash: --script-engine av: interactive AutoScript sessions are not available yet \
-             (PLAN-084 T-03); the flag applies to `ash -s` and `ash <script>`"
-        );
-        std::process::exit(2); // usage error
-    }
-
     // Interactive REPL (with optional login mode)
     if login_mode {
         // Login shell: source /etc/profile, then ~/.ash_profile or ~/.ashrc
@@ -332,6 +320,9 @@ fn main() -> Result<()> {
     if policy.active() {
         repl.set_policy(policy);
     }
+    // PLAN-084 T-03: the selected engine carries into the interactive
+    // AutoScript session (the default stays the historical path).
+    repl.set_script_engine(script_engine);
     repl.run()?;
 
     Ok(())

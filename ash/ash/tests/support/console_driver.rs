@@ -21,19 +21,24 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Console::{
-    AttachConsole, FreeConsole, GetConsoleMode, GetConsoleScreenBufferInfo,
-    ReadConsoleOutputCharacterW, WriteConsoleInputW, ATTACH_PARENT_PROCESS,
-    CONSOLE_SCREEN_BUFFER_INFO, COORD, ENABLE_PROCESSED_INPUT,
+    AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleMode,
+    GetConsoleScreenBufferInfo, ReadConsoleOutputCharacterW, SetConsoleCtrlHandler,
+    WriteConsoleInputW, ATTACH_PARENT_PROCESS, CONSOLE_SCREEN_BUFFER_INFO, COORD, CTRL_C_EVENT,
+    ENABLE_PROCESSED_INPUT,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject, CREATE_NEW_CONSOLE,
-    CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
+    CreateProcessW, GetExitCodeProcess, OpenProcess, TerminateProcess, WaitForSingleObject,
+    CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION,
+    STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC};
 
@@ -45,7 +50,6 @@ const LEFT_CTRL_PRESSED: u32 = 0x0004;
 const SHIFT_PRESSED: u32 = 0x0010;
 const VK_RETURN: u16 = 0x0D;
 const VK_F2: u16 = 0x71;
-const VK_C: u16 = 0x43;
 const SW_HIDE: u16 = 0;
 /// The exit code a running process reports.
 const STILL_ACTIVE: u32 = 259;
@@ -125,6 +129,7 @@ fn wide_pointer(text: &[u16]) -> *mut u16 {
 /// console until [`Self::close`].
 pub struct ConsoleChild {
     process: HANDLE,
+    pid: u32,
     conin: HANDLE,
     conout: HANDLE,
     closed: std::cell::Cell<bool>,
@@ -151,6 +156,10 @@ impl ConsoleChild {
         startup.dwFlags = STARTF_USESHOWWINDOW;
         startup.wShowWindow = SW_HIDE; // 0: no window on the desktop
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // The "ignore Ctrl+C" flag is inherited by children. Whatever this
+        // process got from its own ancestors, the shell under test must not
+        // inherit it: it handles Ctrl+C itself, and so must its children.
+        unsafe { SetConsoleCtrlHandler(None, 0) };
         let created = unsafe {
             CreateProcessW(
                 null(),
@@ -172,6 +181,10 @@ impl ConsoleChild {
             std::io::Error::last_os_error()
         );
         unsafe { CloseHandle(info.hThread) };
+        // From here on this process only ignores Ctrl+C (set after the
+        // child exists, so the child did not inherit it): it is on the
+        // child's console when the test raises the event.
+        unsafe { SetConsoleCtrlHandler(None, 1) };
 
         // The new console may not exist yet when CreateProcessW returns;
         // join it as soon as it does.
@@ -203,10 +216,16 @@ impl ConsoleChild {
         let conout = open("CONOUT$", GENERIC_READ);
         Self {
             process: info.hProcess,
+            pid: info.dwProcessId,
             conin,
             conout,
             closed: std::cell::Cell::new(false),
         }
+    }
+
+    /// The shell's process id.
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     fn code_of(process: HANDLE) -> Option<u32> {
@@ -229,27 +248,35 @@ impl ConsoleChild {
     }
 
     /// The screen buffer as text, one line per row, trailing blanks dropped.
+    /// The rows are read one at a time, down to the cursor: a double-width
+    /// character (the CJK of the banner and the hints) comes back as one
+    /// character for two cells, so one read across rows drifts by a cell per
+    /// such character and cuts the text at the wrong columns.
     pub fn screen(&self) -> String {
         let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
         unsafe { GetConsoleScreenBufferInfo(self.conout, &mut info) };
-        let (width, height) = (info.dwSize.X as usize, info.dwSize.Y as usize);
-        let mut buffer = vec![0u16; width * height];
-        let mut read: u32 = 0;
-        unsafe {
-            ReadConsoleOutputCharacterW(
-                self.conout,
-                buffer.as_mut_ptr(),
-                buffer.len() as u32,
-                COORD { X: 0, Y: 0 },
-                &mut read,
-            )
-        };
-        let text = String::from_utf16_lossy(&buffer[..read as usize]);
-        let cells: Vec<char> = text.chars().collect();
-        let mut lines: Vec<String> = cells
-            .chunks(width.max(1))
-            .map(|row| row.iter().collect::<String>().trim_end().to_owned())
-            .collect();
+        let width = usize::try_from(info.dwSize.X.max(1)).unwrap_or(1);
+        let height = usize::try_from(info.dwSize.Y.max(0)).unwrap_or(0);
+        let last = usize::try_from(info.dwCursorPosition.Y.max(0))
+            .unwrap_or(0)
+            .max(usize::try_from(info.srWindow.Bottom.max(0)).unwrap_or(0))
+            .min(height.saturating_sub(1));
+        let mut buffer = vec![0u16; width];
+        let mut lines: Vec<String> = Vec::with_capacity(last + 1);
+        for y in 0..=last {
+            let mut read: u32 = 0;
+            unsafe {
+                ReadConsoleOutputCharacterW(
+                    self.conout,
+                    buffer.as_mut_ptr(),
+                    width as u32,
+                    COORD { X: 0, Y: y as i16 },
+                    &mut read,
+                )
+            };
+            let text = String::from_utf16_lossy(&buffer[..read as usize]);
+            lines.push(text.trim_end().to_owned());
+        }
         while lines.last().is_some_and(String::is_empty) {
             lines.pop();
         }
@@ -260,6 +287,14 @@ impl ConsoleChild {
     /// time, so a redraw that drops the text again is not masked.
     pub fn wait_for(&self, text: &str) -> bool {
         self.wait_until(|screen| screen.contains(text))
+    }
+
+    /// Wait until the shell is back at its prompt: the unlocked mode's `>`
+    /// is the last row. It is drawn after a dispatch is recorded (and after
+    /// the startup file's dispatch, the first trace record), so a trace read
+    /// or a key typed after this does not race a run.
+    pub fn wait_for_prompt(&self) -> bool {
+        self.wait_until(|screen| screen.lines().last() == Some(">"))
     }
 
     /// Wait until `predicate` holds for the screen.
@@ -303,9 +338,15 @@ impl ConsoleChild {
     /// Type `text` as keystrokes. Letters, digits and the space carry their
     /// virtual key; every other character travels as its Unicode character
     /// alone — a punctuation character's code is NOT a virtual-key code
-    /// (`-` is 0x2D, the Insert key) and the editor would drop it.
+    /// (`-` is 0x2D, the Insert key) and the editor would drop it. A
+    /// newline is the Enter key (a new line in the editor, not a submit).
     pub fn type_text(&self, text: &str) {
         for ch in text.chars() {
+            if ch == '\n' {
+                self.enter();
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
             let (key, state) = match ch {
                 'a'..='z' => ((ch as u8 - b'a' + b'A') as u16, 0),
                 'A'..='Z' => (ch as u16, SHIFT_PRESSED),
@@ -340,9 +381,21 @@ impl ConsoleChild {
         self.press(VK_RETURN, 0x1C, b'\r' as u16, 0);
     }
 
-    /// Ctrl+C, the key press.
+    /// Ctrl+C: the console's Ctrl+C event, raised on the shell's console
+    /// for every process on it (the shell, its children — and this process,
+    /// which ignores it). It is the event a real Ctrl+C key produces while
+    /// the console is in cooked mode, which it is while a script runs. A
+    /// Ctrl+C key written as console input does NOT produce it: nothing
+    /// reads the console while the shell runs a script, and the console
+    /// only turns such a key into the event when a reader takes it.
     pub fn ctrl_c(&self) {
-        self.press(VK_C, 0x2E, 0x03, LEFT_CTRL_PRESSED);
+        let raised = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) };
+        assert_ne!(
+            raised,
+            0,
+            "GenerateConsoleCtrlEvent: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     /// Submit `script` through the editor: F2, the text, Ctrl+Enter. The
@@ -376,11 +429,70 @@ impl ConsoleChild {
             CloseHandle(self.process);
             FreeConsole();
             AttachConsole(ATTACH_PARENT_PROCESS);
+            SetConsoleCtrlHandler(None, 0);
+        }
+    }
+
+    /// Wait until a process named `exe` (as the process list spells it,
+    /// e.g. `PING.EXE`) is a direct child of the shell; its pid, or `None`.
+    pub fn child_named(&self, exe: &str) -> Option<u32> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(pid) = children_named(self.pid, exe).first().copied() {
+                return Some(pid);
+            }
+            if Instant::now() >= deadline || self.exit_code().is_some() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
 
-/// A test that panics still ends its  and gets its console back.
+/// Whether a process with this pid is still running.
+pub fn alive(pid: u32) -> bool {
+    // SAFETY: plain Win32 calls on a handle this function opened.
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        CloseHandle(handle);
+        running
+    }
+}
+
+/// The pids of the processes named `exe` whose parent is `parent`.
+pub fn children_named(parent: u32, exe: &str) -> Vec<u32> {
+    let mut found = Vec::new();
+    // SAFETY: the snapshot and entry are used per the Toolhelp contract.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        while more != 0 {
+            let length = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
+            if entry.th32ParentProcessID == parent && name.eq_ignore_ascii_case(exe) {
+                found.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+    }
+    found
+}
+
+/// A test that panics still ends its shell and gets its console back.
 impl Drop for ConsoleChild {
     fn drop(&mut self) {
         self.close();

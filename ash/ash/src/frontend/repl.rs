@@ -5,12 +5,15 @@ use reedline::{
     KeyCode, KeyModifiers, Reedline, ReedlineEvent, ReedlineMenu, Signal, Vi,
 };
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::menu::{AshMenu, AshMenuConfig};
 use auto_shell::completions::CompletionSignature;
 use auto_shell::completions::definitions;
 use crate::completions_reedline::{CompletionState, ShellCompleter};
+use auto_shell::script_engine::ScriptEngine;
+use auto_shell::script_session::RunOutcome;
 use crate::term::hinter::AshHinter;
 use ash_core::completions::CompletionProvider;
 use crate::prompt::AshPrompt;
@@ -32,6 +35,12 @@ pub struct Repl {
     /// agent queues non-readonly commands here; each turn drains them for a
     /// user verdict ([Enter] run / [e] replace / anything else cancel).
     ai_proposals: Option<std::sync::mpsc::Receiver<String>>,
+    /// PLAN-084 T-03: the interactive session on the `av` candidate — `None`
+    /// on the default engine, whose session lives in the AutoVM itself.
+    av_session: Option<auto_shell::script_session::AvSession>,
+    /// The cancel flag of the `av` run in flight; the Ctrl+C handler raises
+    /// it (`auto_shell::signal::AvRunGuard`).
+    av_cancel: Arc<AtomicBool>,
 }
 
 impl Repl {
@@ -191,7 +200,29 @@ impl Repl {
             line_editor = line_editor.with_hinter(h);
         }
 
-        Ok(Self { shell, line_editor, prompt, completion_state, mode_state: Default::default(), chat: None, ai_proposals: None })
+        Ok(Self {
+            shell,
+            line_editor,
+            prompt,
+            completion_state,
+            mode_state: Default::default(),
+            chat: None,
+            ai_proposals: None,
+            av_session: None,
+            av_cancel: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// PLAN-084 T-03: select the script engine for the interactive session
+    /// (`--script-engine av`). The default engine's submissions keep their
+    /// historical path; the candidate runs each one as its own program and
+    /// carries the session's bindings by text between them.
+    pub fn set_script_engine(&mut self, engine: ScriptEngine) {
+        self.shell.set_script_engine(engine);
+        self.av_session = match engine {
+            ScriptEngine::Av => Some(auto_shell::script_session::AvSession::new()),
+            ScriptEngine::AutoVm => None,
+        };
     }
 
     /// Get the path to the history file
@@ -803,9 +834,32 @@ impl Repl {
     /// process per script instead of reusing this.
     fn execute_script_with_header(&mut self, content: &str) -> i32 {
         let start = std::time::Instant::now();
+        let exit_code = match self.av_session.take() {
+            // PLAN-084 T-03: the candidate runs the submission as its own
+            // program inside the interactive session (taken out for the run:
+            // the run borrows the shell, the session borrows nothing of it).
+            Some(mut session) => {
+                let cancel = Arc::clone(&self.av_cancel);
+                let code = self.execute_av_submission(content, &mut session, &cancel);
+                self.av_session = Some(session);
+                code
+            }
+            None => self.execute_default_submission(content),
+        };
+        let elapsed = start.elapsed();
+        let term_width = crossterm::terminal::size().map(|(w, _)| w).unwrap_or(0);
+        if let Some(status) =
+            crate::block_header::render_failure_status(exit_code, elapsed, term_width)
+        {
+            println!("{}", status);
+        }
+        exit_code
+    }
+
+    /// The default engine's submission: the historical path, unchanged.
+    fn execute_default_submission(&mut self, content: &str) -> i32 {
         self.shell.reset_script_state();
         let result = self.shell.execute_script_content(content);
-        let elapsed = start.elapsed();
         // Exit code contract mirrors main.rs's script mode: honor `exit(code)`,
         // then the error latch, then the shell's last code.
         let exit_code = match &result {
@@ -826,13 +880,36 @@ impl Repl {
         if let Err(e) = &result {
             eprintln!("Error: {}", e);
         }
-        let term_width = crossterm::terminal::size().map(|(w, _)| w).unwrap_or(0);
-        if let Some(status) =
-            crate::block_header::render_failure_status(exit_code, elapsed, term_width)
-        {
-            println!("{}", status);
-        }
         exit_code
+    }
+
+    /// PLAN-084 T-03: one submission on the `av` candidate. While the run
+    /// is in flight the shell survives Ctrl+C and the handler raises the
+    /// run's cancel flag; the child process gets the console event itself
+    /// and exits, the callback returns, and the run ends as cancelled —
+    /// nothing after that point in the script runs. The session changes
+    /// only on success.
+    fn execute_av_submission(
+        &mut self,
+        content: &str,
+        session: &mut auto_shell::script_session::AvSession,
+        cancel: &Arc<AtomicBool>,
+    ) -> i32 {
+        use std::sync::atomic::Ordering;
+        cancel.store(false, Ordering::SeqCst);
+        let _guard = auto_shell::signal::AvRunGuard::new(cancel);
+        match self
+            .shell
+            .execute_script_in_session(content, session, Some(cancel.as_ref()))
+        {
+            RunOutcome::Success => 0,
+            RunOutcome::Cancelled => {
+                println!("  已取消");
+                130
+            }
+            RunOutcome::Exit(code) => code,
+            RunOutcome::Failed(code) => code,
+        }
     }
 
     /// Plan 037 M3: execute a command and print its output, prefixed by a
