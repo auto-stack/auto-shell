@@ -384,9 +384,20 @@ fn redirect_targets(text: &str) -> Vec<(String, bool)> {
                 target.push(c);
             }
         } else {
+            // PLAN-084 R-76: cmd strips `^` from an unquoted target and takes
+            // the next character literally (`> ^..\f` is `..\f`), so the
+            // caret is dropped here too — the target is what cmd will open.
             while let Some(&c) = bytes.get(j) {
                 if c.is_ascii_whitespace() || matches!(c, b'&' | b'|' | b';' | b'>' | b'<') {
                     break;
+                }
+                if c == b'^' {
+                    j += 1;
+                    if let Some(&next) = bytes.get(j) {
+                        target.push(next);
+                        j += 1;
+                    }
+                    continue;
                 }
                 target.push(c);
                 j += 1;

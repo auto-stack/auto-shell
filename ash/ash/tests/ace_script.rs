@@ -1402,6 +1402,34 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 "the second redirect did not write"
             );
 
+            // R-76: cmd strips `^` from a redirect target, so `^..\f` is `..\f` for
+            // it while a lexical resolve reads a directory named `^..` — the
+            // caret is taken off here too, and the real target is outside.
+            let caret = ash(
+                &sb,
+                &[
+                    "--sandbox",
+                    sb.cwd.to_str().expect("utf-8 cwd"),
+                    "--script-engine",
+                    "av",
+                    "-s",
+                ],
+                Some(
+                    "var v = shell_query(\"cmd /c echo hi > ^..\\\\p084_caret.txt\")\n\
+                     print(\"after-\" + \"c\")\n",
+                ),
+            );
+            assert_eq!(caret.code, 1, "stderr: {}", caret.stderr);
+            assert!(
+                caret.stderr.contains("shell.denied"),
+                "stderr: {}",
+                caret.stderr
+            );
+            assert!(
+                !sb._root.join("p084_caret.txt").exists(),
+                "the caret-hidden redirect did not write"
+            );
+
             // R-67: under --read-only a compound line whose only redirect is a
             // read is left alone (the policy covers no read). The `&` is in
             // the middle of a pipeline stage so the compound check is reached
