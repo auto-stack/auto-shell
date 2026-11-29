@@ -4,7 +4,7 @@ status: executing
 feature_name: AutoShell AV 脚本接入试点
 author: [agent]
 created_at: 2026-11-28T08:15:23+08:00
-updated_at: 2026-11-29T17:35:00+08:00
+updated_at: 2026-11-29T18:05:00+08:00
 plan_revision: 1
 current_step: 5
 total_steps: 6
@@ -118,7 +118,7 @@ touched_goals: []
   - **2026-11-29 完成**（代码尖端 `8b68213`，其后只有文档提交）：全部用例在当前尖端重放——`ace_script` 14 例、`ace_repl` 3 例全绿，`-p ash` 175 例全绿，`-p auto-shell` 819 过 1 红（既有的 `test_auto_expression_execution`）；五个受控变异各让恰好一条对应用例变红；验证命令、平台、两仓提交身份与 PLAN-984/SHELL 的逐项证据见 §8.12 与 §8.9。兑现 AC-04。
 - [ ] T-05 独立复审
   - owner_stage: review。基于冻结提交重放 V-01～05，核对 AC-01～04、受影响入口及 SD-01。兑现 AC-05。
-  - 第一轮（对 `fcf1929`）、第二轮（对 `2ab59de`）、第三轮（对 `20ea977`）、第四轮（对 `c8eac30`）、第五轮（对 `18ae499`）、第六轮（对 `03939e4`）、第七轮（对 `da5d5d7`）、第八轮（对 `acf8b52`）与第九轮（对 `7a1e958`）都是 `needs_fix`，发现与返修见 §8.13～§8.22 与 §9；第十轮待跑：对 `c23ffcd`（送审自查后的代码尖端）与 `81363e8`（规范）重放。
+  - 第一轮（对 `fcf1929`）、第二轮（对 `2ab59de`）、第三轮（对 `20ea977`）、第四轮（对 `c8eac30`）、第五轮（对 `18ae499`）、第六轮（对 `03939e4`）、第七轮（对 `da5d5d7`）、第八轮（对 `acf8b52`）、第九轮（对 `7a1e958`）与第十轮（对 `cf58d1f`）都是 `needs_fix`，发现与返修见 §8.13～§8.23 与 §9；第十一轮待跑：对 `6f57af9` 与 `76e203c` 之后的提交重放。
 - [ ] T-06 合入和归档
   - owner_stage: merge。核冻结结果与规范，归档时更新计划及关联文档内的相对链接，交付 PLAN-984/SHELL 引用。兑现 AC-06。
 
@@ -761,6 +761,36 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
 
 教训：`parse_redirect` 是 Shell 自己执行重定向用的解析器，不是「平台会打开什么」的完整模型；检查要用后者，写法就是扫描目标，而不是复用前者的结果。
 
+#### 8.23 T-05 第十轮复审与返修 10（2026-11-29，评审 `cf58d1f`，返修 `6f57af9`，规范 `76e203c`）
+
+第十轮独立复审（报告 `plan-artifacts/plan-084/review-10/review-report.md`）：R-65～R-68 在它们报告的形状上关闭；V-01～V-05 与整包重放通过（`ace_script` 21/21 3.60s、`ace_repl` 5/5 19.54s、`-p ash` 183/1、`-p auto-shell` 827/1 既有）。两条阻断是返修 9 的检查器自己的毛病：引号与转义按 bash/PowerShell 而不是 cmd 读；`%VAR:…%` 参数替换不建模。一条该修：复合规则在改造时丢了策略门。三条记录备注（`^>` 误拒、两条腿不咬）。处置如下。
+
+| 发现 | 级别 | 处置 |
+|---|---|---|
+| R-69 扫描器把 `\` 当 `"` 的转义、把 `'` 当引号（bash/PowerShell 的规则）：`cmd /c echo "a\" > f` 在 cmd 里引号已闭合、`f` 被写，而检查还在「引号内」 | 阻断 | 扫描器改按 cmd 读：只有 `"` 是引号，`'` 与 `\` 是普通字符，`^` 转义下一个字符（`scanner_quote_step`，三个扫描器共用）。用例：该形状在 `--sandbox` 下被拒、不落盘 |
+| R-70 `%VAR:old=new%`/`%VAR:~n,m%` 不被建模：导出值经参数替换注入重定向，检查看不到 | 阻断 | `has_parameter_substitution`：百分号对内含 `:` 时，路径限制下整行拒绝（`rule=expansion`）。用例 |
+| R-71 复合规则在 `04063b9` 里丢了 `path_policy_active()` 门：无策略时复合行也被拒（`shell_query("cmd /c echo a & echo b > nb.txt")`、`ash -c`） | 该修 | 门恢复；用例在无标志下跑复合行并通过、`nb.txt` 落盘 |
+| R-72 脱字符转义（`^>`）被当成重定向而误拒 | 备注 | 不靠文档兜：扫描器按 cmd 跳过 `^` 后的字符（`^>` 不是重定向），不再误拒 |
+| R-73 R-67 的腿用尾部 `&`，而它在 `execute_inner` 就被当作后台后缀剥掉，根本到不了复合检查 | 备注 | 用例改成段内的裸 `&`（`cmd /c findstr a < NUL & echo b | findstr c`），`--read-only` 下通过 |
+| R-74 R-65 的腿只带一个重定向，旧检查（`parse_redirect`）本来也会拒，`7a1e958` 上就能过 | 备注 | 改成 `> ../p084_fd.txt 3> inside_zz.txt`：`parse_redirect` 只留一个（留的是里面的那个），扫描器两个都看，`7a1e958` 上会漏、现在被拒 |
+| R-75 规范把外部命令的单条命令行说成「平台打开」；它解析到的那一个其实是 ash 打开 | 备注 | 措辞改准：ash 打开自己解析到的那一个，检查覆盖整行每个目标（因此比「只查自己打开的」更严） |
+
+顺带删掉了 R-65 那条独立的数字 fd 规则：扫描器已经逐个看目标（数字后面那个 `>` 也在内），而 `>&`/`<&` 的文件描述符复制没有路径——规则冗余，且会把 `5>f`（f 在根内）误拒。
+
+返修 10 后在 `6f57af9` 上重放（`plan-artifacts/plan-084/repair-11/*.log`；auto-lang 主线 `c646dbf6`）：
+
+| 范围 | 结果 | 用时 |
+|---|---|---|
+| `ace_script` | 21 例全绿（拒绝用例加反斜杠引号、参数替换、无策略复合行三组腿，改 fd 与读复合两条腿） | 3.3s |
+| `ace_repl` | 5 例全绿：对照 0.49s、R-32 腿 2.4s、会话拒绝腿 2.2s、V-03 9.1s、V-04 4.8s | 18.9s |
+| `-p ash`（`--no-fail-fast`） | 183 过、1 红（`tail_cmd` 的同一毫秒撞名） | 约 65s |
+| `-p auto-shell`（`--no-fail-fast`） | 827 过、1 红（既有的 `test_auto_expression_execution`） | 约 55s |
+| 单元 | 不变（`script_session` 19、`shell` 修复用例） | <0.1s |
+
+哈希（sha256 前 16 位，`6f57af9`）：`ace_script.rs` `d0bcdf077f6fcaaa`；`ace_repl.rs` `3fb30960d53b6501`（未变）；`console_driver.rs` `081162d1b27c6eea`（未变）；`script_session.rs` `a45ac68a4732d26b`（未变）；`script_engine_av.rs` `de0642ea736a78dd`（未变）；`signal.rs` `af3f628f72e48393`（未变）；`shell.rs` `e109aa381b3836c5`；`repl.rs` `5c21f20f9d31f06c`（未变）；`main.rs` `49e6903277b8492f`（未变）；ash-core `external.rs` `8cb6c2a40ce10d26`（未变）；ash-core `security.rs` `0aa104425dd63ddb`（未变）。规范在 `76e203c`。
+
+这一轮的两个教训：引号与转义是 cmd 的，不是 bash 的——检查器读的必须是平台的语言，「按习惯写」又一次错在没量（`"a\" > f` 在 cmd 里是真重定向）。另外，腿也会「看起来在测」：R-65 的旧腿测的形状旧检查也会拒，直到换成 `parse_redirect` 真会丢的那一个才咬住；改造检查器时要一并检查哪些腿已经失去意义。
+
 ## 9. 复审记录
 
 - 2026-11-28，`stage: new | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | next: work/T-01`。已核对现有 CLI、旧桥、ACE 接面与上游分工。T-01～06、AC-01～06 待实施或验收。本记录是计划交接。
@@ -860,7 +890,12 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
 - 2026-11-29，`stage: review | plan_id: PLAN-084 | plan_revision: 1 | reviewed_commit: 7a1e958 | outcome: needs_fix | next: work/T-03（返修 9）`。第九轮独立复审（报告 `plan-artifacts/plan-084/review-9/review-report.md`）：返修 8 对字面分隔符关闭 R-59/R-60；两条阻断（数字 fd 重定向不被建模；cmd 的 `%VAR%` 替换能造出字面行里不存在的重定向）、两条备注，处置见 §8.21。
 - 2026-11-29，`stage: work | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | worktree_path: D:/autostack/auto-shell/.worktrees/plan-084-dev | branch: plan-084-dev | base_commit: 46bf489 | code_commit: 04063b9（返修 9）| spec_commit: 258e3ac | dependency_revisions: auto-lang master c646dbf6 | task_ids: T-01～T-04 完成；T-05 返修 9 完成 | evidence: §8.21 | next: review/T-05（第十轮）`。
   - 返修 9 没有改目标与验收；检查改在「平台将要执行的文本」上（cmd 的 `%VAR%` 替换被忠实重放，数字 fd 与 PowerShell 的 `$` 分别按规则/缺口处理）。`-p ash` 183/1（`tail_cmd`）、`-p auto-shell` 827/1（既有）。
-  - `rule=fd-redirect` 是规范里写明的 fail-closed 规则；PowerShell 的 `$`/反引号展开作为既有缺口写进规范与 §10。
+  - `rule=fd-redirect` 是规范里写明的 fail-closed 规则；PowerShell 的 `$`/反引号展开作为既有缺口写进规范与 §10。（返修 10 删掉了这条规则——扫描器逐个看目标，它冗余；见 §8.23。）
+
+- 2026-11-29，`stage: review | plan_id: PLAN-084 | plan_revision: 1 | reviewed_commit: cf58d1f | outcome: needs_fix | next: work/T-03（返修 10）`。第十轮独立复审（报告 `plan-artifacts/plan-084/review-10/review-report.md`）：R-65～R-68 关闭；两条阻断（扫描器按 bash/PowerShell 读引号与转义；`%VAR:…%` 参数替换不建模）、一条该修（复合规则丢了策略门）、三条记录备注，处置见 §8.23。
+- 2026-11-29，`stage: work | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | worktree_path: D:/autostack/auto-shell/.worktrees/plan-084-dev | branch: plan-084-dev | base_commit: 46bf489 | code_commit: 6f57af9（返修 10）| spec_commit: 76e203c | dependency_revisions: auto-lang master c646dbf6 | task_ids: T-01～T-04 完成；T-05 返修 10 完成 | evidence: §8.23 | next: review/T-05（第十一轮）`。
+  - 返修 10 没有改目标与验收；扫描器改按 cmd 读（只有 `"` 是引号、`^` 转义）、参数替换在限制下整行拒绝、复合规则恢复策略门，数字 fd 的独立规则由逐目标扫描取代。`-p ash` 183/1（`tail_cmd`）、`-p auto-shell` 827/1（既有）。
+  - 本轮同时修正了 §8.21 里 `rule=fd-redirect` 的说法：那条规则不再存在。
 
 ## 10. 待澄清事项
 
