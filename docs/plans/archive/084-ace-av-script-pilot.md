@@ -121,8 +121,9 @@ touched_goals: []
   - owner_stage: review。基于冻结提交重放 V-01～05，核对 AC-01～04、受影响入口及 SD-01。兑现 AC-05。
   - 第一轮（对 `fcf1929`）、第二轮（对 `2ab59de`）、第三轮（对 `20ea977`）、第四轮（对 `c8eac30`）、第五轮（对 `18ae499`）、第六轮（对 `03939e4`）、第七轮（对 `da5d5d7`）、第八轮（对 `acf8b52`）、第九轮（对 `7a1e958`）、第十轮（对 `cf58d1f`）、第十一轮（对 `864c9e0`）、第十二轮（对 `ff6b0b8`）与第十三轮（对 `0216fe4`）都是 `needs_fix`，发现与返修见 §8.13～§8.26 与 §9。
   - **2026-11-29 通过**（第十四轮，评审 `e022e9b`，规范 `313aa7f`）：`VERDICT: pass`，绑定 `plan_revision: 1`、`reviewed_commit: e022e9b`。V-01～V-05 与四套件重放绿（`ace_script` 22、`ace_repl` 5、`-p ash` 184/1 既有、`-p auto-shell` 827/1 既有），R-82 的全部形状在四条通路上被拒且不落盘，`0216fe4 → e022e9b` 的字节级变异让新用例变红。三条备注（R-87～R-89）只涉及措辞与证据质量，已在送审后的文档提交里按建议处置，见 §8.27。兑现 AC-05。
-- [ ] T-06 合入和归档
+- [x] T-06 合入和归档
   - owner_stage: merge。核冻结结果与规范，归档时更新计划及关联文档内的相对链接，交付 PLAN-984/SHELL 引用。兑现 AC-06。
+  - **2026-11-29 完成**：落地 `1eaa7b9`（ff-only；rebase 后 59/59 逐补丁相等），归档提交 `b7a03c6`（`status: archived`、`completion_kind: delivered`、计划内与指向本计划的链接改写），merge 收据 `PLAN-084:r1` 见 §9；清理：worktree `D:/autostack/auto-shell/.worktrees/plan-084-dev` 移除（wt-guard clean、构建产物随之删除）、分支 `plan-084-dev`（曾为 `1eaa7b9`）删除、`plan-artifacts/plan-084/` 按 2026-10-31 的 delete-at-merge 裁定整 scope 删除（357 MB；每轮评审结论、哈希、时长、变异与探针结论已折叠进 §8.13～§8.27 与 §9），registry 无新增持有。AC-06 兑现；PLAN-984/SHELL 的逐项证据与未覆盖项见 §8.9 与 §10。
 
 ### T-01 冻结记录与能力核对（2026-11-28）
 
@@ -1010,7 +1011,7 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
   - `landed`：分支 rebase 到 `3b8352a` 后与 rebase 前**逐补丁相等**（`git range-diff a68d4aa..bad6df4 3b8352a..1eaa7b9`：59/59 全部 `=`，没有 `!`/`<`/`>`），旧→新映射可见于同一输出（`e022e9b→3e8d24f`、`432cb12→87b98c7`、`313aa7f→3132d25`、`bad6df4→1eaa7b9`）；main 以 `--ff-only` 前进到 `1eaa7b9`：`git rev-list --merges 3b8352a..HEAD` 为 0，`git rev-parse main plan-084-dev` 两者相同，共 59 个提交。
   - `canonical_verified`：`docs/specs/script-runtime.md` 在 main 上（`313aa7f` 的规范内容 + 指向归档计划的链接），sha256 前 16 位 `eac0b81699d4c3e4`；`designs/041-ace-script-runtime.md` 的链接改到 `docs/plans/archive/084-…`，sha256 `f34f74d8a7c156aa`。main 冒烟：`cargo test --offline -j 4 -p ash --test ace_script` 22/22（3.54s），工作树里别的属主的未提交改动（`README.md`、`editor_overlay/mod.rs`、`designs/037`、`docs/for-internal.md`、`docs/plans/NEXT.md`、`docs/roadmap.md`）原样保留、未触碰。
   - `archived`：`docs/plans/archive/084-ace-av-script-pilot.md`（sha256 前 16 位 `53398aa6b20cc9bc` 在写收据前；本提交后由计划自身内容决定），`status: archived`、`completion_kind: delivered`；计划内相对链接按新层级改写（`../../designs`→`../../../designs`、`../../ash`→`../../../ash`、`archive/082-…`→`082-…`、auto-lang 的路径各加一层）；主检出的未跟踪草稿（`designs/041` 与旧计划文件）在落地前核对为与分支版本相同/被取代后移除。
-  - `cleaned`：见下一条（worktree、分支与 `plan-artifacts/plan-084/` 清理完之后补记）。
+  - `cleaned`：worktree `D:/autostack/auto-shell/.worktrees/plan-084-dev` 在移除前复核干净（`git -C … status --porcelain` 为空）、分支已合入（`git merge-base --is-ancestor plan-084-dev main`）、`wt-guard.ps1` 报告无 reparse point，然后 `git worktree remove` 与 `git branch -d plan-084-dev`（曾为 `1eaa7b9`）；组目录 `.worktrees` 保留（还有别的计划的 worktree）；`plan-artifacts/plan-084/`（357 MB，含 review-14 的探针与日志）按 2026-10-31 的 delete-at-merge 裁定整 scope 删除，registry `.retention/policy.json` 里本计划没有持有项、无需新增。长期证据（每轮的 `VERDICT`、发现与处置、哈希、时长、变异与探针结论）都在 §8.13～§8.27、§9 与 §10；评审报告原件按裁定随 scope 删除。
 
 ## 10. 待澄清事项
 
