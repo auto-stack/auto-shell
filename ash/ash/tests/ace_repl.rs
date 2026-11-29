@@ -560,7 +560,25 @@ fn a_path_level_refusal_ends_a_session_submission() {
             !scratch.cwd.join("s_p.txt").exists(),
             "the refused pipeline write must not happen"
         );
-        assert_eq!(scratch.trace().len(), before + 4, "{:?}", scratch.trace());
+
+        // R-48: a background job's redirect, in a session.
+        let errors = diagnostic_count(&child.screen());
+        child.submit("system(\"cmd /c echo hi > s_b.txt &\")");
+        assert!(
+            child.wait_until(|screen| diagnostic_count(screen) > errors),
+            "the background refusal's diagnostic:\n{}",
+            child.screen()
+        );
+        assert!(
+            last_diagnostic(&child.screen()).contains("shell.denied"),
+            "{}",
+            child.screen()
+        );
+        assert!(
+            !scratch.cwd.join("s_b.txt").exists(),
+            "the refused background write must not happen"
+        );
+        assert_eq!(scratch.trace().len(), before + 5, "{:?}", scratch.trace());
         child.close();
     });
 }

@@ -1050,6 +1050,47 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 "the pipeline stage did not write"
             );
 
+            // R-48: the trailing `&` hands the whole line to the platform
+            // shell, which opens its redirect; the target is checked too.
+            let background = ash(
+                &sb,
+                &["--read-only", "--script-engine", "av", "-s"],
+                Some("system(\"cmd /c echo hi > b_out.txt &\")\nprint(\"after-\" + \"b\")\n"),
+            );
+            assert!(
+                background.stdout.is_empty(),
+                "nothing after the refused call runs: {:?}",
+                background.stdout
+            );
+            assert_eq!(background.code, 1, "stderr: {}", background.stderr);
+            assert!(
+                background.stderr.contains("shell.denied"),
+                "stderr: {}",
+                background.stderr
+            );
+            assert!(
+                !sb.cwd.join("b_out.txt").exists(),
+                "the background job did not write"
+            );
+
+            // R-49: an extension makes it an ordinary file on this build —
+            // `NUL.txt` is refused under --read-only, unlike `NUL` itself.
+            let nul_txt = ash(
+                &sb,
+                &["--read-only", "--script-engine", "av", "-s"],
+                Some("system(\"cmd /c echo hi > NUL.txt\")\nprint(\"after-\" + \"n\")\n"),
+            );
+            assert_eq!(nul_txt.code, 1, "stderr: {}", nul_txt.stderr);
+            assert!(
+                nul_txt.stderr.contains("shell.denied"),
+                "stderr: {}",
+                nul_txt.stderr
+            );
+            assert!(
+                !sb.cwd.join("NUL.txt").exists(),
+                "NUL.txt is a file and was not written"
+            );
+
             // R-45: a device name is not a path — `> NUL` is allowed under
             // --read-only and creates no file (a literal `NUL` would be the
             // canonicalised `\\?\…\NUL`).

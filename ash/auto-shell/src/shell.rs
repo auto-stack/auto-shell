@@ -288,15 +288,16 @@ fn denied_path(rule_id: &'static str, path: Option<PathBuf>, message: String) ->
     })
 }
 
-/// PLAN-084 R-45: whether a path names a Windows device rather than a file —
-/// `CON`, `PRN`, `AUX`, `NUL`, `CLOCK$`, `COM1`…`COM9`, `LPT1`…`LPT9`, in any
-/// directory and with any extension (`NUL.txt` is the device too). The path
-/// policy and `canonicalize_or_path` do not apply: there is no file to guard,
-/// and the `\\?\` form would turn the device into a literal file.
+/// PLAN-084 R-45/R-49: whether a path names a Windows device rather than a
+/// file — exactly `CON`, `PRN`, `AUX`, `NUL`, `CLOCK$`, `COM1`…`COM9`,
+/// `LPT1`…`LPT9`, in any directory. The path policy and
+/// `canonicalize_or_parent` do not apply: there is no file to guard, and the
+/// `\\?\` form would turn the device into a literal file. The extension is
+/// not stripped: on this Windows build `NUL.txt` (and `NUL.log`) are
+/// ordinary files (measured), so they are path-checked like any other file.
 fn is_windows_device(path: &str) -> bool {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let stem = name.split('.').next().unwrap_or(name);
-    let upper = stem.to_ascii_uppercase();
+    let upper = name.to_ascii_uppercase();
     if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$") {
         return true;
     }
@@ -4998,6 +4999,11 @@ impl Shell {
                 }
             }
         }
+
+        // PLAN-084 R-48: the trailing `&` path hands the whole line to the
+        // platform shell, which opens its redirects; the policy applies to
+        // those targets like the other dispatch paths'.
+        self.check_redirect_targets(&expanded)?;
 
         let child = external::spawn_external_background(&expanded, &self.current_dir)?;
         let id = self.jobs.add(expanded, child);
