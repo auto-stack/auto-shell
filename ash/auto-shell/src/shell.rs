@@ -350,6 +350,80 @@ fn has_compound_operator(text: &str) -> bool {
     false
 }
 
+/// PLAN-084 R-65: whether a command text names a file descriptor `ash`'s
+/// redirect parser does not model — a digit other than 1 or 2 directly before
+/// `>` at a token boundary (`0>`, `3>`, `3>&1`). `1>` and `2>` are the two
+/// `parse_redirect` understands.
+fn has_unmodelled_fd(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(q) if byte == b'\\' && q == b'"' => i += 2,
+            Some(q) => {
+                if byte == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if byte == b'"' || byte == b'\'' {
+                    quote = Some(byte);
+                } else if byte.is_ascii_digit()
+                    && byte != b'1'
+                    && byte != b'2'
+                    && bytes.get(i + 1) == Some(&b'>')
+                {
+                    let boundary = i == 0
+                        || text[..i]
+                            .chars()
+                            .last()
+                            .is_some_and(|c| c.is_whitespace() || matches!(c, '&' | '|' | ';'));
+                    if boundary {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// cmd's `%VAR%` substitution, as far as the redirect check needs it: `%CD%`
+/// is `cwd`, any other name comes from the child environment (which `export`
+/// writes), and an undefined name stays literal — cmd's own rule. `%%` and an
+/// unpaired `%` are left alone. Non-ASCII bytes pass through unchanged.
+fn expand_percent(text: &str, cwd: &std::path::Path) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(len) = text[i + 1..].find('%') {
+                let name = &text[i + 1..i + 1 + len];
+                let value = if name.is_empty() {
+                    None
+                } else if name.eq_ignore_ascii_case("CD") {
+                    Some(cwd.display().to_string())
+                } else {
+                    std::env::var(name).ok()
+                };
+                if let Some(value) = value {
+                    out.extend_from_slice(value.as_bytes());
+                    i += len + 2;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Plan 009 (MS2-B): Canonicalize a path, resolving symlinks. If the path
 /// itself doesn't exist (e.g. a file about to be created), canonicalize the
 /// nearest existing ancestor and append the remaining components. This lets
@@ -1025,6 +1099,16 @@ impl Shell {
         // process (not in registry / builtins / Auto functions), since
         // --no-exec / --no-network depend on that classification.
         let is_external = self.classify_is_external(cmd_name);
+
+        // PLAN-084 R-66: an external command's redirect may come from the
+        // platform's own expansion (`%VAR%` substituted into `> f`) rather
+        // than from a token ash sees; the platform opens that file, so a line
+        // without a visible redirect is checked the way a stage's is. A
+        // visible one is opened by this shell and checked at its open.
+        if is_external && redirect.is_none() {
+            self.check_redirect_targets(input)?;
+        }
+
         let args_vec: Vec<String> = args.to_vec();
         match self.policy.check(cmd_name, &args_vec, is_external) {
             Ok(ash_core::security::Decision::Allow) => {
@@ -1530,7 +1614,34 @@ impl Shell {
     /// resolved, not opened; the same `denied_path` report a redirect the
     /// shell opens produces comes back as a refusal.
     fn check_redirect_targets(&self, command: &str) -> Result<()> {
-        let (_, redirect) = parse_redirect(command);
+        // PLAN-084 R-66: cmd substitutes `%VAR%`/`%CD%` before it runs, and
+        // the substitution can introduce a redirect or a separator. While a
+        // path restriction is in force the line is checked as it will run:
+        // percent pairs are expanded from the child environment (`export`
+        // writes there) and `%CD%` from this shell's directory; an undefined
+        // name stays literal, as cmd leaves it.
+        let expanded;
+        let line = if self.path_policy_active() {
+            expanded = expand_percent(command, &self.current_dir);
+            expanded.as_str()
+        } else {
+            command
+        };
+        // PLAN-084 R-65: `parse_redirect` models `>`, `>>`, `<`, `2>` and
+        // `2>&1` only. Another numbered fd (`0>`, `3>`, `3>&1`, …) would be
+        // opened by the platform without being seen here; refused whole.
+        if self.path_policy_active() && has_unmodelled_fd(line) {
+            return Err(denied_path(
+                "fd-redirect",
+                None,
+                format!(
+                    "security: command line '{}' carries a numbered redirect ash \
+                     does not model; refused under the path policy",
+                    command.trim()
+                ),
+            ));
+        }
+        let (_, redirect) = parse_redirect(line);
         let Some(redirect) = redirect else {
             return Ok(());
         };
@@ -1539,8 +1650,17 @@ impl Shell {
         // than one command — each may carry its own redirect, and a `cd`
         // before a redirect changes the directory the platform resolves it
         // against. ash does not replay the platform's separators and `cd`, so
-        // while a path restriction is in force such a line is refused whole.
-        if self.path_policy_active() && has_compound_operator(command) {
+        // while a path restriction covers this redirect such a line is
+        // refused whole. A read-only `--read-only` policy covers no read
+        // (PLAN-084 R-67): a line whose only redirect reads is left alone.
+        let writes = redirect.stdout.is_some()
+            || matches!(
+                redirect.stderr,
+                Some(StderrRedirect::File(_)) | Some(StderrRedirect::Append(_))
+            );
+        let covers_reads =
+            self.policy.sandbox_dir.is_some() || !self.policy.writable_roots.is_empty();
+        if (writes || covers_reads) && has_compound_operator(line) {
             return Err(denied_path(
                 "compound",
                 None,

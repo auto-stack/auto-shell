@@ -1227,18 +1227,88 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 "the cd line did not write"
             );
 
-            // `2>&1` is fd duplication, not a separator: a redirect with it
-            // is still a single command and stays allowed.
+            // `2>&1` is fd duplication, not a separator: a redirect with it on a
+            // *platform-opened* line (a query) is still one command and stays
+            // allowed (R-68: the single-command form never reaches the check).
             let dup = ash(
                 &sb,
                 &["--read-only", "--script-engine", "av", "-s"],
-                Some("system(\"cmd /c echo hi > NUL 2>&1\")\nprint(\"dup-\" + \"ok\")\n"),
+                Some(
+                    "var v = shell_query(\"cmd /c echo hi > NUL 2>&1\")\n\
+                     print(\"dup-\" + \"ok\")\n",
+                ),
             );
             assert_eq!(dup.code, 0, "stderr: {}", dup.stderr);
             assert!(
                 dup.stdout.ends_with(b"dup-ok\n"),
                 "stdout: {:?}",
                 dup.stdout
+            );
+
+            // R-65: a numbered fd ash does not model would be opened by the
+            // platform unseen; refused whole on a platform-opened line.
+            let fd = ash(
+                &sb,
+                &[
+                    "--sandbox",
+                    sb.cwd.to_str().expect("utf-8 cwd"),
+                    "--script-engine",
+                    "av",
+                    "-s",
+                ],
+                Some(
+                    "var v = shell_query(\"cmd /c echo hi 3> ../p084_fd.txt\")\n\
+                     print(\"after-\" + \"f\")\n",
+                ),
+            );
+            assert_eq!(fd.code, 1, "stderr: {}", fd.stderr);
+            assert!(fd.stderr.contains("shell.denied"), "stderr: {}", fd.stderr);
+            assert!(
+                !sb._root.join("p084_fd.txt").exists(),
+                "the numbered redirect did not write"
+            );
+
+            // R-66: cmd substitutes %VAR% before it runs; the substitution can
+            // introduce a redirect. The check expands first, so the target is
+            // seen (export reaches the child environment).
+            let pct = ash(
+                &sb,
+                &[
+                    "--sandbox",
+                    sb.cwd.to_str().expect("utf-8 cwd"),
+                    "--script-engine",
+                    "av",
+                    "-s",
+                ],
+                Some(
+                    "export(\"P084\", \"> ../p084_pct.txt\")\n\
+                     system(\"cmd /c echo hi %P084%\")\n\
+                     print(\"after-\" + \"p\")\n",
+                ),
+            );
+            assert_eq!(pct.code, 1, "stderr: {}", pct.stderr);
+            assert!(
+                pct.stderr.contains("shell.denied"),
+                "stderr: {}",
+                pct.stderr
+            );
+            assert!(
+                !sb._root.join("p084_pct.txt").exists(),
+                "the expanded redirect did not write"
+            );
+
+            // R-67: under --read-only a compound line whose only redirect is a
+            // read is left alone (the policy covers no read).
+            let read = ash(
+                &sb,
+                &["--read-only", "--script-engine", "av", "-s"],
+                Some("system(\"cmd /c findstr a < NUL &\")\nprint(\"read-\" + \"ok\")\n"),
+            );
+            assert_eq!(read.code, 0, "stderr: {}", read.stderr);
+            assert!(
+                read.stdout.ends_with(b"read-ok\n"),
+                "stdout: {:?}",
+                read.stdout
             );
         },
     );
