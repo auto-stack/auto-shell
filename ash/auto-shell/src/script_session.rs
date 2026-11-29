@@ -203,11 +203,16 @@ impl<'a> Scanner<'a> {
 
     /// Whether only whitespace precedes `pos` on its line.
     fn line_is_blank_so_far(&self) -> bool {
-        let line_start = self.bytes[..self.pos]
+        self.line_is_blank_at(self.pos)
+    }
+
+    /// Whether only whitespace precedes `at` on its line.
+    fn line_is_blank_at(&self, at: usize) -> bool {
+        let line_start = self.bytes[..at]
             .iter()
             .rposition(|b| *b == b'\n')
             .map_or(0, |at| at + 1);
-        self.bytes[line_start..self.pos]
+        self.bytes[line_start..at]
             .iter()
             .all(|b| b.is_ascii_whitespace())
     }
@@ -419,16 +424,30 @@ impl<'a> Scanner<'a> {
     /// The extent of the block declaration that starts at `start`: up to
     /// and including the closing brace of its body. A declaration without
     /// a body (`type Id = int`) ends with its line or its `;` — it is a
-    /// declaration on its own, not the rest of the submission.
+    /// declaration on its own, not the rest of the submission. A body may
+    /// open on a later line (`fn f() int` then `{ … }`, a comment in
+    /// between), and a header may span lines while its brackets are open.
     fn block_from(&mut self, start: usize) -> &'a str {
         let base = self.depth;
         let mut braced = false;
+        // Open `(`/`[` of the header: a line break inside them does not end
+        // the declaration.
+        let mut open = 0usize;
         loop {
             self.skip_space_inline();
-            if self.peek().is_none() || (self.peek() == Some(b'\n') && !braced) {
+            if self.peek().is_none() {
+                break;
+            }
+            if self.peek() == Some(b'\n') && !braced && open == 0 && !self.brace_after_line_break()
+            {
                 break;
             }
             self.next_token();
+            match self.bytes[self.pos - 1] {
+                b'(' | b'[' => open += 1,
+                b')' | b']' => open = open.saturating_sub(1),
+                _ => {}
+            }
             if self.depth > base {
                 braced = true;
             }
@@ -440,6 +459,43 @@ impl<'a> Scanner<'a> {
             }
         }
         &self.src[start..self.pos]
+    }
+
+    /// Whether the next significant character, from `pos` across line breaks
+    /// and comments, is `{`: the body of a declaration may start on the line
+    /// after its header, while a braceless alias ends with its own line.
+    fn brace_after_line_break(&self) -> bool {
+        let mut i = self.pos;
+        loop {
+            match self.bytes.get(i) {
+                Some(b) if b.is_ascii_whitespace() => i += 1,
+                Some(b'/') if self.bytes.get(i + 1) == Some(&b'/') => {
+                    while self.bytes.get(i).is_some_and(|b| *b != b'\n') {
+                        i += 1;
+                    }
+                }
+                Some(b'/') if self.bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i < self.bytes.len() {
+                        if self.bytes[i] == b'*' && self.bytes.get(i + 1) == Some(&b'/') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // `#` starts a line comment only when nothing but space
+                // precedes it on its line: elsewhere it is a raw-string
+                // marker (`r"…"#`).
+                Some(b'#') if self.line_is_blank_at(i) => {
+                    while self.bytes.get(i).is_some_and(|b| *b != b'\n') {
+                        i += 1;
+                    }
+                }
+                Some(b'{') => return true,
+                _ => return false,
+            }
+        }
     }
 
     /// Whether the initializer about to be read is a closure literal.
@@ -1029,6 +1085,55 @@ mod tests {
         let declared = declarations("type Id = int; var m = 2\nprint(m.to_str())");
         assert_eq!(declared.blocks["Id"], "type Id = int;");
         assert_eq!(declared.values, vec!["m".to_string()]);
+    }
+
+    /// PLAN-084 R-32: the lane accepts a declaration whose body opens on a
+    /// later line, and a header that spans lines; both are carried as their
+    /// source, while a braceless alias still ends with its own line.
+    #[test]
+    fn a_declaration_body_may_open_on_a_later_line() {
+        let mut session = AvSession::new();
+        // A brace on the next line is part of the body, not a new block.
+        let submission = "fn nl() int\n{\n    return 1\n}\nprint(\"nl-\" + nl().to_str())";
+        let declared = declarations(submission);
+        assert_eq!(declared.blocks["nl"], "fn nl() int\n{\n    return 1\n}");
+        assert_eq!(declared.lead_end, "fn nl() int\n{\n    return 1\n}".len());
+        assert!(declared.values.is_empty(), "{:?}", declared.values);
+
+        // With a carried binding the declaration still stands ahead of the
+        // read-back, and the whole body is replayed.
+        carry(&mut session, "var keep = 7", &[("keep", Carried::Int(7))]);
+        let text = program(&session, submission);
+        assert!(
+            text.starts_with(
+                "fn nl() int\n{\n    return 1\n}\nvar keep = state_load_int(\"keep\")\n"
+            ),
+            "{text}"
+        );
+
+        // A record type without a body on its header line.
+        let declared = declarations("type Note\n{ id int }");
+        assert_eq!(declared.blocks["Note"], "type Note\n{ id int }");
+
+        // A comment between header and brace belongs to the declaration.
+        let declared = declarations("fn cm() int\n// body\n{\n    return 2\n}\nprint(\"x\")");
+        assert_eq!(
+            declared.blocks["cm"],
+            "fn cm() int\n// body\n{\n    return 2\n}"
+        );
+
+        // A header that spans lines while a bracket is open.
+        let declared =
+            declarations("fn wide(\n    a int,\n) int\n{\n    return a\n}\nprint(\"w\")");
+        assert_eq!(
+            declared.blocks["wide"],
+            "fn wide(\n    a int,\n) int\n{\n    return a\n}"
+        );
+
+        // A braceless alias still ends with its own line.
+        let declared = declarations("type Id = int\nvar n = 1");
+        assert_eq!(declared.blocks["Id"], "type Id = int");
+        assert_eq!(declared.values, vec!["n".to_string()]);
     }
 
     #[test]

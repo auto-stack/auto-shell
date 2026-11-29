@@ -151,6 +151,7 @@ pub trait OutputHook: Send {
 }
 
 /// Why an `av` capture did not produce output (PLAN-084).
+#[derive(Debug)]
 pub(crate) enum AvCaptureError {
     /// The security policy refused the command; the shell's own reason.
     Denied(String),
@@ -278,10 +279,12 @@ pub struct Shell {
 /// verbatim and attaches the machine-parseable `[rule=... path=...]` segment
 /// (see `ash_core::security::DeniedReason`).
 fn denied_path(rule_id: &'static str, path: Option<PathBuf>, message: String) -> miette::Report {
-    miette::miette!(ash_core::security::DeniedReason {
+    // `Report::new` keeps the reason's type visible to a caller (PLAN-084
+    // R-30); the rendering is the same as the ad-hoc report it replaces.
+    miette::Report::new(ash_core::security::DeniedReason {
         rule_id,
         path,
-        message
+        message,
     })
 }
 
@@ -1232,7 +1235,9 @@ impl Shell {
             }
         }
 
-        let status = cmd.status().into_diagnostic()?;
+        // PLAN-084 R-31: the runner's typed report, so a program that does
+        // not exist is told apart here as well as on the plain path.
+        let status = cmd.status().map_err(crate::cmd::external::not_started)?;
 
         if status.success() {
             Ok(None) // output went to file
@@ -1421,7 +1426,24 @@ impl Shell {
         if let Some(reason) = self.last_denial.take() {
             return Err(AvCaptureError::Denied(reason));
         }
-        result.map_err(AvCaptureError::Failed)
+        match result {
+            Err(error) => {
+                // A refusal the policy raises on a path — a redirect target
+                // under `--read-only`, a read or write outside `--sandbox` —
+                // comes back as an error rather than through `last_denial`
+                // (there is no shell-level check to record it): it is a
+                // refusal all the same, and ends the script (PLAN-084 R-30).
+                if is_path_refusal(&error) {
+                    return Err(AvCaptureError::Denied(format!("{error}")));
+                }
+                // The flag is read off the final error too: a redirect, a
+                // chain, a pipeline or a background job need not pass through
+                // the single-command branch that sets it.
+                self.last_command_missing |= is_missing_program(&error);
+                Err(AvCaptureError::Failed(error))
+            }
+            Ok(captured) => Ok(captured),
+        }
     }
 
     /// PLAN-084: whether the command the last [`Self::execute_capture_for_av`]
@@ -1443,7 +1465,13 @@ impl Shell {
         if let Some(reason) = self.last_denial.take() {
             return Err(AvCaptureError::Denied(reason));
         }
-        result.map_err(AvCaptureError::Failed)
+        result.map_err(|error| {
+            if is_path_refusal(&error) {
+                AvCaptureError::Denied(format!("{error}"))
+            } else {
+                AvCaptureError::Failed(error)
+            }
+        })
     }
 
     /// PLAN-082: Execute a `>` query pipeline and return its **final-stage
@@ -4992,15 +5020,30 @@ fn extract_exit_code(error_msg: &str) -> i32 {
     reported_exit_code(error_msg).unwrap_or(1)
 }
 
-/// Whether an external command's failure is that the program does not exist
-/// — the runner's own spelling of it (`io::ErrorKind::NotFound`, "program
-/// not found" being Rust's fixed text for a spawn that finds no program), not a
-/// file the command looked for. The diagnostic wrapper does not expose the
-/// error itself, so the text is what there is.
+/// Whether an external command's failure is that its process could not be
+/// started — the program, or the path to it, does not exist — by the runner's
+/// typed report ([`ash_core::cmd::external::ProgramNotFound`]), not by the
+/// error text: a file a *started* program looked for reports the same OS error
+/// and is not this (PLAN-084 R-31).
 fn is_missing_program(error: &miette::Report) -> bool {
-    error
-        .chain()
-        .any(|cause| cause.to_string() == "program not found")
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ash_core::cmd::external::ProgramNotFound>()
+            .is_some()
+    })
+}
+
+/// Whether an error is the policy's refusal of a path — the structured
+/// `denied_path` report of PLAN-081 ([`ash_core::security::DeniedReason`]) —
+/// rather than a command that ran and failed. A refusal raised where a
+/// shell-level check records it never reaches here (`last_denial` carries it);
+/// this is the one raised on a path (PLAN-084 R-30).
+fn is_path_refusal(error: &miette::Report) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ash_core::security::DeniedReason>()
+            .is_some()
+    })
 }
 
 /// PLAN-084: the exit code a command reported, when the error text carries
@@ -5408,19 +5451,55 @@ mod tests {
 
     /// PLAN-084: the candidate tells "the program does not exist" (a host
     /// failure) from a command that ran and failed (a result) by the
-    /// runner's own report — not by a file the command could not find.
+    /// runner's own report — not by a file the command could not find, and
+    /// not only for a bare name: a path spelling is the same report.
     #[test]
     fn a_missing_program_is_told_from_a_missing_file() {
-        use miette::IntoDiagnostic as _;
-        let missing = std::process::Command::new("nosuchcmd_zz")
+        let bare = crate::cmd::external::not_started(
+            std::process::Command::new("nosuchcmd_zz")
+                .status()
+                .expect_err("the program does not exist"),
+        );
+        assert!(is_missing_program(&bare), "{bare:?}");
+        let by_path = crate::cmd::external::not_started(
+            std::process::Command::new(".\\nosuch_zz.exe")
+                .status()
+                .expect_err("the program does not exist"),
+        );
+        assert!(is_missing_program(&by_path), "{by_path:?}");
+        // The text is the io error's own, so nothing visible changed.
+        let raw = std::process::Command::new(".\\nosuch_zz.exe")
             .status()
-            .into_diagnostic()
             .expect_err("the program does not exist");
-        assert!(is_missing_program(&missing), "{missing:?}");
+        assert_eq!(format!("{by_path}"), format!("{raw}"));
+        // A file a started program looked for reports the same OS error.
+        use miette::IntoDiagnostic as _;
         let file = std::fs::read_to_string("nosuch_file_zz.txt")
             .into_diagnostic()
             .expect_err("the file does not exist");
         assert!(!is_missing_program(&file), "{file:?}");
+    }
+
+    /// PLAN-084 R-30: a refusal the policy raises on a path is a denial, not
+    /// a command that ran and failed.
+    #[test]
+    fn a_path_refusal_is_told_from_an_execution_error() {
+        let mut shell = Shell::new();
+        shell.policy.read_only = true;
+        let Err(refused) = shell.execute_capture_for_av("echo x > denied_zz.txt") else {
+            panic!("the redirect target is refused under --read-only");
+        };
+        assert!(
+            matches!(refused, AvCaptureError::Denied(ref reason) if reason.contains("--read-only")),
+            "{refused:?}"
+        );
+        assert!(!std::path::Path::new("denied_zz.txt").exists());
+
+        // A command that ran and failed is not a denial.
+        let Err(failed) = shell.execute_capture_for_av("cat nosuch_file_zz.txt") else {
+            panic!("cat cannot read the file");
+        };
+        assert!(matches!(failed, AvCaptureError::Failed(_)), "{failed:?}");
     }
 
     #[test]

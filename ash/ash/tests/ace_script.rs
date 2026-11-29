@@ -874,28 +874,80 @@ fn av_failing_builtin_is_a_result() {
 }
 
 /// A command that cannot run at all stays a host failure: the script ends
-/// with the shell's reason and nothing after it runs.
+/// with the shell's reason and nothing after it runs. R-31: the same program
+/// spelled with a path, and the same program behind a redirect, are the same
+/// failure — the runner's typed report, not the bare-name text.
 #[test]
 fn av_command_that_cannot_run_is_still_a_host_failure() {
     timed("av_command_that_cannot_run_is_still_a_host_failure", || {
         let sb = Sandbox::new();
-        let run = ash(
-            &sb,
-            &["--script-engine", "av", "-s"],
-            Some("system(\"nosuchcmd_zz\")\nprint(\"after-\" + \"call\")\n"),
-        );
-        assert!(run.stdout.is_empty(), "stdout: {:?}", run.stdout);
-        assert!(
-            run.stderr.contains("shell.failed: program not found"),
-            "stderr: {}",
-            run.stderr
-        );
-        assert_eq!(run.code, 1);
-        assert_eq!(
-            sb.trace(),
-            vec!["engine=av entry=stdin outcome=run/av.error"]
-        );
+        for command in [
+            "nosuchcmd_zz",
+            ".\\\\nosuch_zz.exe",
+            "nosuchcmd_zz > out_zz.txt",
+        ] {
+            let before = sb.trace().len();
+            let run = ash(
+                &sb,
+                &["--script-engine", "av", "-s"],
+                Some(&format!(
+                    "system(\"{command}\")\nprint(\"after-\" + \"call\")\n"
+                )),
+            );
+            assert!(run.stdout.is_empty(), "{command}: stdout: {:?}", run.stdout);
+            assert!(
+                run.stderr.contains("shell.failed"),
+                "{command}: stderr: {}",
+                run.stderr
+            );
+            assert_eq!(run.code, 1, "{command}: stderr: {}", run.stderr);
+            let trace = sb.trace();
+            assert_eq!(trace.len(), before + 1, "{command}: {trace:?}");
+            assert_eq!(
+                trace.last().map(String::as_str),
+                Some("engine=av entry=stdin outcome=run/av.error"),
+                "{command}"
+            );
+        }
     });
+}
+
+/// R-30: a refusal the policy raises on a path — a redirect target under
+/// `--read-only` — is a denial like a refused command name: the script ends
+/// with the shell's reason, nothing after it runs, nothing is written.
+#[test]
+fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
+    timed(
+        "av_path_level_refusal_is_a_denial_and_ends_the_script",
+        || {
+            let sb = Sandbox::new();
+            let run = ash(
+            &sb,
+            &["--read-only", "--script-engine", "av", "-s"],
+            Some("var out = system(\"echo x > denied_out.txt\")\nprint(\"after-\" + \"refusal\")\n"),
+        );
+            assert!(
+                !sb.cwd.join("denied_out.txt").exists(),
+                "the refused write must not happen"
+            );
+            assert!(
+                run.stdout.is_empty(),
+                "nothing after the refused call runs: {:?}",
+                run.stdout
+            );
+            assert_eq!(run.code, 1);
+            assert!(
+                run.stderr.contains("shell.denied"),
+                "stderr: {}",
+                run.stderr
+            );
+            assert!(run.stderr.contains("--read-only"), "stderr: {}", run.stderr);
+            assert_eq!(
+                sb.trace(),
+                vec!["engine=av entry=stdin outcome=run/av.error"]
+            );
+        },
+    );
 }
 
 /// R-02: a host call longer than the lane's default wall (2 s) — `ping -n 4`

@@ -5,6 +5,37 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 use crate::pipeline::ExternalStream;
 
+/// A process that could not be started: the program, or the path to it, does
+/// not exist. The io error's text is kept as it was, so nothing visible
+/// changes; the type is what lets a caller tell this from a program that ran
+/// and failed (PLAN-084: on the `av` candidate only the former is a host
+/// failure).
+#[derive(Debug)]
+pub struct ProgramNotFound(pub std::io::Error);
+
+impl std::fmt::Display for ProgramNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for ProgramNotFound {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+impl miette::Diagnostic for ProgramNotFound {}
+
+/// The diagnostic for a process that could not be started.
+pub fn not_started(error: std::io::Error) -> miette::Report {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        miette::Report::new(ProgramNotFound(error))
+    } else {
+        miette::IntoDiagnostic::into_diagnostic(Err::<(), _>(error)).expect_err("an error")
+    }
+}
+
 /// Plan 074 E2: execute a single external command with stdout AND stderr
 /// piped, streaming each output line to `tx` as it arrives (arrival-order
 /// interleaving of both streams, like terminal inheritance looks). The
@@ -226,7 +257,7 @@ pub fn spawn_external_chained(
         .stderr(Stdio::inherit());
 
     restore_sigint_in_child(&mut cmd);
-    let child = cmd.spawn().into_diagnostic()?;
+    let child = cmd.spawn().map_err(not_started)?;
     Ok(ExternalStream::new(child))
 }
 
@@ -269,7 +300,7 @@ pub fn spawn_external_background(input: &str, current_dir: &Path) -> Result<Chil
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         restore_sigint_in_child(&mut cmd);
-        if let Ok(child) = cmd.spawn().into_diagnostic() {
+        if let Ok(child) = cmd.spawn().map_err(not_started) {
             return Ok(child);
         }
     }
@@ -293,7 +324,7 @@ pub fn spawn_external_background(input: &str, current_dir: &Path) -> Result<Chil
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
             restore_sigint_in_child(&mut cmd);
-            if let Ok(child) = cmd.spawn().into_diagnostic() {
+            if let Ok(child) = cmd.spawn().map_err(not_started) {
                 return Ok(child);
             }
         }
@@ -311,7 +342,7 @@ fn try_spawn_background(cmd_name: &str, args: &[String], current_dir: &Path) -> 
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
     restore_sigint_in_child(&mut cmd);
-    cmd.spawn().into_diagnostic()
+    cmd.spawn().map_err(not_started)
 }
 
 /// Internal: shared implementation for both spawn variants.
@@ -375,7 +406,7 @@ fn try_spawn_command_impl(
     }
 
     restore_sigint_in_child(&mut cmd);
-    let child = cmd.spawn().into_diagnostic()?;
+    let child = cmd.spawn().map_err(not_started)?;
 
     match stdin_data {
         Some(data) => Ok(ExternalStream::new_with_stdin(child, data.to_string())),
@@ -411,7 +442,7 @@ fn try_spawn_powershell_impl(
     }
 
     restore_sigint_in_child(&mut cmd);
-    let child = cmd.spawn().into_diagnostic()?;
+    let child = cmd.spawn().map_err(not_started)?;
 
     match stdin_data {
         Some(data) => Ok(ExternalStream::new_with_stdin(child, data.to_string())),
@@ -449,7 +480,7 @@ fn try_spawn_with_shell_impl(
     }
 
     restore_sigint_in_child(&mut cmd);
-    let child = cmd.spawn().into_diagnostic()?;
+    let child = cmd.spawn().map_err(not_started)?;
 
     match stdin_data {
         Some(data) => Ok(ExternalStream::new_with_stdin(child, data.to_string())),
@@ -477,7 +508,7 @@ fn try_execute_command(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         restore_sigint_in_child(&mut cmd);
-        let output = cmd.output().into_diagnostic()?;
+        let output = cmd.output().map_err(not_started)?;
 
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -495,7 +526,7 @@ fn try_execute_command(
         let mut cmd = Command::new(cmd_name);
         cmd.args(args).current_dir(current_dir);
         restore_sigint_in_child(&mut cmd);
-        let status = cmd.status().into_diagnostic()?;
+        let status = cmd.status().map_err(not_started)?;
 
         if status.success() {
             Ok(None) // Output already went to terminal
@@ -535,7 +566,7 @@ fn try_execute_with_shell(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         restore_sigint_in_child(&mut cmd);
-        let output = cmd.output().into_diagnostic()?;
+        let output = cmd.output().map_err(not_started)?;
 
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -555,7 +586,7 @@ fn try_execute_with_shell(
             .arg(&shell_cmd)
             .current_dir(current_dir);
         restore_sigint_in_child(&mut cmd);
-        let status = cmd.status().into_diagnostic()?;
+        let status = cmd.status().map_err(not_started)?;
 
         if status.success() {
             Ok(None)
@@ -595,7 +626,7 @@ fn try_execute_powershell(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         restore_sigint_in_child(&mut cmd);
-        let output = cmd.output().into_diagnostic()?;
+        let output = cmd.output().map_err(not_started)?;
 
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -614,7 +645,7 @@ fn try_execute_powershell(
         cmd.args(["-NoProfile", "-Command", &ps_cmd])
             .current_dir(current_dir);
         restore_sigint_in_child(&mut cmd);
-        let status = cmd.status().into_diagnostic()?;
+        let status = cmd.status().map_err(not_started)?;
 
         if status.success() {
             Ok(None)

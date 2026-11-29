@@ -116,6 +116,12 @@ impl std::fmt::Display for DeniedReason {
 
 impl std::error::Error for DeniedReason {}
 
+// PLAN-084 R-30: as a diagnostic, a denial keeps its type in a `miette::Report`
+// (`Report::new`), so a caller can tell a refusal from a command that ran and
+// failed by downcasting rather than by the message's text. The rendering is
+// unchanged: no code, no labels, the same `Display`.
+impl miette::Diagnostic for DeniedReason {}
+
 /// Build a structured denial report (PLAN-081 R3).
 fn denied(rule_id: &'static str, path: Option<PathBuf>, message: String) -> miette::Report {
     miette::miette!(DeniedReason {

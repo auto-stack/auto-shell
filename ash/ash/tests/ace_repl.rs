@@ -383,6 +383,95 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
     );
 }
 
+/// R-32: the lane accepts a declaration whose body opens on a later line —
+/// a brace on the next line, a comment in between — and the carried source
+/// is the whole declaration, so a later submission still has the function.
+/// The session carries a binding while it happens: that is the shape that
+/// failed before the repair (a carried binding made the submission fail at
+/// once; an empty session ran it and then failed every later one).
+#[test]
+fn a_declaration_body_on_the_next_line_runs_and_is_carried() {
+    timed(
+        "a_declaration_body_on_the_next_line_runs_and_is_carried",
+        || {
+            let scratch = Scratch::new("nl32");
+            let child = candidate(&scratch);
+            let before = scratch.trace().len();
+
+            // A binding the session carries into the next submission. It
+            // prints nothing, so the dispatch record is the oracle.
+            child.submit("var keep = 7");
+            assert!(
+                child.wait_until(|_| scratch.trace().len() == before + 1),
+                "the binding submission dispatched:\n{}",
+                child.screen()
+            );
+
+            child.submit(concat!(
+                "fn nl() int\n",
+                "{\n",
+                "    return 5\n",
+                "}\n",
+                "print(\"nl-\" + nl().to_str())",
+            ));
+            assert!(
+                child.wait_for("nl-5"),
+                "a body on the next line runs:\n{}",
+                child.screen()
+            );
+
+            // The carried source is the whole declaration: the function is
+            // still there next time, and so is the binding.
+            child.submit("print(\"both-\" + (nl() + keep).to_str())");
+            assert!(
+                child.wait_for("both-12"),
+                "the declaration was carried intact:\n{}",
+                child.screen()
+            );
+
+            // A record type whose body opens on the next line.
+            child.submit(concat!(
+                "type Note\n",
+                "{ id int }\n",
+                "var n = Note { id: 3 }\n",
+                "print(\"nt-\" + n.id.to_str())",
+            ));
+            assert!(
+                child.wait_for("nt-3"),
+                "a type with its body on the next line:\n{}",
+                child.screen()
+            );
+
+            // A comment between the header and the brace.
+            child.submit(concat!(
+                "fn cm() int\n",
+                "// body follows\n",
+                "{\n",
+                "    return 8\n",
+                "}\n",
+                "print(\"cm-\" + cm().to_str())",
+            ));
+            assert!(
+                child.wait_for("cm-8"),
+                "a comment before the brace:\n{}",
+                child.screen()
+            );
+            assert!(
+                child.wait_for_prompt(),
+                "no prompt after the last run:\n{}",
+                child.screen()
+            );
+
+            let trace = scratch.trace();
+            assert_eq!(trace.len(), before + 5, "{trace:?}");
+            for line in &trace[before..] {
+                assert_eq!(line, "engine=av entry=repl outcome=ok", "{trace:?}");
+            }
+            child.close();
+        },
+    );
+}
+
 /// V-04: Ctrl+C during a run that started a foreground child process. The
 /// child exits and is reaped, nothing after the cancelled call runs (in the
 /// script or after the shell closed), the prompt returns and the next
