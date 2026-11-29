@@ -1297,6 +1297,35 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 "the expanded redirect did not write"
             );
 
+            // R-66 again: the expansion adds a *second* redirect to a command
+            // whose first one this shell would open itself; every target the
+            // platform can open is scanned for.
+            let second = ash(
+                &sb,
+                &[
+                    "--sandbox",
+                    sb.cwd.to_str().expect("utf-8 cwd"),
+                    "--script-engine",
+                    "av",
+                    "-s",
+                ],
+                Some(
+                    "export(\"P084\", \"> ../p084_second.txt\")\n\
+                     system(\"cmd /c echo hi > inside_zz.txt %P084%\")\n\
+                     print(\"after-\" + \"s\")\n",
+                ),
+            );
+            assert_eq!(second.code, 1, "stderr: {}", second.stderr);
+            assert!(
+                second.stderr.contains("shell.denied"),
+                "stderr: {}",
+                second.stderr
+            );
+            assert!(
+                !sb._root.join("p084_second.txt").exists(),
+                "the second redirect did not write"
+            );
+
             // R-67: under --read-only a compound line whose only redirect is a
             // read is left alone (the policy covers no read).
             let read = ash(

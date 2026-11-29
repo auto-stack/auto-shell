@@ -314,6 +314,79 @@ fn is_windows_device(path: &str) -> bool {
         && bytes[3] != b'0'
 }
 
+/// PLAN-084 R-65/R-66: every redirect target in a command line, in order, with
+/// whether it is opened for writing. This is the platform's view: it catches a
+/// second redirect `parse_redirect` drops, a redirect a `%VAR%` substitution
+/// introduced, and a numbered fd. Quotes are honoured, `>&`/`<&` fd
+/// duplication has no path, `>>` and `>>>` are writes.
+fn redirect_targets(text: &str) -> Vec<(String, bool)> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(q) if byte == b'\\' && q == b'"' => i += 2,
+            Some(q) => {
+                if byte == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if byte == b'"' || byte == b'\'' {
+                    quote = Some(byte);
+                    i += 1;
+                } else if byte == b'>' || byte == b'<' {
+                    let writes = byte == b'>';
+                    let mut j = i + 1;
+                    // `>&2` / `<&0`: fd duplication, no path.
+                    if bytes.get(j) == Some(&b'&') {
+                        i = j + 1;
+                        continue;
+                    }
+                    // `>>` / `>>>` append.
+                    while bytes.get(j) == Some(&b'>') {
+                        j += 1;
+                    }
+                    while bytes.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
+                        j += 1;
+                    }
+                    let mut target: Vec<u8> = Vec::new();
+                    if let Some(&q) = bytes.get(j).filter(|c| **c == b'"' || **c == b'\'') {
+                        j += 1;
+                        while let Some(&c) = bytes.get(j) {
+                            j += 1;
+                            if c == q {
+                                break;
+                            }
+                            target.push(c);
+                        }
+                    } else {
+                        while let Some(&c) = bytes.get(j) {
+                            if c.is_ascii_whitespace()
+                                || matches!(c, b'&' | b'|' | b';' | b'>' | b'<')
+                            {
+                                break;
+                            }
+                            target.push(c);
+                            j += 1;
+                        }
+                    }
+                    if !target.is_empty() {
+                        out.push((String::from_utf8_lossy(&target).into_owned(), writes));
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// PLAN-084 R-59/R-60: whether a command text carries a separator the
 /// platform shell applies itself — `|`, `||`, `&&`, or a bare `&`. Quoted
 /// text is skipped, and the fd-duplication forms `>&` and `<&` are not
@@ -1101,11 +1174,11 @@ impl Shell {
         let is_external = self.classify_is_external(cmd_name);
 
         // PLAN-084 R-66: an external command's redirect may come from the
-        // platform's own expansion (`%VAR%` substituted into `> f`) rather
-        // than from a token ash sees; the platform opens that file, so a line
-        // without a visible redirect is checked the way a stage's is. A
-        // visible one is opened by this shell and checked at its open.
-        if is_external && redirect.is_none() {
+        // platform's own expansion (`%VAR%` substituted into `> f`) or be a
+        // second one this shell's parser drops; the platform opens those, so
+        // every target on the line is checked here too. The one this shell
+        // opens is checked again at its open (idempotent).
+        if is_external {
             self.check_redirect_targets(input)?;
         }
 
@@ -1641,23 +1714,22 @@ impl Shell {
                 ),
             ));
         }
-        let (_, redirect) = parse_redirect(line);
-        let Some(redirect) = redirect else {
+        // PLAN-084 R-66: `parse_redirect` models one redirect per command, and
+        // a substitution can add another (`> inside %V%` with `%V%` = `> out`).
+        // Every target the platform will open is scanned for — the order and
+        // the spelling are the platform's, so they are read off the line.
+        let targets = redirect_targets(line);
+        if targets.is_empty() {
             return Ok(());
-        };
-        // PLAN-084 R-59/R-60: one `parse_redirect` covers one command. A line
-        // with a command separator (`&&`, `||`, `|`, a bare `&`) holds more
-        // than one command — each may carry its own redirect, and a `cd`
-        // before a redirect changes the directory the platform resolves it
-        // against. ash does not replay the platform's separators and `cd`, so
-        // while a path restriction covers this redirect such a line is
-        // refused whole. A read-only `--read-only` policy covers no read
+        }
+        // PLAN-084 R-59/R-60: a line with a command separator (`&&`, `||`,
+        // `|`, a bare `&`) holds more than one command — each may carry its
+        // own redirect, and a `cd` before a redirect changes the directory the
+        // platform resolves it against. ash does not replay the platform's
+        // separators and `cd`, so while a path restriction covers this
+        // redirect such a line is refused whole. `--read-only` covers no read
         // (PLAN-084 R-67): a line whose only redirect reads is left alone.
-        let writes = redirect.stdout.is_some()
-            || matches!(
-                redirect.stderr,
-                Some(StderrRedirect::File(_)) | Some(StderrRedirect::Append(_))
-            );
+        let writes = targets.iter().any(|(_, writes)| *writes);
         let covers_reads =
             self.policy.sandbox_dir.is_some() || !self.policy.writable_roots.is_empty();
         if (writes || covers_reads) && has_compound_operator(line) {
@@ -1671,17 +1743,8 @@ impl Shell {
                 ),
             ));
         }
-        if let Some(ref path) = redirect.stdin {
-            self.check_platform_target(path, false)?;
-        }
-        if let Some(ref path) = redirect.stdout {
-            self.check_platform_target(path, true)?;
-        }
-        match &redirect.stderr {
-            Some(StderrRedirect::File(path)) | Some(StderrRedirect::Append(path)) => {
-                self.check_platform_target(path, true)?;
-            }
-            _ => {}
+        for (path, writes) in &targets {
+            self.check_platform_target(path, *writes)?;
         }
         Ok(())
     }
