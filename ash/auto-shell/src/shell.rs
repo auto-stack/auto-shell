@@ -314,181 +314,24 @@ fn is_windows_device(path: &str) -> bool {
         && bytes[3] != b'0'
 }
 
-/// PLAN-084 R-69: cmd's quoting, which is what a platform-opened line is read
-/// with — only `"` quotes, single quotes are ordinary characters, and a
-/// backslash is not an escape (so `"a\" > f` closes the quote and redirects);
-/// `^` escapes the next character.
-fn scanner_quote_step(bytes: &[u8], quote: &mut Option<u8>, i: &mut usize) -> bool {
-    match *quote {
-        Some(q) => {
-            if bytes[*i] == q {
-                *quote = None;
-            }
-            *i += 1;
-        }
-        None => {
-            if bytes[*i] == b'"' {
-                *quote = Some(b'"');
-                *i += 1;
-            } else if bytes[*i] == b'^' {
-                *i += 2;
-            } else {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// PLAN-084 R-65/R-66: every redirect target in a command line, in order, with
-/// whether it is opened for writing. This is the platform's view: it catches a
-/// second redirect `parse_redirect` drops, a redirect a `%VAR%` substitution
-/// introduced, and a numbered fd. Quoting follows cmd (`"` only, `^` escapes),
-/// `>&`/`<&` fd duplication has no path, `>>` and `>>>` are writes.
-fn redirect_targets(text: &str) -> Vec<(String, bool)> {
-    let bytes = text.as_bytes();
-    let mut out: Vec<(String, bool)> = Vec::new();
-    let mut quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if scanner_quote_step(bytes, &mut quote, &mut i) {
+/// PLAN-084 R-78/R-79: whether a line, parsed by the platform shell, carries
+/// file syntax — a redirect, or a character the platform expands or escapes to
+/// make one. `>&` and `<&` (fd duplication) are not redirects. A read redirect
+/// (`<`) only matters when the policy restricts reads too; a write redirect and
+/// every expansion/escape character matter under any path restriction.
+fn has_platform_file_syntax(text: &str, covers_reads: bool) -> bool {
+    let mut rest = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if matches!(c, '>' | '<') && chars.peek() == Some(&'&') {
+            chars.next();
             continue;
         }
-        let byte = bytes[i];
-        if byte != b'>' && byte != b'<' {
-            i += 1;
-            continue;
-        }
-        let writes = byte == b'>';
-        let mut j = i + 1;
-        // `>&2` / `<&0`: fd duplication, no path.
-        if bytes.get(j) == Some(&b'&') {
-            i = j + 1;
-            continue;
-        }
-        // `>>` / `>>>` append.
-        while bytes.get(j) == Some(&b'>') {
-            j += 1;
-        }
-        while bytes.get(j).is_some_and(|c| c.is_ascii_whitespace()) {
-            j += 1;
-        }
-        let mut target: Vec<u8> = Vec::new();
-        if bytes.get(j) == Some(&b'"') {
-            j += 1;
-            while let Some(&c) = bytes.get(j) {
-                j += 1;
-                if c == b'"' {
-                    break;
-                }
-                target.push(c);
-            }
-        } else {
-            // PLAN-084 R-76: cmd strips `^` from an unquoted target and takes
-            // the next character literally (`> ^..\f` is `..\f`), so the
-            // caret is dropped here too — the target is what cmd will open.
-            while let Some(&c) = bytes.get(j) {
-                if c.is_ascii_whitespace() || matches!(c, b'&' | b'|' | b';' | b'>' | b'<') {
-                    break;
-                }
-                if c == b'^' {
-                    j += 1;
-                    if let Some(&next) = bytes.get(j) {
-                        target.push(next);
-                        j += 1;
-                    }
-                    continue;
-                }
-                target.push(c);
-                j += 1;
-            }
-        }
-        if !target.is_empty() {
-            out.push((String::from_utf8_lossy(&target).into_owned(), writes));
-        }
-        i = j;
+        rest.push(c);
     }
-    out
-}
-
-/// PLAN-084 R-59/R-60: whether a command text carries a separator the
-/// platform shell applies itself — `|`, `||`, `&&`, or a bare `&`. Quoting
-/// follows cmd (see [`scanner_quote_step`]), and the fd-duplication forms
-/// `>&` and `<&` are not separators.
-fn has_compound_operator(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if scanner_quote_step(bytes, &mut quote, &mut i) {
-            continue;
-        }
-        let byte = bytes[i];
-        if byte == b'|' {
-            return true;
-        }
-        if byte == b'&' {
-            let prev = text[..i].trim_end().as_bytes().last().copied();
-            if !matches!(prev, Some(b'>') | Some(b'<')) && bytes.get(i + 1) != Some(&b'>') {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// PLAN-084 R-70: whether a percent pair uses cmd's parameter substitution
-/// (`%VAR:old=new%`, `%VAR:~n,m%`). ash does not model those, so a line that
-/// carries one is refused under a path restriction rather than checked wrong.
-fn has_parameter_substitution(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if let Some(len) = text[i + 1..].find('%') {
-                if text[i + 1..i + 1 + len].contains(':') {
-                    return true;
-                }
-                i += len + 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// cmd's `%VAR%` substitution, as far as the redirect check needs it: `%CD%`
-/// is `cwd`, any other name comes from the child environment (which `export`
-/// writes), and an undefined name stays literal — cmd's own rule. `%%` and an
-/// unpaired `%` are left alone. Non-ASCII bytes pass through unchanged.
-fn expand_percent(text: &str, cwd: &std::path::Path) -> String {
-    let bytes = text.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if let Some(len) = text[i + 1..].find('%') {
-                let name = &text[i + 1..i + 1 + len];
-                let value = if name.is_empty() {
-                    None
-                } else if name.eq_ignore_ascii_case("CD") {
-                    Some(cwd.display().to_string())
-                } else {
-                    std::env::var(name).ok()
-                };
-                if let Some(value) = value {
-                    out.extend_from_slice(value.as_bytes());
-                    i += len + 2;
-                    continue;
-                }
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    rest.contains('>')
+        || (covers_reads && rest.contains('<'))
+        || rest.contains(['%', '$', '`', '!', '^'])
 }
 
 /// Plan 009 (MS2-B): Canonicalize a path, resolving symlinks. If the path
@@ -1167,13 +1010,13 @@ impl Shell {
         // --no-exec / --no-network depend on that classification.
         let is_external = self.classify_is_external(cmd_name);
 
-        // PLAN-084 R-66: an external command's redirect may come from the
-        // platform's own expansion (`%VAR%` substituted into `> f`) or be a
-        // second one this shell's parser drops; the platform opens those, so
-        // every target on the line is checked here too. The one this shell
-        // opens is checked again at its open (idempotent).
+        // PLAN-084 R-78/R-79: an external command's text is parsed again by the
+        // platform (quotes stripped, `^` and `%` handled), so what remains
+        // after the redirects this shell opens is checked as the platform will
+        // see it — a redirect or an expansion there is refused under a path
+        // restriction. The redirect this shell opens is checked at its open.
         if is_external {
-            self.check_redirect_targets(input)?;
+            self.check_redirect_targets(&clean_input)?;
         }
 
         let args_vec: Vec<String> = args.to_vec();
@@ -1675,71 +1518,35 @@ impl Shell {
         self.last_command_missing
     }
 
-    /// PLAN-084 R-44: apply the path policy to a redirect the shell does not
-    /// take over itself — a pipeline stage's, which the platform shell opens
-    /// (the stage's text is passed through unchanged). The targets are only
-    /// resolved, not opened; the same `denied_path` report a redirect the
-    /// shell opens produces comes back as a refusal.
+    /// PLAN-084 R-78/R-79: the path policy for a line the *platform* shell
+    /// parses — a pipeline stage, a `shell_query` line, a background line, or
+    /// the remainder of an external single command after the redirects this
+    /// shell opens are stripped.
+    ///
+    /// The platform does not parse the text ash reads: it drops quotes, `^`
+    /// and percent pairs first, so a name ash resolves can be a different name
+    /// where the platform opens it (twelve review rounds found one such
+    /// divergence each). The check is therefore structural rather than
+    /// faithful: while a path restriction covers what a line could do, a line
+    /// carrying a redirect (`>`, `<`; `>&`/`<&` fd duplication excluded) or an
+    /// expansion/escape character (`%`, `$`, backtick, `!`, `^`) is refused
+    /// whole (`rule=platform-line`). With no restriction the platform's own
+    /// behaviour is unchanged.
     fn check_redirect_targets(&self, command: &str) -> Result<()> {
-        // PLAN-084 R-66: cmd substitutes `%VAR%`/`%CD%` before it runs, and
-        // the substitution can introduce a redirect or a separator. While a
-        // path restriction is in force the line is checked as it will run:
-        // percent pairs are expanded from the child environment (`export`
-        // writes there) and `%CD%` from this shell's directory; an undefined
-        // name stays literal, as cmd leaves it.
-        let expanded;
-        let line = if self.path_policy_active() {
-            expanded = expand_percent(command, &self.current_dir);
-            expanded.as_str()
-        } else {
-            command
-        };
-        // PLAN-084 R-65/R-66: every target the platform will open is scanned
-        // for — a numbered fd, a second redirect `parse_redirect` drops, a
-        // redirect a substitution introduced. The order and spelling are the
-        // platform's, so they are read off the line.
-        // PLAN-084 R-70: cmd's parameter substitution (`%VAR:old=new%`,
-        // `%VAR:~n,m%`) is not modelled; a line carrying one is refused whole
-        // under a path restriction (fail closed), like a substitution ash
-        // cannot reproduce.
-        if self.path_policy_active() && has_parameter_substitution(line) {
-            return Err(denied_path(
-                "expansion",
-                None,
-                format!(
-                    "security: command line '{}' uses cmd's parameter substitution \
-                     (%VAR:…%), which ash does not model; refused under the path policy",
-                    command.trim()
-                ),
-            ));
-        }
-        let targets = redirect_targets(line);
-        if targets.is_empty() {
+        if !self.path_policy_active() {
             return Ok(());
         }
-        // PLAN-084 R-59/R-60: a line with a command separator (`&&`, `||`,
-        // `|`, a bare `&`) holds more than one command — each may carry its
-        // own redirect, and a `cd` before a redirect changes the directory the
-        // platform resolves it against. ash does not replay the platform's
-        // separators and `cd`, so while a path restriction covers this
-        // redirect such a line is refused whole. `--read-only` covers no read
-        // (PLAN-084 R-67): a line whose only redirect reads is left alone.
-        let writes = targets.iter().any(|(_, writes)| *writes);
         let covers_reads =
             self.policy.sandbox_dir.is_some() || !self.policy.writable_roots.is_empty();
-        if self.path_policy_active() && (writes || covers_reads) && has_compound_operator(line) {
+        if has_platform_file_syntax(command, covers_reads) {
             return Err(denied_path(
-                "compound",
+                "platform-line",
                 None,
                 format!(
-                    "security: redirect in a compound command line '{}' cannot be \
-                     resolved by ash; refused under the path policy",
+                    "security: the platform shell would open a file on the line '{}' (a redirect or an expansion it parses, which ash does not take over here); refused under the path policy",
                     command.trim()
                 ),
             ));
-        }
-        for (path, writes) in &targets {
-            self.check_platform_target(path, *writes)?;
         }
         Ok(())
     }
@@ -1750,40 +1557,6 @@ impl Shell {
         self.policy.read_only
             || self.policy.sandbox_dir.is_some()
             || !self.policy.writable_roots.is_empty()
-    }
-
-    /// PLAN-084 R-54: a target the *platform* shell opens is expanded by it
-    /// first — cmd reads `%VAR%` and `%CD%`, PowerShell reads `$env:…`,
-    /// `$(…)` and backticks — so a token ash resolves as a literal path can
-    /// end up somewhere else. As ash cannot reproduce those expansions, a
-    /// target containing one of their sigils is refused while a path
-    /// restriction covers it (fail closed); with none the platform's own
-    /// behaviour is unchanged. `--read-only` restricts writes only, so a read
-    /// target escapes the rule (the honest consequence: under a restriction a
-    /// legitimate name carrying one of these characters is refused too).
-    fn check_platform_target(&self, path: &str, for_write: bool) -> Result<()> {
-        // A device is not a file: no policy, no expansion (PLAN-084 R-62).
-        if cfg!(windows) && is_windows_device(path) {
-            return Ok(());
-        }
-        let restricted = if for_write {
-            self.path_policy_active()
-        } else {
-            self.policy.sandbox_dir.is_some() || !self.policy.writable_roots.is_empty()
-        };
-        if restricted && path.contains(['%', '$', '`', '!']) {
-            return Err(denied_path(
-                "expansion",
-                Some(PathBuf::from(path)),
-                format!(
-                    "security: redirect target '{}' contains a character the \
-                     platform shell may expand (%, $, ` or !); refused under the \
-                     path policy",
-                    path
-                ),
-            ));
-        }
-        self.resolve_path(path, for_write).map(|_| ())
     }
 
     /// PLAN-084: [`Self::execute_query`] with the denial surfacing of

@@ -1227,14 +1227,15 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 "the cd line did not write"
             );
 
-            // `2>&1` is fd duplication, not a separator: a redirect with it on a
-            // *platform-opened* line (a query) is still one command and stays
-            // allowed (R-68: the single-command form never reaches the check).
+            // `2>&1` is fd duplication, not a redirect: it is allowed both on a
+            // platform-opened line (nothing to open) and as the remainder of a
+            // single command whose redirect this shell opens itself.
             let dup = ash(
                 &sb,
                 &["--read-only", "--script-engine", "av", "-s"],
                 Some(
-                    "var v = shell_query(\"cmd /c echo hi > NUL 2>&1\")\n\
+                    "var v = shell_query(\"cmd /c echo hi 2>&1\")\n\
+                     system(\"cmd /c echo hi > NUL 2>&1\")\n\
                      print(\"dup-\" + \"ok\")\n",
                 ),
             );
