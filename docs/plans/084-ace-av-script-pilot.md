@@ -4,7 +4,7 @@ status: executing
 feature_name: AutoShell AV 脚本接入试点
 author: [agent]
 created_at: 2026-11-28T08:15:23+08:00
-updated_at: 2026-11-29T16:55:00+08:00
+updated_at: 2026-11-29T17:15:00+08:00
 plan_revision: 1
 current_step: 5
 total_steps: 6
@@ -118,7 +118,7 @@ touched_goals: []
   - **2026-11-29 完成**（代码尖端 `8b68213`，其后只有文档提交）：全部用例在当前尖端重放——`ace_script` 14 例、`ace_repl` 3 例全绿，`-p ash` 175 例全绿，`-p auto-shell` 819 过 1 红（既有的 `test_auto_expression_execution`）；五个受控变异各让恰好一条对应用例变红；验证命令、平台、两仓提交身份与 PLAN-984/SHELL 的逐项证据见 §8.12 与 §8.9。兑现 AC-04。
 - [ ] T-05 独立复审
   - owner_stage: review。基于冻结提交重放 V-01～05，核对 AC-01～04、受影响入口及 SD-01。兑现 AC-05。
-  - 第一轮（对 `fcf1929`）、第二轮（对 `2ab59de`）、第三轮（对 `20ea977`）、第四轮（对 `c8eac30`）、第五轮（对 `18ae499`）、第六轮（对 `03939e4`）、第七轮（对 `da5d5d7`）与第八轮（对 `acf8b52`）都是 `needs_fix`，发现与返修见 §8.13～§8.20 与 §9；第九轮待跑：对返修 8（`6e3bd70` 代码、`ae2a72d` 规范）之后的提交重放。
+  - 第一轮（对 `fcf1929`）、第二轮（对 `2ab59de`）、第三轮（对 `20ea977`）、第四轮（对 `c8eac30`）、第五轮（对 `18ae499`）、第六轮（对 `03939e4`）、第七轮（对 `da5d5d7`）、第八轮（对 `acf8b52`）与第九轮（对 `7a1e958`）都是 `needs_fix`，发现与返修见 §8.13～§8.21 与 §9；第十轮待跑：对返修 9（`04063b9` 代码、`258e3ac` 规范）之后的提交重放。
 - [ ] T-06 合入和归档
   - owner_stage: merge。核冻结结果与规范，归档时更新计划及关联文档内的相对链接，交付 PLAN-984/SHELL 引用。兑现 AC-06。
 
@@ -725,6 +725,32 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
 
 这一轮的教训：平台 Shell 打开的不是「一个目标」，是「一段程序」——同一行里的第二个重定向、`cd` 之后的重定向都落在别处。要么忠实重放平台的分隔与 `cd`（ash 做不到），要么整行 fail closed；这一轮选后者，并把它写成一条具名规则。凡是「ash 只看得懂一部分、平台看得懂全部」的输入，规范里都要说清楚哪些部分不在检查内。
 
+#### 8.21 T-05 第九轮复审与返修 9（2026-11-29，评审 `7a1e958`，返修 `04063b9`，规范 `258e3ac`）
+
+第九轮独立复审（报告 `plan-artifacts/plan-084/review-9/review-report.md`）：返修 8 对字面分隔符关闭了 R-59/R-60（四条通路×三种标志都拒；引号、`2>&1`、普通管道、无策略形态都没被误伤），R-61～R-64 的记录关闭，重放全绿（`ace_script` 21/21、`ace_repl` 5/5、`-p ash` 184/0、`-p auto-shell` 827/1 既有）。两条阻断，都是「检查解析的是字面行、平台解析的是别的东西」这一类：数字文件描述符的重定向（`0>`、`3>`…、`3>&1`）`parse_redirect` 不建模；cmd 会先替换 `%VAR%`，替换出来的重定向/分隔符在字面行里不存在，检查直接返回。两条备注：`--read-only` 下只有读重定向的复合行被误拒；`2>&1` 的对照腿在单条命令上，根本没进检查。处置如下。
+
+| 发现 | 级别 | 处置 |
+|---|---|---|
+| R-65 数字 fd 重定向（`0>`、`3>`…`9>`、`3>&1`）`parse_redirect` 看不见，平台照开：`--sandbox`/`--writable` 下写出根外，`--read-only` 下 `3> NUL` 也写出（pipeline、`shell_query`、后台与会话） | 阻断 | `has_unmodelled_fd`：平台打开的行里，`>`/`2>`/`2>&1` 之外的「数字紧跟 `>` 且在词边界」整行拒绝（`rule=fd-redirect`，路径限制生效时）。用例：`shell_query("cmd /c echo hi 3> ../p084_fd.txt")` 在 `--sandbox` 下被拒、不落盘 |
+| R-66 cmd 先替换 `%VAR%`：`export("P084", "> ../x")` 之后 `system("cmd /c echo hi %P084% &")` 在 `--sandbox`/`--writable`/`--read-only` 下写出根外，字面行里没有任何操作符，检查直接返回 | 阻断 | `expand_percent`：路径限制生效时先按 cmd 的规则替换（`%CD%` 是本 Shell 的目录，其余取自子进程环境——`export` 写在那里；未定义保持字面，`%%` 与落单的 `%` 不动），再对被替换后的行做重定向、复合与目标检查。没有可见重定向的**外部命令**（单条命令通路）也进这条检查——平台会打开替换出来的文件。用例：单条与后台两种形态在 `--sandbox` 下被拒、不落盘 |
+| R-67 `--read-only` 下只有读重定向的复合行被误拒（该策略不限制读） | 备注 | 复合规则只在「重定向会写」或「读也被限制」（`--sandbox`/`--writable`）时生效；`--read-only` 下 `cmd /c findstr a < NUL &` 照常运行。用例 |
+| R-68 `2>&1` 的对照腿是单条命令，根本不进 `has_compound_operator`，误处理也测不出来 | 备注 | 改成 `shell_query("cmd /c echo hi > NUL 2>&1")`（平台打开的行） |
+| PowerShell 回退会把命令文本里的 `$env:…`/`$(…)`/反引号展开（可能变成重定向），ash 不模拟 PowerShell 的解析 | 与 R-54 同类 | 写进规范的缺口列表与 §10 路由；本轮的 `expand_percent` 只模拟 cmd 的 `%` |
+
+返修 9 后在 `04063b9` 上重放（`plan-artifacts/plan-084/repair-9/*.log`；auto-lang 主线 `c646dbf6`）：
+
+| 范围 | 结果 | 用时 |
+|---|---|---|
+| `ace_script` | 21 例全绿（拒绝用例加 fd、`%VAR%` 单条与后台、`--read-only` 读复合行四组腿） | 3.3s |
+| `ace_repl` | 5 例全绿：对照 0.49s、R-32 腿 2.4s、会话拒绝腿 2.2s、V-03 9.1s、V-04 4.8s | 19.1s |
+| `-p ash`（`--no-fail-fast`） | 183 过、1 红（`tail_cmd` 的同一毫秒撞名） | 约 65s |
+| `-p auto-shell`（`--no-fail-fast`） | 827 过、1 红（既有的 `test_auto_expression_execution`） | 约 55s |
+| 单元 | 不变（`script_session` 19、`shell` 修复用例） | <0.1s |
+
+哈希（sha256 前 16 位，`04063b9`）：`ace_script.rs` `ac423ea31b594f7f`；`ace_repl.rs` `3fb30960d53b6501`（未变）；`console_driver.rs` `081162d1b27c6eea`（未变）；`script_session.rs` `a45ac68a4732d26b`（未变）；`script_engine_av.rs` `de0642ea736a78dd`（未变）；`signal.rs` `af3f628f72e48393`（未变）；`shell.rs` `56ba2a365280642a`；`repl.rs` `5c21f20f9d31f06c`（未变）；`main.rs` `49e6903277b8492f`（未变）；ash-core `external.rs` `8cb6c2a40ce10d26`（未变）；ash-core `security.rs` `0aa104425dd63ddb`（未变）。规范在 `258e3ac`。
+
+这一轮的教训：检查要看「平台将要执行的文本」，不是「用户写的文本」。cmd 的 `%` 替换是真能重放的一步（环境加 `%CD%`，未定义保持字面），做出来比拒绝所有 `%` 好——既关掉了注入，也没有误拒 `%` 字面量；而 PowerShell 的 `$`/反引号解析复现不了，就只能具名写进缺口。数字 fd 这类「解析器不认识的合法语法」也一样：不建模就整行 fail closed，且要把这条规则写进规范。
+
 ## 9. 复审记录
 
 - 2026-11-28，`stage: new | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | next: work/T-01`。已核对现有 CLI、旧桥、ACE 接面与上游分工。T-01～06、AC-01～06 待实施或验收。本记录是计划交接。
@@ -821,6 +847,11 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
   - 返修 8 没有改目标与验收；复合行在路径限制下整行 fail closed（`rule=compound`），`CONIN$`/`CONOUT$` 进设备名单，展开规则按读写适用范围收紧并写明代价。`-p ash` 184/0、`-p auto-shell` 827/1（既有）。
   - `rule=compound` 与 `rule=expansion` 都是规范里写明的 fail-closed 规则，不是实现细节；它们的代价（限制生效时拒绝更多）写在同一条规范里。
 
+- 2026-11-29，`stage: review | plan_id: PLAN-084 | plan_revision: 1 | reviewed_commit: 7a1e958 | outcome: needs_fix | next: work/T-03（返修 9）`。第九轮独立复审（报告 `plan-artifacts/plan-084/review-9/review-report.md`）：返修 8 对字面分隔符关闭 R-59/R-60；两条阻断（数字 fd 重定向不被建模；cmd 的 `%VAR%` 替换能造出字面行里不存在的重定向）、两条备注，处置见 §8.21。
+- 2026-11-29，`stage: work | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | worktree_path: D:/autostack/auto-shell/.worktrees/plan-084-dev | branch: plan-084-dev | base_commit: 46bf489 | code_commit: 04063b9（返修 9）| spec_commit: 258e3ac | dependency_revisions: auto-lang master c646dbf6 | task_ids: T-01～T-04 完成；T-05 返修 9 完成 | evidence: §8.21 | next: review/T-05（第十轮）`。
+  - 返修 9 没有改目标与验收；检查改在「平台将要执行的文本」上（cmd 的 `%VAR%` 替换被忠实重放，数字 fd 与 PowerShell 的 `$` 分别按规则/缺口处理）。`-p ash` 183/1（`tail_cmd`）、`-p auto-shell` 827/1（既有）。
+  - `rule=fd-redirect` 是规范里写明的 fail-closed 规则；PowerShell 的 `$`/反引号展开作为既有缺口写进规范与 §10。
+
 ## 10. 待澄清事项
 
 - 首轮批处理和交互是否能经现有公开接口共享脚本生命周期，以及交互文本/记录状态能否与 Shell 回调、子进程取消组合。由 T-01 提交实际入口、复现和结论。若需要更改 auto-lang 公共接口，明确具名变更与 owner 后交接，保留本试点相应验收条件。
@@ -850,5 +881,5 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
 - **[需路由，非本计划范围]** 提示符处收到控制台的 Ctrl+C 事件会结束 Shell（两个引擎都是，`ctrl_handler` 在没有运行在途时返回 0；基线如此；第一轮复审 R-15 用探针复现，退出码 `0xC000013A`）。本计划的「Shell 存活」只对在途的 `av` 运行成立。建议路由给 REPL 信号处理的属主。
 - **[需路由，非本计划范围]** `ai::suggest` 的两条单元用例共用进程级 `PENDING`（`suggest.rs:22`，`take_pending_drains_so_not_shown_twice` 与 `take_pending_is_none_when_empty` 在并行线程上填充并取走它）：第三轮复审在整轮 `-p auto-shell` 里见到一次翻红，单独跑 10 次全绿。`ai/` 本计划未碰。建议路由给它的属主（每条用例持有自己的表，或加锁）。
 - **[需路由，非本计划范围]** 默认引擎 `ash -s` 在两种脚本上挂住：字符串里有非法转义（2026-11-29，第三轮复审 R-36：`system(".\hello.bat")` 无输出，`timeout` 下两次都是 124），以及 `system()` 里再进一次脚本引擎（第四轮复审 R-41 的 `system(".\note.txt")` 与第五轮复审 R-47 的 `system("source lib.ash")`：都无输出，120 秒后被结束）。候选上两者都有结局：前者是 `text.invalid-escape` 诊断，后者是嵌套派发被拒（`denied host.reentry`，§6）。默认引擎的那条路径本计划未改。建议路由给默认引擎脚本入口的属主。
-- **[需路由，非本计划范围]** 路径策略只覆盖 Shell 自己解析的路径：`ls ..`/`find ..`/`du ..` 在 `--sandbox` 下仍遍历沙箱外，`tee` 在 `--sandbox` 下写到沙箱外（只有 `--read-only` 按命令名拦它），`try_source_script_path` 读 `..\` 前缀脚本不经过 `resolve_path`，实参里被引号包住的 `>`（`findstr "x>y"` 去引号后交给平台 Shell）会被它当成重定向，进程替换 `<(...)` 的临时文件写在系统临时目录、不经过路径检查，程序按自身逻辑写文件（`powershell -Command Set-Content`、`cmd /c copy`）也不检查——策略按命令名拦，不审计程序内部的文件操作（2026-11-29，第五轮复审 R-46、第六轮复审 R-50、第七轮复审 R-58、第八轮复审 R-64）。这些都不是本计划新增的，SD-02 已把范围写准（§6 的拒绝条目）。建议路由给策略（PLAN-081）、相应文件命令与 `parse_command`/平台回退的属主。
+- **[需路由，非本计划范围]** 路径策略只覆盖 Shell 自己解析的路径：`ls ..`/`find ..`/`du ..` 在 `--sandbox` 下仍遍历沙箱外，`tee` 在 `--sandbox` 下写到沙箱外（只有 `--read-only` 按命令名拦它），`try_source_script_path` 读 `..\` 前缀脚本不经过 `resolve_path`，实参里被引号包住的 `>`（`findstr "x>y"` 去引号后交给平台 Shell）会被它当成重定向，进程替换 `<(...)` 的临时文件写在系统临时目录、不经过路径检查，程序按自身逻辑写文件（`powershell -Command Set-Content`、`cmd /c copy`）也不检查——策略按命令名拦，不审计程序内部的文件操作；PowerShell 回退会把命令文本里的 `$env:…`/`$(…)`/反引号展开（可能变成重定向），ash 不模拟 PowerShell 的解析（2026-11-29，第五轮复审 R-46、第六轮复审 R-50、第七轮复审 R-58、第八轮复审 R-64、第九轮复审在规范里加入的 PowerShell 缺口）。这些都不是本计划新增的，SD-02 已把范围写准（§6 的拒绝条目）。建议路由给策略（PLAN-081）、相应文件命令与 `parse_command`/平台回退的属主。
 - **[需路由，非本计划范围]** `ash -c '.\some.exe'` 把该文件当脚本读并报「stream did not contain valid UTF-8」（两个引擎都是，退出 1；第三轮复审 R-37）。这是 `try_source_script_path` 对 `.\` 前缀的既有处理，与本计划的选路无关。建议路由给脚本入口的属主。
