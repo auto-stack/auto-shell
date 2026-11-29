@@ -111,10 +111,12 @@ fn the_default_engine_runs_an_editor_submission() {
 }
 
 /// V-03: a session on the candidate carries text, host records, the other
-/// scalars, functions and type declarations from one submission to the next.
-/// A failed submission, a binding the session cannot carry and an `exit`
-/// leave the session as it was, and a new session (a second `ash`) reads
-/// none of it.
+/// scalars, functions and type declarations from one submission to the next;
+/// a later submission may declare types of its own (`fn` before them and
+/// `pub` included). A failed submission, a binding the session cannot carry
+/// and an `exit` leave the session as it was; a construct left open is
+/// diagnosed on the submission's own last line; and a new session (a second
+/// `ash`) reads none of it.
 #[test]
 fn v03_the_candidate_session_carries_bindings_across_submissions() {
     timed(
@@ -186,6 +188,50 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
                 "a carried type redeclared:\n{}",
                 child.screen()
             );
+            child.submit(concat!(
+                "fn mk() int {\n    return 3\n}\n",
+                "type Tag { id int }\n",
+                "var t = Tag { id: mk() }\n",
+                "print(\"t-\" + t.id.to_str())",
+            ));
+            assert!(
+                child.wait_for("t-3"),
+                "a `fn` and then a `type` lead the submission:\n{}",
+                child.screen()
+            );
+            child.submit(concat!(
+                "pub type Pub { id int }\n",
+                "var p = Pub { id: 4 }\n",
+                "print(\"p-\" + p.id.to_str())",
+            ));
+            assert!(
+                child.wait_for("p-4"),
+                "a `pub type` leads the submission:\n{}",
+                child.screen()
+            );
+
+            // A construct left open swallows the session's save trailer; the
+            // diagnostic still names the submission's last line.
+            for (submission, code) in [
+                ("var x = (1", "source.syntax"),
+                ("var t = \"abc", "source.lex"),
+            ] {
+                let errors = diagnostic_count(&child.screen());
+                child.submit(submission);
+                assert!(
+                    child.wait_until(|screen| diagnostic_count(screen) > errors),
+                    "the diagnostic of {submission:?}:\n{}",
+                    child.screen()
+                );
+                let screen = child.screen();
+                let diagnostic = last_diagnostic(&screen);
+                assert!(
+                    diagnostic.contains(&format!(
+                        "text diagnostic `{code}` (line 1 of the rewritten program)"
+                    )),
+                    "an open construct names the text's last line: {diagnostic}"
+                );
+            }
 
             // A failed submission: nothing of it is carried — neither its
             // binding nor its function — and what was carried before still
@@ -287,8 +333,8 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
 
             let trace = scratch.trace();
             assert!(
-                trace.len() == before + 11,
-                "eleven dispatches, one per submission: {trace:?}"
+                trace.len() == before + 15,
+                "fifteen dispatches, one per submission: {trace:?}"
             );
             let outcomes: Vec<String> = trace[before..]
                 .iter()
@@ -305,6 +351,10 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
                     "outcome=ok",
                     "outcome=ok",
                     "outcome=ok",
+                    "outcome=ok",
+                    "outcome=ok",
+                    "outcome=text/source.syntax",
+                    "outcome=text/source.lex",
                     "outcome=bind/source.undefined",
                     "outcome=run/av.error",
                     "outcome=bind/source.undefined",
@@ -395,6 +445,16 @@ fn v04_ctrl_c_cancels_the_run_and_reaps_the_child() {
             "the cancelled submission's binding was not carried:\n{}",
             child.screen()
         );
+        let errors = diagnostic_count(&child.screen());
+        child.submit("print(late_fn().to_str())");
+        assert!(
+            child.wait_until(|screen| {
+                last_diagnostic(screen).contains("no function named `late_fn`")
+                    && diagnostic_count(screen) > errors
+            }),
+            "the cancelled submission's function was not carried:\n{}",
+            child.screen()
+        );
         child.submit("print(\"after-\" + \"cancel\")");
         assert!(
             child.wait_for("after-cancel"),
@@ -407,7 +467,7 @@ fn v04_ctrl_c_cancels_the_run_and_reaps_the_child() {
             child.screen()
         );
         let trace = scratch.trace();
-        assert_eq!(trace.len(), before + 3, "{trace:?}");
+        assert_eq!(trace.len(), before + 4, "{trace:?}");
         assert!(
             trace[before].ends_with("outcome=cancelled"),
             "the run is recorded as cancelled: {trace:?}"
@@ -416,7 +476,11 @@ fn v04_ctrl_c_cancels_the_run_and_reaps_the_child() {
             trace[before + 1].ends_with("outcome=run/av.error"),
             "the missing binding is the host's refusal: {trace:?}"
         );
-        assert!(trace[before + 2].ends_with("outcome=ok"), "{trace:?}");
+        assert!(
+            trace[before + 2].contains("bind/source.undefined"),
+            "the missing function is a bind diagnostic: {trace:?}"
+        );
+        assert!(trace[before + 3].ends_with("outcome=ok"), "{trace:?}");
         assert!(child.exit_code().is_none(), "the shell survived the Ctrl+C");
         child.close();
 

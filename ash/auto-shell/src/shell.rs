@@ -212,6 +212,12 @@ pub struct Shell {
     /// candidate reports that exit as a result, and the command's effects
     /// must not happen twice.
     av_capture: bool,
+    /// PLAN-084: true when the last command the candidate's capture ran
+    /// could not run at all — the program does not exist (the runner's own
+    /// report, `io::ErrorKind::NotFound` with "program not found"). That,
+    /// and only that, is a host failure for the candidate; a command that
+    /// ran and failed, builtin or external, is a result.
+    last_command_missing: bool,
     /// PLAN-081 T-02: latch set when script execution hits an error the loop
     /// otherwise swallows (AutoLang block error, `> cmd` failure, capture
     /// assignment failure). Scripts keep running to completion (bash-style),
@@ -488,6 +494,7 @@ impl Shell {
             last_denial: None,
             suppress_denial_print: false,
             av_capture: false,
+            last_command_missing: false,
             script_had_error: false,
             script_engine: ScriptEngine::AutoVm,
             script_entry: ScriptEntry::Repl,
@@ -1118,6 +1125,7 @@ impl Shell {
         };
         if let Err(ref e) = result {
             self.last_exit_code = extract_exit_code(&e.to_string());
+            self.last_command_missing = is_missing_program(e);
             // Plan 304 + 062 T3: fold the "did you mean?" suggestion into the
             // error text — every frontend (CLI error report, GUI failed
             // block) shows it; previously an eprintln only the terminal saw.
@@ -1403,6 +1411,7 @@ impl Shell {
         let lock = self.locked_mode.take();
         let was_capture = self.av_capture;
         self.av_capture = true;
+        self.last_command_missing = false;
         let interpolated = self.interpolate_auto_vars(input);
         let result = self.execute(&interpolated);
         self.av_capture = was_capture;
@@ -1413,6 +1422,12 @@ impl Shell {
             return Err(AvCaptureError::Denied(reason));
         }
         result.map_err(AvCaptureError::Failed)
+    }
+
+    /// PLAN-084: whether the command the last [`Self::execute_capture_for_av`]
+    /// ran could not run at all (the program does not exist).
+    pub(crate) fn last_command_missing(&self) -> bool {
+        self.last_command_missing
     }
 
     /// PLAN-084: [`Self::execute_query`] with the denial surfacing of
@@ -4977,6 +4992,17 @@ fn extract_exit_code(error_msg: &str) -> i32 {
     reported_exit_code(error_msg).unwrap_or(1)
 }
 
+/// Whether an external command's failure is that the program does not exist
+/// — the runner's own spelling of it (`io::ErrorKind::NotFound`, "program
+/// not found" being Rust's fixed text for a spawn that finds no program), not a
+/// file the command looked for. The diagnostic wrapper does not expose the
+/// error itself, so the text is what there is.
+fn is_missing_program(error: &miette::Report) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string() == "program not found")
+}
+
 /// PLAN-084: the exit code a command reported, when the error text carries
 /// one ("exit code: <number>" — how the external runner spells a command
 /// that ran and exited non-zero). `None` for an error that says the command
@@ -5378,6 +5404,23 @@ mod tests {
         // And expressions still evaluate under the lock.
         let r = shell.execute("1 + 2");
         assert_eq!(r.unwrap(), Some("3".to_string()));
+    }
+
+    /// PLAN-084: the candidate tells "the program does not exist" (a host
+    /// failure) from a command that ran and failed (a result) by the
+    /// runner's own report — not by a file the command could not find.
+    #[test]
+    fn a_missing_program_is_told_from_a_missing_file() {
+        use miette::IntoDiagnostic as _;
+        let missing = std::process::Command::new("nosuchcmd_zz")
+            .status()
+            .into_diagnostic()
+            .expect_err("the program does not exist");
+        assert!(is_missing_program(&missing), "{missing:?}");
+        let file = std::fs::read_to_string("nosuch_file_zz.txt")
+            .into_diagnostic()
+            .expect_err("the file does not exist");
+        assert!(!is_missing_program(&file), "{file:?}");
     }
 
     #[test]

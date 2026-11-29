@@ -114,6 +114,12 @@ pub struct ProgramLines {
 }
 
 impl ProgramLines {
+    /// The assembled program's line on which the text's last line sits;
+    /// the session's saves start on the next one.
+    pub fn last_line(&self, user_lines: usize) -> usize {
+        self.blocks + self.bindings + user_lines
+    }
+
     /// The submission's line for a line of the assembled program, or `None`
     /// when the line is one of the session's own (its blocks or its saves).
     pub fn submission_line(&self, line: usize) -> Option<usize> {
@@ -150,6 +156,9 @@ struct Scanner<'a> {
     /// Whether a statement (anything but a block declaration) has been seen
     /// at the top level so far.
     saw_statement: bool,
+    /// True while the tokens of a block declaration's header and body are
+    /// being consumed: they are not statements.
+    in_declaration: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -161,6 +170,7 @@ impl<'a> Scanner<'a> {
             depth: 0,
             prev: None,
             saw_statement: false,
+            in_declaration: false,
         }
     }
 
@@ -230,6 +240,42 @@ impl<'a> Scanner<'a> {
                 // `#` starts a line comment only when nothing but space
                 // precedes it on its line: elsewhere it is a raw-string
                 // marker (`r"…"#`).
+                (Some(b'#'), _) if self.line_is_blank_so_far() => {
+                    while self.peek().is_some_and(|b| b != b'\n') {
+                        self.pos += 1;
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// Skip whitespace and comments without crossing a line break.
+    fn skip_space_inline(&mut self) {
+        while let Some(byte) = self.peek() {
+            if byte == b'\n' {
+                return;
+            }
+            if byte.is_ascii_whitespace() {
+                self.pos += 1;
+                continue;
+            }
+            match (self.peek(), self.at(1)) {
+                (Some(b'/'), Some(b'/')) => {
+                    while self.peek().is_some_and(|b| b != b'\n') {
+                        self.pos += 1;
+                    }
+                }
+                (Some(b'/'), Some(b'*')) => {
+                    self.pos += 2;
+                    while let (Some(a), Some(b)) = (self.peek(), self.at(1)) {
+                        self.pos += 1;
+                        if a == b'*' && b == b'/' {
+                            self.pos += 1;
+                            break;
+                        }
+                    }
+                }
                 (Some(b'#'), _) if self.line_is_blank_so_far() => {
                     while self.peek().is_some_and(|b| b != b'\n') {
                         self.pos += 1;
@@ -358,7 +404,7 @@ impl<'a> Scanner<'a> {
     /// A token that is not whitespace, a comment or a brace: at the top
     /// level it is (part of) a statement.
     fn note_statement(&mut self) {
-        if self.depth == 0 {
+        if self.depth == 0 && !self.in_declaration {
             self.saw_statement = true;
         }
     }
@@ -370,15 +416,28 @@ impl<'a> Scanner<'a> {
         self.identifier()
     }
 
-    /// The extent of the block declaration whose keyword starts at `start`:
-    /// up to and including the closing brace of its first block.
+    /// The extent of the block declaration that starts at `start`: up to
+    /// and including the closing brace of its body. A declaration without
+    /// a body (`type Id = int`) ends with its line or its `;` — it is a
+    /// declaration on its own, not the rest of the submission.
     fn block_from(&mut self, start: usize) -> &'a str {
         let base = self.depth;
-        while self.peek().is_some() && self.depth == base {
+        let mut braced = false;
+        loop {
+            self.skip_space_inline();
+            if self.peek().is_none() || (self.peek() == Some(b'\n') && !braced) {
+                break;
+            }
             self.next_token();
-        }
-        while self.peek().is_some() && self.depth > base {
-            self.next_token();
+            if self.depth > base {
+                braced = true;
+            }
+            if braced && self.depth <= base {
+                break;
+            }
+            if !braced && self.bytes[self.pos - 1] == b';' {
+                break;
+            }
         }
         &self.src[start..self.pos]
     }
@@ -394,15 +453,25 @@ impl<'a> Scanner<'a> {
 
     fn scan(mut self) -> Declarations {
         let mut found = Declarations::default();
+        // Where a `pub` modifier stands: the declaration it qualifies starts
+        // there, so the modifier is replayed with it.
+        let mut pub_start: Option<usize> = None;
         while self.peek().is_some() {
             let start = self.pos;
             let Some(word) = self.next_token() else {
                 continue;
             };
             match word {
+                "pub" => {
+                    pub_start = Some(start);
+                    // The declaration it qualifies starts a statement too.
+                    self.prev = Some(b'\n');
+                }
                 // Auto's declarations: a function, a nominal record
-                // (`type Name { … }`) or an enum.
+                // (`type Name { … }`, or an alias `type Name = …`) or an enum.
                 "fn" | "type" | "enum" => {
+                    let start = pub_start.take().unwrap_or(start);
+                    self.in_declaration = true;
                     if let Some(name) = self.declared_name() {
                         let source = self.block_from(start);
                         found.blocks.insert(name.to_owned(), source.to_owned());
@@ -410,8 +479,10 @@ impl<'a> Scanner<'a> {
                             found.lead_end = self.pos;
                         }
                     }
+                    self.in_declaration = false;
                 }
                 word => {
+                    pub_start = None;
                     self.saw_statement = true;
                     if word != "var" && word != "let" {
                         continue;
@@ -905,6 +976,59 @@ mod tests {
 
         // A script file's program is the text itself.
         assert_eq!(ProgramLines::default().submission_line(3), Some(3));
+    }
+
+    #[test]
+    fn a_declaration_header_is_not_a_statement_and_pub_starts_the_declaration() {
+        let mut session = AvSession::new();
+        carry(&mut session, "var keep = 7", &[("keep", Carried::Int(7))]);
+        // `fn`, then `type`, then statements: both leading declarations
+        // stand ahead of the read-back.
+        let lead = "fn mk() int {\n    return 3\n}\ntype Tag { id int }";
+        let submission = format!("{lead}\nvar t = Tag {{ id: mk() }}\nprint(t.id.to_str())");
+        let declared = declarations(&submission);
+        assert_eq!(declared.lead_end, lead.len());
+        assert_eq!(
+            session.lines(&submission),
+            ProgramLines {
+                blocks: 0,
+                lead: 4,
+                bindings: 1
+            }
+        );
+        assert!(
+            program(&session, &submission).starts_with(&format!(
+                "{lead}\nvar keep = state_load_int(\"keep\")\nvar t = Tag {{ id: mk() }}\n"
+            )),
+            "{}",
+            program(&session, &submission)
+        );
+
+        // `pub` is part of the declaration it qualifies.
+        let submission = "pub type Note { id int }\nvar n = Note { id: 1 }\nprint(n.id.to_str())";
+        let declared = declarations(submission);
+        assert_eq!(declared.blocks["Note"], "pub type Note { id int }");
+        assert_eq!(declared.lead_end, "pub type Note { id int }".len());
+    }
+
+    #[test]
+    fn a_braceless_type_alias_ends_with_its_line() {
+        let mut session = AvSession::new();
+        let submission = "type Id = int\nvar n = 1\nprint(\"alias-\" + \"done\")";
+        let declared = declarations(submission);
+        assert_eq!(declared.blocks["Id"], "type Id = int");
+        assert_eq!(declared.lead_end, "type Id = int".len());
+        assert_eq!(declared.values, vec!["n".to_string()]);
+        carry(&mut session, submission, &[("n", Carried::Int(1))]);
+        // The rest of that submission is not replayed ahead of a later one.
+        assert_eq!(
+            program(&session, "print(\"next-\" + \"one\")"),
+            "type Id = int\nvar n = state_load_int(\"n\")\nprint(\"next-\" + \"one\")\nstate_save(\"n\", n)\n"
+        );
+        // A `;` ends it too.
+        let declared = declarations("type Id = int; var m = 2\nprint(m.to_str())");
+        assert_eq!(declared.blocks["Id"], "type Id = int;");
+        assert_eq!(declared.values, vec!["m".to_string()]);
     }
 
     #[test]

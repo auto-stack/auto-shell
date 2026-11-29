@@ -220,12 +220,16 @@ impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_, '_> {
         use crate::shell::AvCaptureError;
         let stdout = match self.shell.execute_capture_for_av(cmd) {
             Ok(stdout) => stdout,
-            // The command ran: its exit code is the result (a Ctrl+C that
-            // ended it included — the shell recorded the code it died with).
-            // Only what could not run at all is a host failure.
+            // The command ran: its exit code is the result — a builtin or
+            // an external command that failed, a Ctrl+C that ended it
+            // included (the shell recorded the code it died with). Only a
+            // program that does not exist is a host failure.
             Err(AvCaptureError::Failed(report)) => {
-                let status = if crate::signal::run_cancelled() {
-                    Some(self.shell.last_exit_code())
+                let code = self.shell.last_exit_code();
+                let status = if self.shell.last_command_missing() {
+                    None
+                } else if crate::signal::run_cancelled() || code != 0 {
+                    Some(code)
                 } else {
                     crate::shell::reported_exit_code(&report.to_string())
                 };
@@ -373,7 +377,12 @@ fn render(
                     let line = line_of(program, span.start);
                     // A diagnostic at the end of the text (a bracket, a string
                     // or a block left open) belongs to the text's last line.
-                    let relative = if span.start as usize >= program.len() {
+                    // A construct left open swallows the trailer the session
+                    // appends, so a text-stage diagnostic there is the
+                    // text's too: the trailer is generated and well-formed.
+                    let open_text = span.start as usize >= program.len()
+                        || (stage == "text" && line > lines.last_line(user_lines));
+                    let relative = if open_text {
                         Some(user_lines.max(1))
                     } else {
                         lines.submission_line(line)

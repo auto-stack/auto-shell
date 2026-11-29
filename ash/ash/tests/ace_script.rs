@@ -847,6 +847,32 @@ fn av_nonzero_exit_is_a_result_and_the_command_runs_once() {
     );
 }
 
+/// R-18: an ash builtin that fails (a file it cannot find) is a result too,
+/// as on the default engine — the script goes on, `system_status()` reads 1.
+#[test]
+fn av_failing_builtin_is_a_result() {
+    timed("av_failing_builtin_is_a_result", || {
+        let sb = Sandbox::new();
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some(
+                "system(\"cat nosuch_file_zz.txt\")\n\
+                 print(\"st-\" + system_status().to_str())\n\
+                 print(\"after-\" + \"builtin\")\n",
+            ),
+        );
+        assert!(
+            run.stdout.starts_with(b"st-1\nafter-builtin\n"),
+            "stdout: {:?}",
+            run.stdout
+        );
+        assert!(run.stderr.is_empty(), "{}", run.stderr);
+        assert_eq!(run.code, 0);
+        assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=ok"]);
+    });
+}
+
 /// A command that cannot run at all stays a host failure: the script ends
 /// with the shell's reason and nothing after it runs.
 #[test]
@@ -872,9 +898,9 @@ fn av_command_that_cannot_run_is_still_a_host_failure() {
     });
 }
 
-/// R-02: a host call longer than the lane's default wall (2 s) is not cut
-/// off — ash gives a run a day, since a shell script has no time limit on
-/// the default engine.
+/// R-02: a host call longer than the lane's default wall (2 s) — `ping -n 4`
+/// takes about 3 s — is not cut off: ash gives a run a day, since a shell
+/// script has no time limit on the default engine.
 #[test]
 fn av_long_host_calls_are_not_capped_at_two_seconds() {
     timed("av_long_host_calls_are_not_capped_at_two_seconds", || {
@@ -882,7 +908,7 @@ fn av_long_host_calls_are_not_capped_at_two_seconds() {
         let run = ash(
             &sb,
             &["--script-engine", "av", "-s"],
-            Some("system(\"ping -n 3 127.0.0.1\")\nprint(\"after-\" + \"long\")\n"),
+            Some("system(\"ping -n 4 127.0.0.1\")\nprint(\"after-\" + \"long\")\n"),
         );
         assert!(
             run.stdout.ends_with(b"after-long\n"),
