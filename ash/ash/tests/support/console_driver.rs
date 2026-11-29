@@ -212,8 +212,24 @@ impl ConsoleChild {
                 std::io::Error::last_os_error()
             );
         }
+        // A driver that cannot reach the console must not leave its shell
+        // running behind it.
         let conin = open("CONIN$", GENERIC_READ | GENERIC_WRITE);
         let conout = open("CONOUT$", GENERIC_READ);
+        let (conin, conout) = match (conin, conout) {
+            (Ok(conin), Ok(conout)) => (conin, conout),
+            (conin, conout) => {
+                unsafe {
+                    if let Ok(handle) = conin {
+                        CloseHandle(handle);
+                    }
+                    TerminateProcess(info.hProcess, 1);
+                    CloseHandle(info.hProcess);
+                }
+                let error = conin.err().or(conout.err()).expect("one of them failed");
+                panic!("the console of {shown} could not be opened: {error}");
+            }
+        };
         Self {
             process: info.hProcess,
             pid: info.dwProcessId,
@@ -221,11 +237,6 @@ impl ConsoleChild {
             conout,
             closed: std::cell::Cell::new(false),
         }
-    }
-
-    /// The shell's process id.
-    pub fn pid(&self) -> u32 {
-        self.pid
     }
 
     fn code_of(process: HANDLE) -> Option<u32> {
@@ -499,7 +510,9 @@ impl Drop for ConsoleChild {
     }
 }
 
-fn open(name: &str, access: u32) -> HANDLE {
+/// Open the console's input or output handle once this process is attached
+/// to the console.
+fn open(name: &str, access: u32) -> std::io::Result<HANDLE> {
     let handle = unsafe {
         CreateFileW(
             wide(name).as_ptr(),
@@ -511,13 +524,10 @@ fn open(name: &str, access: u32) -> HANDLE {
             0 as HANDLE,
         )
     };
-    assert_ne!(
-        handle,
-        INVALID_HANDLE_VALUE,
-        "open {name}: {}",
-        std::io::Error::last_os_error()
-    );
-    handle
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(handle)
 }
 
 /// A throwaway directory tree for one test.
