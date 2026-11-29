@@ -4,7 +4,7 @@ status: executing
 feature_name: AutoShell AV 脚本接入试点
 author: [agent]
 created_at: 2026-11-28T08:15:23+08:00
-updated_at: 2026-11-29T18:05:00+08:00
+updated_at: 2026-11-29T18:35:00+08:00
 plan_revision: 1
 current_step: 5
 total_steps: 6
@@ -118,7 +118,7 @@ touched_goals: []
   - **2026-11-29 完成**（代码尖端 `8b68213`，其后只有文档提交）：全部用例在当前尖端重放——`ace_script` 14 例、`ace_repl` 3 例全绿，`-p ash` 175 例全绿，`-p auto-shell` 819 过 1 红（既有的 `test_auto_expression_execution`）；五个受控变异各让恰好一条对应用例变红；验证命令、平台、两仓提交身份与 PLAN-984/SHELL 的逐项证据见 §8.12 与 §8.9。兑现 AC-04。
 - [ ] T-05 独立复审
   - owner_stage: review。基于冻结提交重放 V-01～05，核对 AC-01～04、受影响入口及 SD-01。兑现 AC-05。
-  - 第一轮（对 `fcf1929`）、第二轮（对 `2ab59de`）、第三轮（对 `20ea977`）、第四轮（对 `c8eac30`）、第五轮（对 `18ae499`）、第六轮（对 `03939e4`）、第七轮（对 `da5d5d7`）、第八轮（对 `acf8b52`）、第九轮（对 `7a1e958`）与第十轮（对 `cf58d1f`）都是 `needs_fix`，发现与返修见 §8.13～§8.23 与 §9；第十一轮待跑：对 `6f57af9` 与 `76e203c` 之后的提交重放。
+  - 第一轮（对 `fcf1929`）、第二轮（对 `2ab59de`）、第三轮（对 `20ea977`）、第四轮（对 `c8eac30`）、第五轮（对 `18ae499`）、第六轮（对 `03939e4`）、第七轮（对 `da5d5d7`）、第八轮（对 `acf8b52`）、第九轮（对 `7a1e958`）、第十轮（对 `cf58d1f`）与第十一轮（对 `864c9e0`）都是 `needs_fix`，发现与返修见 §8.13～§8.24 与 §9；第十二轮待跑：对 `6d42688` 与 `87185d6` 之后的提交重放。
 - [ ] T-06 合入和归档
   - owner_stage: merge。核冻结结果与规范，归档时更新计划及关联文档内的相对链接，交付 PLAN-984/SHELL 引用。兑现 AC-06。
 
@@ -791,6 +791,29 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
 
 这一轮的两个教训：引号与转义是 cmd 的，不是 bash 的——检查器读的必须是平台的语言，「按习惯写」又一次错在没量（`"a\" > f` 在 cmd 里是真重定向）。另外，腿也会「看起来在测」：R-65 的旧腿测的形状旧检查也会拒，直到换成 `parse_redirect` 真会丢的那一个才咬住；改造检查器时要一并检查哪些腿已经失去意义。
 
+#### 8.24 T-05 第十一轮复审与返修 11（2026-11-29，评审 `864c9e0`，返修 `6d42688`，规范 `87185d6`）
+
+第十一轮独立复审（报告 `plan-artifacts/plan-084/review-11/review-report.md`）：R-69/R-70/R-71 与第十轮的备注在四条通路、三种标志上都关闭；V-01～V-05 与整包重放通过（`ace_script` 21/21 3.30s、`ace_repl` 5/5 18.91s、`-p ash` 183/1、`-p auto-shell` 827/1 既有）。一条阻断：cmd 会把目标里的 `^` 去掉（`> ^..\f` 对它是 `..\f`），检查却按字面解析——`^..` 被当成一个目录名，落在根内，平台却写到根外；一条备注：单引号那处误拒的代价没有写进规范。处置如下。
+
+| 发现 | 级别 | 处置 |
+|---|---|---|
+| R-76 cmd 去掉目标里的 `^`：`> ^..\f` 对 cmd 是 `..\f`（根外），字面解析是 `^..` 目录（根内）——`shell_query`、pipeline 段、后台在 `--sandbox`/`--writable` 下写出根外，退出 0、无诊断；`--read-only` 因写一律拒而无事，单条命令由 ash 打开也安全 | 阻断 | `redirect_targets` 读无引号目标时也按 cmd 去掉 `^` 并取下一个字符字面（引号内 `^` 是字面量，不处理）。用例：该形状在 `--sandbox` 下被拒、根外不落盘 |
+| R-77 「单引号是普通字符」让 `cmd /c echo 'a > b'` 在 `--read-only` 下被拒（路径记成 `…\b'`），而 ash 交给平台的是重新加引号的 `"a > b"`、什么也不写；规范没写这处代价 | 备注 | 规范写明：ash 交给平台的是重新加引号的参数，检查按行里看到的样子判定，所以单引号里的 `>` 在限制下按重定向拒绝，即便平台最后当字面量——fail closed 的代价 |
+
+返修 11 后在 `6d42688` 上重放（`plan-artifacts/plan-084/repair-12/*.log`；auto-lang 主线 `c646dbf6`）：
+
+| 范围 | 结果 | 用时 |
+|---|---|---|
+| `ace_script` | 21 例全绿（拒绝用例加脱字符目标一条腿） | 4.5s |
+| `ace_repl` | 5 例全绿：对照、R-32 腿、会话拒绝腿、V-03、V-04 都通过 | 22.2s |
+| `-p ash`（`--no-fail-fast`） | 182 过、2 红（`tail_cmd` 的两条，既有的同毫秒撞名与阈值抖动） | 约 65s |
+| `-p auto-shell`（`--no-fail-fast`） | 827 过、1 红（既有的 `test_auto_expression_execution`） | 约 55s |
+| 单元 | 不变（`script_session` 19、`shell` 修复用例） | <0.1s |
+
+哈希（sha256 前 16 位，`6d42688`）：`ace_script.rs` `bc12ff9faef90a6a`；`ace_repl.rs` `3fb30960d53b6501`（未变）；`console_driver.rs` `081162d1b27c6eea`（未变）；`script_session.rs` `a45ac68a4732d26b`（未变）；`script_engine_av.rs` `de0642ea736a78dd`（未变）；`signal.rs` `af3f628f72e48393`（未变）；`shell.rs` `f9642a4ed40d2e62`；`repl.rs` `5c21f20f9d31f06c`（未变）；`main.rs` `49e6903277b8492f`（未变）；ash-core `external.rs` `8cb6c2a40ce10d26`（未变）；ash-core `security.rs` `0aa104425dd63ddb`（未变）。规范在 `87185d6`。
+
+这一轮的教训：平台的词法一步都不能少——`^` 不只在命令行里转义，也在目标里，去掉它之后才是 cmd 真正打开的名字。十一轮下来，这类洞越来越窄（命令名 → 目标 → 目标里的转义），但每一条都是「检查读的文本与平台读的文本差一步」。如果再来一条，就不再补词法：限制生效时，平台打开的路径（pipeline 段、`shell_query` 的行、后台）不接受重定向，整行拒绝，单条命令的重定向仍由 ash 自己打开——结构取代解析。
+
 ## 9. 复审记录
 
 - 2026-11-28，`stage: new | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | next: work/T-01`。已核对现有 CLI、旧桥、ACE 接面与上游分工。T-01～06、AC-01～06 待实施或验收。本记录是计划交接。
@@ -896,6 +919,11 @@ T-04 时的哈希（sha256 前 16 位，`8b68213`；最新见 §8.14）：`ace_s
 - 2026-11-29，`stage: work | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | worktree_path: D:/autostack/auto-shell/.worktrees/plan-084-dev | branch: plan-084-dev | base_commit: 46bf489 | code_commit: 6f57af9（返修 10）| spec_commit: 76e203c | dependency_revisions: auto-lang master c646dbf6 | task_ids: T-01～T-04 完成；T-05 返修 10 完成 | evidence: §8.23 | next: review/T-05（第十一轮）`。
   - 返修 10 没有改目标与验收；扫描器改按 cmd 读（只有 `"` 是引号、`^` 转义）、参数替换在限制下整行拒绝、复合规则恢复策略门，数字 fd 的独立规则由逐目标扫描取代。`-p ash` 183/1（`tail_cmd`）、`-p auto-shell` 827/1（既有）。
   - 本轮同时修正了 §8.21 里 `rule=fd-redirect` 的说法：那条规则不再存在。
+
+- 2026-11-29，`stage: review | plan_id: PLAN-084 | plan_revision: 1 | reviewed_commit: 864c9e0 | outcome: needs_fix | next: work/T-03（返修 11）`。第十一轮独立复审（报告 `plan-artifacts/plan-084/review-11/review-report.md`）：R-69/R-70/R-71 与第十轮备注关闭；一条阻断（cmd 去掉目标里的 `^`，检查按字面解析）与一条备注（单引号误拒的代价未写明），处置见 §8.24。
+- 2026-11-29，`stage: work | plan_id: PLAN-084 | plan_revision: 1 | outcome: pass | worktree_path: D:/autostack/auto-shell/.worktrees/plan-084-dev | branch: plan-084-dev | base_commit: 46bf489 | code_commit: 6d42688（返修 11）| spec_commit: 87185d6 | dependency_revisions: auto-lang master c646dbf6 | task_ids: T-01～T-04 完成；T-05 返修 11 完成 | evidence: §8.24 | next: review/T-05（第十二轮）`。
+  - 返修 11 没有改目标与验收；目标里的 `^` 按 cmd 去掉后再检查，单引号那处代价写进规范。`-p ash` 182/2（`tail_cmd` 两条）、`-p auto-shell` 827/1（既有）。
+  - 这是同类词法偏差的最后一处补丁：§8.24 结尾记下了「再来一条就换结构」的决定。
 
 ## 10. 待澄清事项
 
