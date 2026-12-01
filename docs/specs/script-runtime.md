@@ -137,8 +137,8 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 
 `av` 当前的方言（普通 Auto 源码车道的顶层语句）：
 
-- 可用：顶层 `var`（int、float、str、bool 推断）与重新赋值，`let` 声明的不可重新赋值；`print`/`eprint`；字符串拼接与 `==`；`&&`、`||`、`!`；`if/else`；`for <条件> {}` 与 `for x in 0..2 {}`；带类型标注的 `fn`、无类型参数且隐式或显式返回的 `fn`；带类型的闭包 `fn(x int) int {…}`；f-string（插值写 `${name}`，`{name}` 是字面量）；列表字面量与下标、`.len()`；`.split()`、`.to_upper()`；`try/finally`；`//` 与 `#` 注释；UTF-8 文本。函数声明可以出现在顶层语句之后。
-- 不可用，都是具名诊断：`while`（`text/source.unsupported`）；无类型闭包 `fn(x) {…}`（`text/source.syntax`）；对列表字面量 `for … in`（`bind/source.iterate-scrutinee`）；`.to_uint()`（`bind/source.legacy-to-uint`，改用 `.parse_u64()`）；文本与整数相加（`verify/source.type-mismatch`）；字符串下标（`bind/source.index-base`）；给 `let` 重新赋值（`verify/verify.immutable-write`）；把动态值直接传给 `print` 或在它上面取 `.len()`。
+- 可用：顶层 `var`（int、float、str、bool 推断）与重新赋值，`let` 声明的不可重新赋值；`print`/`eprint`；字符串拼接与 `==`；`&&`、`||`、`!`；`if/else`；`for <条件> {}` 与 `for x in 0..2 {}`；`while <条件> {}`（与 `for <条件>` 同一循环：逐轮重判条件，`break`/`continue`/`return` 照常离环）；带类型标注的 `fn`、无类型参数且隐式或显式返回的 `fn`；带类型的闭包 `fn(x int) int {…}`；f-string（插值写 `${name}`，`{name}` 是字面量）；列表字面量与下标、`.len()`；`.split()`、`.to_upper()`；`try/finally`；`//` 与 `#` 注释；UTF-8 文本。函数声明可以出现在顶层语句之后。函数内的无值 `return` 直接返回（返回类型全部是无值 `return` 的函数就是无结果函数，不必标注）；无值 `return` 与带值 `return` 混在同一函数里是具名拒绝 `source.inference`（返回类型冲突），因为这条车道是静态类型的。
+- 不可用，都是具名诊断：无类型闭包 `fn(x) {…}`（`text/source.syntax`）；对列表字面量 `for … in`（`bind/source.iterate-scrutinee`）；`.to_uint()`（`bind/source.legacy-to-uint`，改用 `.parse_u64()`）；文本与整数相加（`verify/source.type-mismatch`）；字符串下标（`bind/source.index-base`）；给 `let` 重新赋值（`verify/verify.immutable-write`）；把动态值直接传给 `print` 或在它上面取 `.len()`。脚本顶层（函数之外）的 `return` 是具名拒绝 `source.entry-top-return`。
 - `try/catch` 能编译并运行，但语言陷阱（如除零）不会被接住（`run/av.trap/DivByZero`）。
 - 整数除法截断。
 

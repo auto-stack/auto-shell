@@ -368,18 +368,20 @@ fn av_diagnostics_name_the_unsupported_construct_and_its_line() {
 
             // A construct outside the profile: compile-time diagnostic naming the
             // construct's own line (line 1 is a leading comment the pass keeps as
-            // a blank line, so it agrees with the original).
+            // a blank line, so it agrees with the original). An untyped closure
+            // is the excluded construct since plain `while` joined the profile
+            // (auto-lang PLAN-984 B-SHELL).
             let unsupported = ash(
                 &sb,
                 &["--script-engine", "av", "-s"],
-                Some("// leading comment\nvar i = 0\nwhile i < 3 {\n    i = i + 1\n}\nprint(i)\n"),
+                Some("// leading comment\nvar i = 0\nvar f = fn(x) { return x * 2 }\nprint(i)\n"),
             );
             assert!(unsupported.stdout.is_empty(), "nothing runs");
             assert_eq!(unsupported.code, 1);
             assert!(
                 unsupported.stderr.contains(
-                    "Error: script engine 'av': text diagnostic `source.unsupported` \
-                 (line 3 of the rewritten program): `while` is not part of this source profile"
+                    "Error: script engine 'av': text diagnostic `source.syntax` \
+                 (line 3 of the rewritten program)"
                 ),
                 "stderr: {}",
                 unsupported.stderr
@@ -403,7 +405,7 @@ fn av_diagnostics_name_the_unsupported_construct_and_its_line() {
                 sb.trace(),
                 vec![
                     "engine=av entry=stdin outcome=ok",
-                    "engine=av entry=stdin outcome=text/source.unsupported",
+                    "engine=av entry=stdin outcome=text/source.syntax",
                     "engine=av entry=stdin outcome=run/av.trap/DivByZero",
                 ]
             );
@@ -529,13 +531,27 @@ fn av_dialect_subset_and_its_named_exclusions() {
         assert!(run.stderr.is_empty(), "stderr: {}", run.stderr);
         assert_eq!(run.code, 0);
 
-        // (script, diagnostic code, a fragment of the message)
+        // Plain `while` and a valueless `return` run (they used to be in the
+        // exclusion table): the loop counts two rounds, the bare `return`
+        // leaves `flag_ok` before its print. (`say` is a console builtin here,
+        // so the helper carries another name.)
+        let loops = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some(concat!(
+                "fn flag_ok(ok bool) {\n    if !ok { return }\n    print(\"yes\")\n}\n",
+                "var w = 0\nwhile w < 2 {\n    w = w + 1\n}\n",
+                "print(w)\nflag_ok(true)\nflag_ok(false)\n",
+            )),
+        );
+        assert_eq!(loops.stdout, "2\nyes\n".as_bytes());
+        assert!(loops.stderr.is_empty(), "stderr: {}", loops.stderr);
+        assert_eq!(loops.code, 0);
+
+        // (script, diagnostic code, a fragment of the message). Plain `while`
+        // and a valueless `return` left this table when they joined the
+        // profile (auto-lang PLAN-984 B-SHELL); they run in `supported` above.
         for (script, code, fragment) in [
-            (
-                "var i = 0\nwhile i < 3 {\n    i = i + 1\n}\nprint(i)\n",
-                "text/source.unsupported",
-                "`while` is not part of this source profile",
-            ),
             (
                 "var f = fn(x) { return x * 2 }\nprint(f(21))\n",
                 "text/source.syntax",
