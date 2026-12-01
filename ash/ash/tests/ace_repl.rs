@@ -72,6 +72,12 @@ fn last_diagnostic(screen: &str) -> &str {
         .map_or("", |(at, _)| &screen[at..])
 }
 
+/// A screen line with the console's width wraps flattened to single spaces,
+/// so a message can be matched however the screen happened to fold it.
+fn flattened(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Control: the default engine runs an editor submission and returns to the
 /// prompt. The printed text is built at run time so the editor's echo of the
 /// script cannot satisfy the wait.
@@ -308,12 +314,17 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
                 child.screen()
             );
             let screen = child.screen();
-            let diagnostic = last_diagnostic(&screen);
+            let raw = last_diagnostic(&screen);
+            // The console wraps a long diagnostic at the screen width, and
+            // where it wraps moves whenever the prefix before it changes
+            // length (PLAN-984 B-SHELL: the diagnostic gained its "in the
+            // session's …" segment after the pilot was archived).
+            let diagnostic = flattened(raw);
             assert!(
                 diagnostic.contains("bind diagnostic `source.shell-host-argument`")
                     && diagnostic.contains("(`u8`): only `int` has a typed read")
                     && diagnostic.contains("(in the session's declarations or saves around it)"),
-                "the save of a `u8` list is refused by name at no line of the submission: {diagnostic}"
+                "the save of a `u8` list is refused by name at no line of the submission: {raw}"
             );
             assert!(
                 !screen.contains("unreachable-list"),
