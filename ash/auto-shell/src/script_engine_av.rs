@@ -180,7 +180,10 @@ fn execute(
 /// line break. `system()` trims the text anyway, but a statement-position
 /// block (`> { … }`) has its captured stream written to the console as is,
 /// and the next `print` would land on the last line (`bravototal bytes …`).
-/// A non-empty stream therefore ends on a line of its own.
+/// A non-empty stream therefore ends on a line of its own. The one byte
+/// counts against the captured-text budget, so a capture that fills the
+/// budget exactly and lacks the break is refused as over budget.
+#[cfg(windows)]
 fn line_terminated(mut text: String) -> String {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');

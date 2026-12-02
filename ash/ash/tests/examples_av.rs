@@ -587,10 +587,15 @@ fn contract__cleanup_declines_without_a_confirmation_on_both_engines() {
             "`cleanup` ({engine}): the script's own lines, in order"
         );
         for path in ["./junk.tmp", "./old.bak"] {
+            // The script's own listing is indented; what the `find` child
+            // let through is not.
             assert_eq!(
-                lines.iter().filter(|l| l.as_str() == path).count(),
+                lines
+                    .iter()
+                    .filter(|l| l.as_str() == format!("  {path}"))
+                    .count(),
                 1,
-                "`cleanup` ({engine}): {path} listed exactly once, got {lines:?}"
+                "`cleanup` ({engine}): {path} listed by the script exactly once, got {lines:?}"
             );
         }
         assert!(
@@ -624,9 +629,12 @@ fn contract__filestats_counts_each_extension_once_per_file() {
     let av = run_example("av", "filestats/filestats.ash", &fixture);
     assert_eq!(av.code, 0, "{av:?}");
     assert!(av.stderr.is_empty(), "`filestats` (av): {av:?}");
+    let expected: BTreeMap<String, Vec<u8>> = ["a.rs", "b.rs", "c.txt", "d.md", "noext"]
+        .iter()
+        .map(|name| (name.to_string(), b"x\n".to_vec()))
+        .collect();
     assert_eq!(
-        av.files.len(),
-        5,
+        av.files, expected,
         "`filestats` (av): the listing is not changed"
     );
     for line in [
@@ -772,10 +780,10 @@ fn contract__query_block_lists_directories_and_captures_total() {
         // style run around every letter; `av` prints plain lines.
         let shown = strip_ansi(&listing.concat()).to_ascii_lowercase();
         for name in ["alpha", "bravo"] {
-            assert!(
-                shown.contains(name),
-                "`query-block` ({engine}): directory {name:?} not listed in {:?}",
-                run.stdout
+            assert_eq!(
+                shown.matches(name).count(),
+                1,
+                "`query-block` ({engine}): directory {name:?} listed exactly once, got {shown:?}"
             );
         }
         // The table's column title is printed once, by whichever renderer.
@@ -847,10 +855,11 @@ fn contract__csvsum_sums_each_group_on_av() {
     assert_eq!(run.code, 0, "{run:?}");
     assert!(run.stderr.is_empty(), "`csvsum` (av): {run:?}");
     assert_eq!(
-        run.files.keys().collect::<Vec<_>>(),
-        ["sales.csv"],
+        run.files.get("sales.csv"),
+        Some(&b"region,amount\nwest,10\neast,5\nwest,7\n".to_vec()),
         "`csvsum` (av): the input is not changed"
     );
+    assert_eq!(run.files.len(), 1, "`csvsum` (av): nothing else is written");
     for line in ["west | 17 | 2", "east | 5 | 1", "✓ 汇总完成"] {
         assert!(
             non_blank(&run.stdout).contains(&line.to_string()),
@@ -1163,6 +1172,15 @@ fn svc_status(engine: &str, args: &[&str]) -> (i32, Vec<String>, Vec<String>) {
         (Some(f), Some(l)) if lines[f..=l].iter().all(|x| is_service(x)) => {
             let mut service = lines[f..=l].to_vec();
             service.sort();
+            assert_eq!(
+                lines[..f],
+                ["=== 服务状态检查 ==="],
+                "`svc-status` ({engine}): the reports come after the title: {lines:?}"
+            );
+            assert!(
+                lines[l + 1..].iter().any(|x| x.starts_with("=== 汇总")),
+                "`svc-status` ({engine}): the summary comes after the reports: {lines:?}"
+            );
             let mut rest = lines[..f].to_vec();
             rest.extend(lines[l + 1..].iter().cloned());
             (service, rest)
@@ -1296,9 +1314,16 @@ fn contract__svc_status_refuses_a_malformed_spec() {
             let scratch = Scratch::new("svc-bad");
             let script = examples_dir().join("svc-status/svc-status.ash");
             let run = run(engine, &scratch.dir, &script, &[spec], &[]);
-            assert_ne!(
-                run.code, 0,
-                "`svc-status` ({engine}): {spec:?} must not exit 0: {run:?}"
+            // The script's own refusal — not a crash or a diagnostic that
+            // happens to exit non-zero.
+            assert_eq!(run.code, 1, "`svc-status` ({engine}): {spec:?}: {run:?}");
+            assert!(
+                run.stderr.is_empty(),
+                "`svc-status` ({engine}): {spec:?}: {run:?}"
+            );
+            assert!(
+                run.stdout.contains("无效的服务参数"),
+                "`svc-status` ({engine}): {spec:?} must be refused by name: {run:?}"
             );
             assert!(
                 !run.stdout.contains("全部在线"),
