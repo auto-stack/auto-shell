@@ -82,12 +82,7 @@ fn run(script: &Path, av: bool, tag: &str) -> (i32, String, String, Vec<String>)
     });
     let out = match rx.recv_timeout(SCRIPT_TIMEOUT) {
         Ok(Ok(v)) => v,
-        Ok(Err(e)) => (
-            -1,
-            format!("failed to spawn ash: {e}"),
-            String::new(),
-            Vec::new(),
-        ),
+        Ok(Err(e)) => (-1, format!("failed to spawn ash: {e}"), String::new(), Vec::new()),
         Err(_) => (-2, "<timed out>".to_string(), String::new(), Vec::new()),
     };
     let _ = fs::remove_dir_all(&cwd);
@@ -173,6 +168,7 @@ fn every_example_script_is_classified() {
         "jq-like/jq-like.ash".to_string(),
         "plugins/deploy-pack/smart/deploy/deploy.ash".to_string(),
         "user-activity/user-activity.ash".to_string(),
+        "validate/validate.ash".to_string(),
         "bigfiles/bigfiles.ash".to_string(),
         "biglog/biglog.ash".to_string(),
         "bump-version/bump-version.ash".to_string(),
@@ -196,11 +192,8 @@ fn every_example_script_is_classified() {
         "switch-env/switch-env.ash".to_string(),
         "synctree/synctree.ash".to_string(),
         "topn/topn.ash".to_string(),
-        "validate/validate.ash".to_string(),
         "watch-proc/watch-proc.ash".to_string(),
-    ]
-    .into_iter()
-    .collect();
+    ].into_iter().collect();
     let mut on_disk = Vec::new();
     collect_scripts(&examples_dir(), &mut on_disk);
     on_disk.sort();
@@ -265,22 +258,23 @@ fn same__user_activity__user_activity() {
 }
 
 #[test]
+fn same__validate__validate() {
+    assert_same("validate/validate.ash");
+}
+
+#[test]
 fn differs__bigfiles__bigfiles() {
     assert_stops_on("bigfiles/bigfiles.ash", "code", "source.undefined");
 }
 
 #[test]
 fn differs__biglog__biglog() {
-    assert_stops_on("biglog/biglog.ash", "code", "source.unsupported");
+    assert_stops_on("biglog/biglog.ash", "code", "source.inference");
 }
 
 #[test]
 fn differs__bump_version__bump_version() {
-    assert_stops_on(
-        "bump-version/bump-version.ash",
-        "code",
-        "source.type-mismatch",
-    );
+    assert_stops_on("bump-version/bump-version.ash", "code", "source.type-mismatch");
 }
 
 #[test]
@@ -290,12 +284,12 @@ fn differs__cleanup__cleanup() {
 
 #[test]
 fn differs__cron_list__cron_list() {
-    assert_stops_on("cron-list/cron-list.ash", "code", "source.inference");
+    assert_stops_on("cron-list/cron-list.ash", "code", "source.move-required");
 }
 
 #[test]
 fn differs__csvsum__csvsum() {
-    assert_stops_on("csvsum/csvsum.ash", "code", "source.unsupported");
+    assert_stops_on("csvsum/csvsum.ash", "code", "source.legacy-to-uint");
 }
 
 #[test]
@@ -310,21 +304,17 @@ fn differs__deps_check__deps_check() {
 
 #[test]
 fn differs__diagnose__diagnose() {
-    assert_stops_on("diagnose/diagnose.ash", "code", "source.unsupported");
+    assert_stops_on("diagnose/diagnose.ash", "code", "source.legacy-to-uint");
 }
 
 #[test]
 fn differs__dirdu_alert__dirdu_alert() {
-    assert_stops_on(
-        "dirdu-alert/dirdu-alert.ash",
-        "code",
-        "source.legacy-to-uint",
-    );
+    assert_stops_on("dirdu-alert/dirdu-alert.ash", "code", "source.legacy-to-uint");
 }
 
 #[test]
 fn differs__filestats__filestats() {
-    assert_stops_on("filestats/filestats.ash", "code", "source.unsupported");
+    assert_stops_on("filestats/filestats.ash", "code", "source.legacy-to-uint");
 }
 
 #[test]
@@ -344,21 +334,17 @@ fn differs__git_batch__git_batch() {
 
 #[test]
 fn differs__loccount__loccount() {
-    assert_stops_on("loccount/loccount.ash", "code", "source.unsupported");
+    assert_stops_on("loccount/loccount.ash", "code", "source.legacy-to-uint");
 }
 
 #[test]
 fn differs__loggrep__loggrep() {
-    assert_stops_on("loggrep/loggrep.ash", "code", "source.inference");
+    assert_stops_on("loggrep/loggrep.ash", "code", "source.legacy-to-uint");
 }
 
 #[test]
 fn differs__plugins__deploy_pack__functions() {
-    assert_stops_on(
-        "plugins/deploy-pack/functions.ash",
-        "code",
-        "source.inference",
-    );
+    assert_stops_on("plugins/deploy-pack/functions.ash", "code", "source.inference");
 }
 
 #[test]
@@ -368,16 +354,12 @@ fn differs__query_block__query_block() {
 
 #[test]
 fn differs__smart_commit__smart_commit() {
-    assert_stops_on(
-        "smart-commit/smart-commit.ash",
-        "code",
-        "source.list-new-empty",
-    );
+    assert_stops_on("smart-commit/smart-commit.ash", "code", "source.list-new-empty");
 }
 
 #[test]
 fn differs__svc_status__svc_status() {
-    assert_stops_on("svc-status/svc-status.ash", "code", "source.unsupported");
+    assert_stops_on("svc-status/svc-status.ash", "code", "source.inference");
 }
 
 #[test]
@@ -392,15 +374,10 @@ fn differs__synctree__synctree() {
 
 #[test]
 fn differs__topn__topn() {
-    assert_stops_on("topn/topn.ash", "code", "source.unsupported");
-}
-
-#[test]
-fn differs__validate__validate() {
-    assert_stops_on("validate/validate.ash", "code", "source.inference");
+    assert_stops_on("topn/topn.ash", "code", "source.legacy-to-uint");
 }
 
 #[test]
 fn differs__watch_proc__watch_proc() {
-    assert_stops_on("watch-proc/watch-proc.ash", "code", "source.inference");
+    assert_stops_on("watch-proc/watch-proc.ash", "code", "source.legacy-to-uint");
 }
