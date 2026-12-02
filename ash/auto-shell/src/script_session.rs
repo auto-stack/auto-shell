@@ -750,9 +750,13 @@ impl AvSession {
 
     pub(crate) fn has_function(&self, name: &str) -> bool {
         self.blocks.get(name).is_some_and(|(_, source)| {
-            let mut words = source.split_whitespace();
-            let kind = words.next();
-            kind == Some("fn") || (kind == Some("pub") && words.next() == Some("fn"))
+            // Replayed declarations may start with comments from the source.
+            let mut scanner = Scanner::new(source);
+            match scanner.declared_name() {
+                Some("fn") => true,
+                Some("pub") => scanner.declared_name() == Some("fn"),
+                _ => false,
+            }
         })
     }
 
