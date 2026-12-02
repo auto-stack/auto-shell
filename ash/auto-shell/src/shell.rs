@@ -2,6 +2,8 @@ use miette::{IntoDiagnostic, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::rc::Rc;
+use std::sync::{atomic::AtomicBool, Arc};
 
 use ash_core::parser::{
     parse_chain, parse_env_prefixes, group_pipe_segments, parse_redirect, ChainOp, Redirect,
@@ -12,6 +14,7 @@ use auto_val::Value;
 use ash_core::pipeline::AtomPipeline;
 
 use crate::script_engine::{ScriptEngine, ScriptEntry};
+use crate::script_session::{AvSession, Carried, RunOutcome};
 
 // Re-export vars from core
 pub use crate::core::shell::vars;
@@ -162,7 +165,9 @@ pub(crate) enum AvCaptureError {
 pub struct Shell {
     current_dir: PathBuf,
     vars: ShellVars,
-    session: AutovmReplSession, // Persistent AutoVM REPL session
+    session: Option<AutovmReplSession>,
+    av_session: Rc<AvSession>,
+    av_cancel: Option<Arc<AtomicBool>>,
     bookmarks: BookmarkManager,
 
     previous_dir: Option<PathBuf>,
@@ -412,9 +417,11 @@ impl ShellContext for Shell {
 impl Shell {
     /// Create a new shell instance
     pub fn new() -> Self {
-        // Create persistent session (AutoVM based)
-        let session = AutovmReplSession::new();
+        Self::with_script_engine(ScriptEngine::default())
+    }
 
+    /// Create a Shell with its script engine selected before loading any source.
+    pub fn with_script_engine(script_engine: ScriptEngine) -> Self {
         let registry = {
             let mut reg = CommandRegistry::new();
             reg.register(Box::new(commands::build::BuildCommand));
@@ -516,10 +523,12 @@ impl Shell {
         // set_policy — see canon_writable_roots).
         let writable_roots_canon = Self::canon_writable_roots(&policy);
 
-        let mut shell = Self {
+        let shell = Self {
             current_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
             vars: ShellVars::new(),
-            session,
+            session: None,
+            av_session: Rc::default(),
+            av_cancel: None,
             bookmarks: BookmarkManager::new(),
 
             previous_dir: None,
@@ -545,7 +554,7 @@ impl Shell {
             av_capture: false,
             last_command_missing: false,
             script_had_error: false,
-            script_engine: ScriptEngine::AutoVm,
+            script_engine,
             script_entry: ScriptEntry::Repl,
             av_collect: None,
             av_unsupported: None,
@@ -558,13 +567,6 @@ impl Shell {
             pager_hook: None,  // Plan 037 M2.2: no interactive pager by default
             output_hook: None, // Plan 040 M3: no script-output sink by default
         };
-
-        // Plan 011 (MS3-B): install the shell-host bridge on the AutoVM so
-        // AutoLang natives system()/exit()/export() can call back into the
-        // shell. The host handle is shared (Arc), so it stays valid across
-        // the VM's lifetime.
-        let host_handle = shell.host.shared();
-        shell.session.vm.set_host(host_handle);
 
         // Pre-warm syntect syntax/theme caches in the background so the
         // first `show` call doesn't block for 2-3s on regex compilation.
@@ -766,6 +768,11 @@ impl Shell {
         self.script_engine = engine;
     }
 
+    /// Give interactive AV runs a Ctrl-C cancellation flag.
+    pub fn enable_script_interrupts(&mut self) {
+        self.av_cancel = Some(Arc::new(AtomicBool::new(false)));
+    }
+
     /// PLAN-084: the engine currently selected for script-mode source.
     pub fn script_engine(&self) -> ScriptEngine {
         self.script_engine
@@ -803,11 +810,16 @@ impl Shell {
     /// PLAN-084: the `av` candidate refused or failed a script — report on
     /// stderr, record the dispatch, latch the script failure (the CLI exits
     /// non-zero). Nothing is retried on another engine.
-    pub(crate) fn av_script_failed(&mut self, entry: ScriptEntry, code: &str, message: &str) {
-        eprintln!("Error: script engine 'av': {message}");
+    pub(crate) fn av_script_failed(&mut self, entry: ScriptEntry, code: &str, message: &str) -> RunOutcome {
         self.trace_script_engine(ScriptEngine::Av, entry, code);
         self.script_had_error = true;
         self.last_exit_code = 1;
+        RunOutcome::Failed(format!("script engine 'av': {message}"))
+    }
+
+    pub(crate) fn av_script_cancelled(&mut self, entry: ScriptEntry) {
+        self.trace_script_engine(ScriptEngine::Av, entry, "cancelled");
+        self.last_exit_code = 130;
     }
 
     /// PLAN-084: the `av` candidate ran a script that called `exit(code)` —
@@ -908,7 +920,7 @@ impl Shell {
                     match self.execute_auto(input) {
                         Ok(result) => return Ok(result),
                         Err(auto_err) => {
-                            if !self.is_likely_genuine_auto(input) {
+                            if self.script_engine == ScriptEngine::AutoVm && !self.is_likely_genuine_auto(input) {
                                 match self.execute_shell_path(input) {
                                     Ok(result) => return Ok(result),
                                     Err(_shell_err) => return Err(auto_err),
@@ -2293,9 +2305,20 @@ impl Shell {
     /// SAFETY: `self as *mut Shell` is dereferenced only on this thread, only
     /// while `run()` is executing. `begin_run`/`end_run` bracket the call.
     fn session_run(&mut self, code: &str) -> auto_lang_core::AutoResult<String> {
+        if self.script_engine != ScriptEngine::AutoVm {
+            return Err("AutoVM dispatch requires the autovm script engine".into());
+        }
         let shell_ptr = self as *mut Shell;
+        let session = self.session.get_or_insert_with(|| {
+            crate::script_engine::trace_autovm("initialize");
+            let mut session = AutovmReplSession::new();
+            crate::script_engine::trace_autovm("register");
+            session.vm.set_host(self.host.shared());
+            session
+        });
         unsafe { self.host.begin_run(shell_ptr); }
-        let result = self.session.run(code);
+        crate::script_engine::trace_autovm("dispatch");
+        let result = session.run(code);
         self.host.end_run();
         // Plan 011: if `exit(code)` was requested, the host recorded it and
         // session.run surfaced an error. Treat it as a cooperative stop —
@@ -2308,9 +2331,17 @@ impl Shell {
 
     /// Execute an AutoLang expression using persistent interpreter
     fn execute_auto(&mut self, input: &str) -> Result<Option<String>> {
+        if self.script_engine == ScriptEngine::Av {
+            let (outcome, result) = self.run_av_submission(input, ScriptEntry::Repl, true);
+            return match outcome {
+                RunOutcome::Success => Ok(result),
+                RunOutcome::Exit(_) | RunOutcome::Cancelled => Ok(None),
+                RunOutcome::Failed(message) => Err(miette::miette!("{message}")),
+            };
+        }
         match self.session_run(input) {
             Ok(_) => {
-                let result = self.session.format_last_result().unwrap_or_default();
+                let result = self.session.as_ref().and_then(AutovmReplSession::format_last_result).unwrap_or_default();
                 Ok(Some(result))
             }
             Err(e) => Err(miette::miette!("{}", e)),
@@ -3161,7 +3192,7 @@ impl Shell {
     /// found in the registry, builtins, or Auto functions, check if a file
     /// exists in the functions directory and source it.
     fn try_autoload(&mut self, name: &str) -> Result<Option<Option<String>>> {
-        let func_dir = dirs::config_dir()
+        let func_dir = crate::auto_config::config_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("ash")
             .join("functions");
@@ -3215,127 +3246,119 @@ impl Shell {
     /// (`autovm`) is the historical path, unchanged; `av` is PLAN-084's
     /// explicit candidate.
     pub fn execute_script_content_as(&mut self, content: &str, entry: ScriptEntry) -> Result<()> {
-        self.script_entry = entry;
         match self.script_engine {
-            ScriptEngine::AutoVm => self.execute_script_content_autovm(content),
-            ScriptEngine::Av => self.execute_script_content_av(content, entry),
+            ScriptEngine::AutoVm => {
+                self.script_entry = entry;
+                self.execute_script_content_autovm(content)
+            }
+            ScriptEngine::Av => {
+                if let RunOutcome::Failed(message) = self.run_av_submission(content, entry, false).0 {
+                    eprintln!("Error: {message}");
+                }
+                Ok(())
+            }
         }
     }
 
-    /// PLAN-084: the `av` candidate. The SAME preprocessing pass rewrites the
-    /// script; in collect mode it hands back one program instead of flushing
-    /// blocks to the AutoVM session, and that program runs once on AV.
-    fn execute_script_content_av(&mut self, content: &str, entry: ScriptEntry) -> Result<()> {
+    /// Run an editor submission using the same AV session as the prompt.
+    pub fn execute_av_editor(&mut self, content: &str) -> RunOutcome {
+        self.run_av_submission(content, ScriptEntry::Repl, false).0
+    }
+
+    fn run_av_submission(
+        &mut self,
+        content: &str,
+        entry: ScriptEntry,
+        capture_result: bool,
+    ) -> (RunOutcome, Option<String>) {
+        // The running submission holds the only extra reference. A callback
+        // may inspect the committed state, but cannot start a nested run.
+        if Rc::strong_count(&self.av_session) > 1 {
+            let outcome = self.av_script_failed(
+                entry,
+                "denied/host.reentry",
+                "denied `host.reentry`: reentrant shell host call: a script run started from inside a shell host callback is refused",
+            );
+            return (outcome, None);
+        }
         self.reset_script_state();
+        if crate::script_session::is_blank_or_comments(content) {
+            self.trace_script_engine(ScriptEngine::Av, entry, "empty");
+            return (RunOutcome::Success, None);
+        }
+
+        let session = Rc::clone(&self.av_session);
+        let original = match self.prepare_av_source(&session.program(content), entry) {
+            Ok(source) => source,
+            Err(outcome) => return (outcome, None),
+        };
+        let captured = if capture_result {
+            if let Some(expression) = crate::script_session::capture_tail_expression(content) {
+                match self.prepare_av_source(&session.program(&expression), entry) {
+                    Ok(source) => Some(source),
+                    Err(outcome) => return (outcome, None),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut staged = session.stage();
+        let cancel = self.av_cancel.clone();
+        let guard = cancel.as_deref().map(|flag| {
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+            crate::signal::AvRunGuard::new(flag)
+        });
+        let outcome = crate::script_engine_av::run_with(
+            self,
+            captured.as_deref().unwrap_or(&original),
+            entry,
+            crate::script_engine_av::RunOptions {
+                cancel: guard.as_ref().map(|guard| guard.flag()),
+                carry: Some(&mut staged),
+                lines: session.lines(content),
+                user_lines: content.lines().count(),
+                unit_program: captured.as_ref().map(|_| original.as_str()),
+            },
+        );
+        let mut staged = AvSession::into_staged(staged);
+        let result = captured.and_then(|_| staged.remove(crate::script_session::EVAL_RESULT_KEY));
+        drop(session);
+        if outcome == RunOutcome::Success && !self.script_had_error {
+            Rc::make_mut(&mut self.av_session).commit(staged, content);
+        }
+        (outcome, result.and_then(|value| value.shell_text()))
+    }
+
+    fn prepare_av_source(
+        &mut self,
+        content: &str,
+        entry: ScriptEntry,
+    ) -> std::result::Result<String, RunOutcome> {
         self.av_unsupported = None;
         self.av_collect = Some(String::new());
-        let prepped = self.execute_script_content_autovm(content);
-        let program = self.av_collect.take().unwrap_or_default();
+        let prepared = self.execute_script_content_autovm(content);
+        let mut program = self.av_collect.take().unwrap_or_default();
         let unsupported = self.av_unsupported.take();
-        prepped?;
+        if let Err(error) = prepared {
+            return Err(self.av_script_failed(entry, "preprocess/error", &error.to_string()));
+        }
         if let Some(what) = unsupported {
-            self.av_script_failed(
+            return Err(self.av_script_failed(
                 entry,
                 "unsupported/heredoc",
                 &format!(
-                    "heredoc command line {what} has no ordering-preserving form on this \
-                     path (one program per script); use a `> cmd` line instead"
+                    "heredoc command line {what} has no ordering-preserving form on this path (one program per script); use a `> cmd` line instead"
                 ),
-            );
-            return Ok(());
+            ));
         }
-        if program.trim().is_empty() {
-            // An empty or comment-only script is a successful no-op.
-            self.trace_script_engine(ScriptEngine::Av, entry, "empty");
-            return Ok(());
+        // AV synthesizes its script entry from top-level statements. A file
+        // containing only declarations still needs an entry to validate it.
+        if crate::script_session::declarations_only(&program) {
+            program.push_str("\n0\n");
         }
-        crate::script_engine_av::run(self, &program, entry)
-    }
-
-    /// PLAN-084 T-03: one interactive submission on the `av` candidate,
-    /// inside a session. The session assembles the program (its carried
-    /// declarations and bindings, the submission, the save of every binding
-    /// in scope); the same preprocessing pass rewrites it; the run reaches
-    /// the bridge with the session's carry table and, when given, the
-    /// caller's cancel flag. Only a successful run changes the session.
-    pub fn execute_script_in_session(
-        &mut self,
-        content: &str,
-        session: &mut crate::script_session::AvSession,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> crate::script_session::RunOutcome {
-        use crate::script_session::{is_blank_or_comments, AvSession, RunOutcome};
-        self.reset_script_state();
-        if is_blank_or_comments(content) {
-            // An empty or comment-only submission is a successful no-op: the
-            // carried bindings are not read back and saved again for it.
-            self.trace_script_engine(ScriptEngine::Av, ScriptEntry::Repl, "empty");
-            return RunOutcome::Success;
-        }
-        // The program and the run's table are read off the session as it
-        // is; the run fills the table, and only a success merges it back.
-        let mut staged = session.stage();
-        let program = session.program(content);
-        // Diagnostics count lines in the submission's own terms: the
-        // session's blocks, read-backs and saves sit around it.
-        let lines = session.lines(content);
-        let user_lines = content.lines().count();
-        let carry: Option<&mut dyn crate::script_session::StateCarry> = Some(&mut staged);
-        let outcome = self.run_program_in_session(&program, carry, cancel, lines, user_lines);
-        let staged = AvSession::into_staged(staged);
-        if outcome == RunOutcome::Success {
-            session.commit(staged, content);
-        }
-        outcome
-    }
-
-    /// The run of one assembled program with a carry table.
-    fn run_program_in_session(
-        &mut self,
-        content: &str,
-        carry: Option<&mut dyn crate::script_session::StateCarry>,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
-        lines: crate::script_session::ProgramLines,
-        user_lines: usize,
-    ) -> crate::script_session::RunOutcome {
-        self.av_unsupported = None;
-        self.av_collect = Some(String::new());
-        let prepped = self.execute_script_content_autovm(content);
-        let unsupported = self.av_unsupported.take();
-        if let Err(e) = &prepped {
-            // The preprocessing pass failed, as it can on the default engine:
-            // reported the way the REPL reports it, and nothing was run.
-            eprintln!("Error: {e}");
-            return crate::script_session::RunOutcome::Failed(1);
-        }
-        let program = self.av_collect.take().unwrap_or_default();
-        if let Some(what) = unsupported {
-            self.av_script_failed(
-                ScriptEntry::Repl,
-                "unsupported/heredoc",
-                &format!(
-                    "heredoc command line {what} has no ordering-preserving form on this \
-                     path (one program per script); use a `> cmd` line instead"
-                ),
-            );
-            return crate::script_session::RunOutcome::Failed(1);
-        }
-        if program.trim().is_empty() {
-            // An empty or comment-only submission is a successful no-op.
-            self.trace_script_engine(ScriptEngine::Av, ScriptEntry::Repl, "empty");
-            return crate::script_session::RunOutcome::Success;
-        }
-        crate::script_engine_av::run_with(
-            self,
-            &program,
-            ScriptEntry::Repl,
-            crate::script_engine_av::RunOptions {
-                cancel,
-                carry,
-                lines,
-                user_lines,
-            },
-        )
+        Ok(program)
     }
 
     /// The historical path: Auto blocks flushed to the persistent AutoVM
@@ -3348,7 +3371,7 @@ impl Shell {
     /// 3. **Here documents** (`<<MARKER`) — collect lines until marker, feed as stdin.
     ///
     /// PLAN-084: the `av` candidate reuses this pass unchanged in collect
-    /// mode — see [`Self::flush_auto_block`] and [`Self::execute_script_content_av`].
+    /// mode — see [`Self::flush_auto_block`] and [`Self::prepare_av_source`].
     fn execute_script_content_autovm(&mut self, content: &str) -> Result<()> {
         let mut auto_block = String::new();
         let mut lines = content.lines().peekable();
@@ -3956,7 +3979,10 @@ impl Shell {
                 }
 
                 // Priority: Auto VM vars > Shell vars > Env vars
-                let value = self.session.get_var_string(&name)
+                let value = match self.script_engine {
+                    ScriptEngine::AutoVm => self.session.as_ref().and_then(|session| session.get_var_string(&name)),
+                    ScriptEngine::Av => self.av_session.binding(&name).and_then(Carried::shell_text),
+                }
                     .or_else(|| self.vars.get_local(&name).cloned())
                     .or_else(|| self.vars.get_env(&name))
                     .unwrap_or_default();
@@ -4312,10 +4338,10 @@ impl Shell {
     /// then `<config_dir>/ash/env.at` (`%APPDATA%` on Windows).
     fn env_file_candidates() -> Vec<PathBuf> {
         let mut v = Vec::new();
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = crate::auto_config::home_dir() {
             v.push(home.join(".config").join("ash").join("env.at"));
         }
-        if let Some(cfg) = dirs::config_dir() {
+        if let Some(cfg) = crate::auto_config::config_dir() {
             v.push(cfg.join("ash").join("env.at"));
         }
         v
@@ -4740,7 +4766,7 @@ impl Shell {
             format!("fn {}({}) {{\n{}\n}}", name, params, auto_body.trim_end())
         };
 
-        self.session_run(&auto_fn).map_err(|e| miette::miette!("def: {}", e))?;
+        self.execute_auto(&auto_fn).map_err(|e| miette::miette!("def: {}", e))?;
         Ok(None)
     }
 
@@ -4786,7 +4812,7 @@ impl Shell {
         if let Some(func_name) = self.hooks.get(event).cloned() {
             let args_vec: Vec<String> = args.iter().map(|s| format!("\"{}\"", s.replace('"', "\\\""))).collect();
             let call = format!("{}({})", func_name, args_vec.join(", "));
-            if let Err(e) = self.session_run(&call) {
+            if let Err(e) = self.execute_auto(&call) {
                 eprintln!("hook {}:{}: {}", event, func_name, e);
             }
         }
@@ -4816,7 +4842,12 @@ impl Shell {
 
     /// Check if a name is a registered Auto function
     pub fn has_auto_function(&self, name: &str) -> bool {
-        self.session.functions().contains(&name.to_string())
+        match self.script_engine {
+            ScriptEngine::AutoVm => self.session.as_ref().is_some_and(|session| {
+                session.functions().iter().any(|function| function == name)
+            }),
+            ScriptEngine::Av => self.av_session.has_function(name),
+        }
     }
 
     /// Get Auto function by name
@@ -4847,7 +4878,7 @@ impl Shell {
     fn import_module(&mut self, module: &str) -> Result<Option<String>> {
         // Try to import from stdlib
         let module_path = format!("use auto:{}:*", module);
-        match self.session_run(&module_path) {
+        match self.execute_auto(&module_path) {
             Ok(_) => Ok(None),
             Err(e) => Err(miette::miette!("{}", e)),
         }

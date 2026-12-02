@@ -199,6 +199,7 @@ dependencies = [
  "ace-foreign-contract",
  "ace-lowering",
  "ace-source-query",
+ "auto-tool-execution",
  "base64",
  "blake3",
  "cranelift-codegen",
@@ -225,6 +226,19 @@ name = "ace-semantics-contract"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ace-session-host"
+version = "0.1.0"
+dependencies = [
+ "ace-av",
+ "ace-av-core",
+ "ace-core",
+ "auto-ace-session",
+ "base64",
  "serde",
  "serde_json",
 ]
@@ -608,6 +622,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "auto-ace-session"
+version = "0.1.0"
+
+[[package]]
 name = "auto-ai-agent"
 version = "0.1.0"
 dependencies = [
@@ -782,10 +800,10 @@ dependencies = [
  "ace-core",
  "ace-foreign-contract",
  "ace-lowering",
+ "ace-session-host",
  "ace-source-cte",
  "ace-source-query",
  "auto-lang-core",
- "base64",
  "serde",
  "serde_json",
  "sha2",
@@ -798,6 +816,7 @@ dependencies = [
  "a2r-std",
  "ace-semantics-contract",
  "ansi_term",
+ "auto-ace-session",
  "auto-ast",
  "auto-atom",
  "auto-bindgen",

@@ -74,6 +74,14 @@ impl Role for AutoLangCoder {
 /// policy (Plan 072 M2/S-5: the agent's shell runs under it — `ash
 /// --read-only ask ...` stays read-only).
 pub fn run(args: &[String], policy: ash_core::security::SecurityPolicy) -> Result<()> {
+    run_with_script_engine(args, policy, crate::script_engine::ScriptEngine::default())
+}
+
+pub fn run_with_script_engine(
+    args: &[String],
+    policy: ash_core::security::SecurityPolicy,
+    engine: crate::script_engine::ScriptEngine,
+) -> Result<()> {
     if args.is_empty() {
         eprintln!("usage: ash ask \"<what you want to do>\"");
         std::process::exit(2);
@@ -91,7 +99,7 @@ pub fn run(args: &[String], policy: ash_core::security::SecurityPolicy) -> Resul
 
     // Dedicated shell thread backs both the eval_auto tool and the shell
     // command tools, sharing one session (cwd, definitions persist).
-    let shell_thread = AshCommandShellThread::start_with_policy(policy);
+    let shell_thread = AshCommandShellThread::start_with_script_engine(engine, policy);
     let tx = shell_thread.sender();
 
     let mut agent = Agent::new(AutoLangCoder, client);
@@ -102,12 +110,13 @@ pub fn run(args: &[String], policy: ash_core::security::SecurityPolicy) -> Resul
 
     // Inject the live shell context (cwd / last command / aliases) so the
     // model knows the environment.
-    let context = crate::ai::context::build_context_block(&Shell::new());
+    let shell = Shell::with_script_engine(engine);
+    let context = crate::ai::context::build_context_block(&shell);
     agent.set_context(context);
 
     // Register tools: eval_auto (run AutoLang) + ash commands (system() backs).
     agent.register_tool(EvalAutoTool::new(tx.clone()));
-    let signatures = Shell::new().registry().params();
+    let signatures = shell.registry().params();
     for sig in &signatures {
         if !sig.name.is_empty() {
             agent.register_tool(AshCommandTool::new(sig.clone(), tx.clone()));

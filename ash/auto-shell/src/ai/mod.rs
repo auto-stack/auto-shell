@@ -425,9 +425,17 @@ impl ChatSession {
         policy: ash_core::security::SecurityPolicy,
         proposals: Option<std::sync::mpsc::Sender<String>>,
     ) -> Result<Self, String> {
+        Self::load_with_script_engine(policy, proposals, crate::script_engine::ScriptEngine::default())
+    }
+
+    pub fn load_with_script_engine(
+        policy: ash_core::security::SecurityPolicy,
+        proposals: Option<std::sync::mpsc::Sender<String>>,
+        engine: crate::script_engine::ScriptEngine,
+    ) -> Result<Self, String> {
         let ai_client = AiClient::new().map_err(|e| format!("AI client init: {}", e))?;
         let client: Arc<dyn AgentClient> = Arc::new(ai_client);
-        Ok(Self::build(client, history_path(), proposals, policy))
+        Ok(Self::build(client, history_path(), proposals, policy, engine))
     }
 
     /// Construct with an explicit client and the default history path.
@@ -448,13 +456,14 @@ impl ChatSession {
             path,
             Some(proposals),
             ash_core::security::SecurityPolicy::default(),
+            crate::script_engine::ScriptEngine::default(),
         )
     }
 
     /// Construct from an explicit client + history file path. Builds the
     /// agent, registers tools, and preloads persisted text turns.
     pub fn with_client_and_path(client: Arc<dyn AgentClient>, path: PathBuf) -> Self {
-        Self::build(client, path, None, ash_core::security::SecurityPolicy::default())
+        Self::build(client, path, None, ash_core::security::SecurityPolicy::default(), crate::script_engine::ScriptEngine::default())
     }
 
     fn build(
@@ -462,18 +471,15 @@ impl ChatSession {
         path: PathBuf,
         proposals: Option<std::sync::mpsc::Sender<String>>,
         policy: ash_core::security::SecurityPolicy,
+        engine: crate::script_engine::ScriptEngine,
     ) -> Self {
         let messages = load_messages(&path);
         // Plan 072 M2 (S-5): the agent's shell runs under the interactive
         // session's policy — previously a fresh default-policy Shell.
-        let shell_thread = AshCommandShellThread::start_with_policy(policy);
+        let shell_thread = AshCommandShellThread::start_with_script_engine(engine, policy);
         let tx = shell_thread.sender();
 
-        // Read the full command set from a fresh Shell. This is a synchronous
-        // context (load() is called from the sync REPL), and Shell::new() does
-        // AutoLang VM init that can't run inside a tokio runtime — so we fetch
-        // the signatures here, not inside register_ash_tools.
-        let command_signatures = crate::shell::Shell::new().registry().params();
+        let command_signatures = crate::shell::Shell::with_script_engine(engine).registry().params();
         let mut agent = Agent::new(Assistant, client.clone());
         // PLAN-083 T-02: pin the thinking level (default off) so tool-call
         // turns don't pay the provider's default-on deep-thinking latency.

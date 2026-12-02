@@ -159,15 +159,30 @@ pub fn get_int(
 
 // ── Path helpers (Plan 318: unified ~/.config/ash/) ──────────────────────
 
+/// User directory for ASH startup files and history.
+pub fn home_dir() -> Option<PathBuf> {
+    home_override().or_else(dirs::home_dir)
+}
+
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    home_override().map(|home| home.join(".config")).or_else(dirs::config_dir)
+}
+
+fn home_override() -> Option<PathBuf> {
+    std::env::var_os("ASH_HOME").filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
 /// The Ash config directory: `~/.config/ash/` (or `%APPDATA%/ash/` fallback).
 /// Creates it if it doesn't exist.
 pub fn ash_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home_dir() {
         candidates.push(home.join(".config").join("ash"));
     }
-    if let Some(cfg) = dirs::config_dir() {
-        candidates.push(cfg.join("ash"));
+    if home_override().is_none() {
+        if let Some(cfg) = config_dir() {
+            candidates.push(cfg.join("ash"));
+        }
     }
     for c in &candidates {
         if c.exists() {
@@ -193,14 +208,14 @@ pub fn config_file(name: &str) -> Option<PathBuf> {
         }
     }
     // 2. Old flat location: ~/.config/<name> (e.g. ~/.config/ash.at)
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home_dir() {
         let p = home.join(".config").join(name);
         if p.exists() {
             return Some(p);
         }
     }
     // 3. Old platform-config flat: %APPDATA%/<name>
-    if let Some(cfg) = dirs::config_dir() {
+    if let Some(cfg) = config_dir() {
         let p = cfg.join(name);
         if p.exists() {
             return Some(p);

@@ -28,6 +28,7 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 
 use crate::cmd::Signature;
+use crate::script_engine::ScriptEngine;
 use crate::shell::Shell;
 
 /// Dangerous command patterns an Agent must never run directly. If a rebuilt
@@ -96,9 +97,16 @@ impl AshCommandShellThread {
     /// Shell was a fresh default-policy one — `ash --read-only` / `--sandbox`
     /// did not constrain AI-initiated commands.
     pub fn start_with_policy(policy: ash_core::security::SecurityPolicy) -> Self {
+        Self::start_with_script_engine(ScriptEngine::default(), policy)
+    }
+
+    pub fn start_with_script_engine(
+        engine: ScriptEngine,
+        policy: ash_core::security::SecurityPolicy,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<CmdRequest>();
         std::thread::spawn(move || {
-            let mut shell = Shell::new();
+            let mut shell = Shell::with_script_engine(engine);
             shell.set_policy(policy);
             // Loop until all senders are dropped (recv returns None).
             while let Ok(req) = rx.recv() {
@@ -944,6 +952,32 @@ mod tests {
         // Malformed code should surface as a ToolError, not panic.
         let result = eval_auto_run("fn broken(").await;
         assert!(result.is_err(), "syntax error should be an error");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn av_tool_thread_carries_values_and_applies_the_selected_policy() {
+        let start = std::time::Instant::now();
+        let thread = AshCommandShellThread::start_with_script_engine(
+            ScriptEngine::Av,
+            ash_core::security::SecurityPolicy {
+                read_only: true,
+                ..Default::default()
+            },
+        );
+        let tool = EvalAutoTool::new(thread.sender());
+        let code = "fn multiply(n int) int { return n * 7 }\nvar carried = multiply(6)\ncarried";
+        let calculated = tool.execute(&json!({"code": code})).await.unwrap();
+        assert_eq!(calculated.content.trim(), "42");
+        let path = std::env::temp_dir().join(format!("ash-085-worker-denied-{}.txt", std::process::id()));
+        let command = format!("touch \"{}\"", path.to_string_lossy().replace('\\', "/"));
+        let code = format!("system({})", serde_json::to_string(&command).unwrap());
+        let denied = tool.execute(&json!({"code": code})).await;
+        assert!(!path.exists(), "the denied write created {}", path.display());
+        assert!(denied.unwrap_err().to_string().contains("shell.denied"));
+        let recovered = tool.execute(&json!({"code": "carried"})).await.unwrap();
+        assert_eq!(recovered.content.trim(), "42");
+        eprintln!("timing av_tool_thread_carries_values_and_applies_the_selected_policy: {} ms", start.elapsed().as_millis());
     }
 
     #[tokio::test]

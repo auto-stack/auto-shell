@@ -6,9 +6,7 @@
 //! contains — the editor echoes the script back), the `ASH_ENGINE_TRACE`
 //! records, files on disk and the child processes' liveness.
 //!
-//! An interactive `ash` reads the user's home as any interactive start does
-//! (`~/.ashrc`, config, plugins); the process is ended rather than exited, so
-//! no history is written there.
+//! Each process uses a scratch ASH home for startup files and history.
 
 #[path = "support/console_driver.rs"]
 mod console_driver;
@@ -250,7 +248,7 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
                 child.screen()
             );
             let screen = child.screen();
-            let diagnostic = last_diagnostic(&screen);
+            let diagnostic = last_diagnostic(&screen).split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
                 diagnostic.contains("bind diagnostic `source.undefined`"),
                 "an undefined name is a bind diagnostic: {diagnostic}"
@@ -311,7 +309,8 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
             let diagnostic = last_diagnostic(&screen);
             assert!(
                 diagnostic.contains("bind diagnostic `source.shell-host-argument`")
-                    && diagnostic.contains("(`u8`): only `int` has a typed read")
+                    && diagnostic.contains("cannot carry a value of type `list`")
+                    && diagnostic.contains("`u8`): only `int` has a typed read")
                     && diagnostic.contains("(in the session's declarations or saves around it)"),
                 "the save of a `u8` list is refused by name at no line of the submission: {diagnostic}"
             );
@@ -381,6 +380,62 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
             other.close();
         },
     );
+}
+
+#[test]
+fn explicit_av_uses_one_session_for_startup_imports_prompt_and_editors() {
+    timed("explicit_av_uses_one_session_for_startup_imports_prompt_and_editors", || {
+        use std::fs;
+
+        let scratch = Scratch::new("all-entrypoints");
+        let env = scratch.env();
+        let home = scratch.root.join("home");
+        let config = home.join(".config/ash");
+        let plugin = config.join("plugins/fixture");
+        let functions = config.join("functions");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::create_dir_all(&functions).unwrap();
+        fs::write(home.join(".ashrc"), "fn rc_value() int { return 17 }\n").unwrap();
+        fs::write(plugin.join("plugin.at"), "plugin { name: \"fixture\"\n version: \"1.0.0\"\n contributions: { functions: true }\n}\n").unwrap();
+        fs::write(plugin.join("functions.ash"), "fn plugin_value() int { return 23 }\n").unwrap();
+        fs::write(scratch.cwd.join("library.ash"), "fn imported_value() int { return 42 }\n").unwrap();
+        fs::write(functions.join("autoloaded.at"), "fn autoloaded() int { return 7314 }\n").unwrap();
+        let autovm_trace = scratch.root.join("autovm.log");
+        fs::write(&autovm_trace, "").unwrap();
+
+        let child = ConsoleChild::spawn(&ash_bin(), &["--script-engine", "av"], &scratch.cwd, &env);
+        at_prompt(&child);
+        let line = |input: &str| {
+            child.type_text(input);
+            child.enter();
+        };
+        line("source library.ash");
+        assert!(child.wait_until(|_| scratch.trace().len() >= 3), "missing startup/source records: {:?}\n{}", scratch.trace(), child.screen());
+        line("autoloaded");
+        assert!(child.wait_for("7314") && child.wait_for_prompt(), "autoloaded function: {}", child.screen());
+        line(r#"print("prompt-" + rc_value().to_str())"#);
+        assert!(child.wait_for("prompt-17"), "prompt: {}", child.screen());
+        assert!(child.wait_for_prompt(), "prompt after direct input: {}", child.screen());
+        child.submit(r#"var carried = imported_value() + plugin_value()
+print("editor-" + carried.to_str())"#);
+        assert!(child.wait_for("editor-65"), "F2: {}", child.screen());
+        let inline_prompt = |screen: &str| matches!(screen.lines().last(), Some(">" | "#"));
+        assert!(child.wait_until(inline_prompt), "prompt after F2: {}", child.screen());
+        child.ctrl_o();
+        assert!(child.wait_until(|screen| screen.contains("Esc ")), "Ctrl+O editor: {}", child.screen());
+        child.type_text(r#"print("once-" + carried.to_str())"#);
+        child.ctrl_enter();
+        assert!(child.wait_for("once-65"), "Ctrl+O result: {}", child.screen());
+        assert!(child.wait_until(inline_prompt), "prompt after Ctrl+O: {}", child.screen());
+        line("exit");
+        assert!(child.wait_until(|_| child.exit_code() == Some(0)), "graceful exit: {}", child.screen());
+        child.close();
+
+        let trace = scratch.trace();
+        assert_eq!(trace.len(), 8, "{trace:?}");
+        assert!(trace.iter().all(|event| event == "engine=av entry=repl outcome=ok"), "{trace:?}");
+        assert!(fs::read_to_string(autovm_trace).unwrap().is_empty());
+    });
 }
 
 /// R-32: the lane accepts a declaration whose body opens on a later line —

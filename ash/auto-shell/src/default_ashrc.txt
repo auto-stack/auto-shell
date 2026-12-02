@@ -17,14 +17,14 @@
 // Edit this file and restart ash (or run `source ~/.ashrc`) to apply changes.
 
 // ── greet — say hello to someone ──
-fn greet(name) {
+fn greet(name str) void {
     print("hello, " + name + "!")
 }
 
 // ── countdown — count down from n to 1 ──
-fn countdown(n) {
+fn countdown(n int) void {
     var i = n
-    while (i > 0) {
+    for i > 0 {
         print(i)
         i = i - 1
     }
@@ -32,12 +32,12 @@ fn countdown(n) {
 }
 
 // ── banner — print a decorated banner line ──
-fn banner(text) {
+fn banner(text str) void {
     print("=== " + text + " ===")
 }
 
 // ── host_info — show the machine name via system() ──
-fn host_info() {
+fn host_info() void {
     print(system("hostname"))
 }
 

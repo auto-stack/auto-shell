@@ -382,6 +382,11 @@ impl ConsoleChild {
         self.press(VK_F2, 0x3C, 0, 0);
     }
 
+    /// Ctrl+O: open the one-shot editor from the command prompt.
+    pub fn ctrl_o(&self) {
+        self.press(b'O' as u16, 0x18, 0x0f, LEFT_CTRL_PRESSED);
+    }
+
     /// Ctrl+Enter: run the editor's buffer.
     pub fn ctrl_enter(&self) {
         self.press(VK_RETURN, 0x1C, b'\r' as u16, LEFT_CTRL_PRESSED);
@@ -558,10 +563,13 @@ impl Scratch {
     /// The environment the child runs with: the engine trace always points
     /// at the scratch tree (set here, so a parent value never leaks in).
     pub fn env(&self) -> Vec<(String, String)> {
-        vec![(
-            "ASH_ENGINE_TRACE".to_string(),
-            self.trace.to_string_lossy().into_owned(),
-        )]
+        let home = self.root.join("home");
+        std::fs::create_dir_all(&home).expect("isolated ASH home");
+        vec![
+            ("ASH_ENGINE_TRACE".into(), self.trace.to_string_lossy().into_owned()),
+            ("ASH_AUTOVM_TRACE".into(), self.root.join("autovm.log").to_string_lossy().into_owned()),
+            ("ASH_HOME".into(), home.to_string_lossy().into_owned()),
+        ]
     }
 
     /// The engine-dispatch records written so far, one per line.

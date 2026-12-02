@@ -5,7 +5,6 @@ use reedline::{
     KeyCode, KeyModifiers, Reedline, ReedlineEvent, ReedlineMenu, Signal, Vi,
 };
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::menu::{AshMenu, AshMenuConfig};
@@ -35,18 +34,23 @@ pub struct Repl {
     /// agent queues non-readonly commands here; each turn drains them for a
     /// user verdict ([Enter] run / [e] replace / anything else cancel).
     ai_proposals: Option<std::sync::mpsc::Receiver<String>>,
-    /// PLAN-084 T-03: the interactive session on the `av` candidate — `None`
-    /// on the default engine, whose session lives in the AutoVM itself.
-    av_session: Option<auto_shell::script_session::AvSession>,
-    /// The cancel flag of the `av` run in flight; the Ctrl+C handler raises
-    /// it (`auto_shell::signal::AvRunGuard`).
-    av_cancel: Arc<AtomicBool>,
+
 }
 
 impl Repl {
     /// Create a new REPL instance
     pub fn new() -> Result<Self> {
-        let mut shell = Shell::new();
+        Self::with_script_engine(ScriptEngine::default(), Default::default())
+    }
+
+    pub fn with_script_engine(
+        engine: ScriptEngine,
+        policy: ash_core::security::SecurityPolicy,
+    ) -> Result<Self> {
+        let mut shell = Shell::with_script_engine(engine);
+        if engine == ScriptEngine::Av && policy.active() {
+            shell.set_policy(policy.clone());
+        }
         // Plan 037 M2.1: inject the TUI render hook so structured data renders
         // as ratatui tables (decoupled from Shell via the RenderHook trait).
         shell.set_render_hook(Box::new(crate::renderer::TuiRenderHook));
@@ -72,7 +76,7 @@ impl Repl {
         // On first start (file missing), seed it with example functions so users
         // discover the feature. Functions defined here register into the
         // persistent session and are callable from the prompt.
-        if let Some(home) = dirs::home_dir() {
+        if let Some(home) = auto_shell::auto_config::home_dir() {
             let rc_path = home.join(".ashrc");
             if rc_path.exists() {
                 let _ = shell.source_file(&rc_path); // silently ignore errors
@@ -90,6 +94,11 @@ impl Repl {
         // are picked up lazily by their respective loaders.
         let plugin_report = auto_shell::plugin::load_all_plugins(&mut shell)?;
         plugin_report.print_to_stderr();
+        if engine == ScriptEngine::AutoVm && policy.active() {
+            shell.set_policy(policy);
+        }
+
+        shell.enable_script_interrupts();
 
         // Set up history file (configurable size)
         let history_path = Self::get_history_path()?;
@@ -136,7 +145,7 @@ impl Repl {
                 return true;
             }
             // Fallback: check ~/.ashrc for "set editing-mode vi"
-            if let Some(home) = dirs::home_dir() {
+            if let Some(home) = auto_shell::auto_config::home_dir() {
                 let rc = home.join(".ashrc");
                 if let Ok(content) = std::fs::read_to_string(&rc) {
                     return content.lines().any(|line| {
@@ -208,8 +217,6 @@ impl Repl {
             mode_state: Default::default(),
             chat: None,
             ai_proposals: None,
-            av_session: None,
-            av_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -219,15 +226,11 @@ impl Repl {
     /// carries the session's bindings by text between them.
     pub fn set_script_engine(&mut self, engine: ScriptEngine) {
         self.shell.set_script_engine(engine);
-        self.av_session = match engine {
-            ScriptEngine::Av => Some(auto_shell::script_session::AvSession::new()),
-            ScriptEngine::AutoVm => None,
-        };
     }
 
     /// Get the path to the history file
     fn get_history_path() -> Result<PathBuf> {
-        let mut history_path = dirs::home_dir()
+        let mut history_path = auto_shell::auto_config::home_dir()
             .ok_or_else(|| miette::miette!("Could not determine home directory"))?;
 
         history_path.push(".auto-shell-history");
@@ -429,9 +432,10 @@ impl Repl {
         // security policy (`--read-only`/`--sandbox` constrain AI commands).
         if self.chat.is_none() {
             let (ptx, prx) = std::sync::mpsc::channel::<String>();
-            match auto_shell::ai::ChatSession::load_secured(
+            match auto_shell::ai::ChatSession::load_with_script_engine(
                 self.shell.policy.clone(),
                 Some(ptx),
+                self.shell.script_engine(),
             ) {
                 Ok(session) => {
                     self.chat = Some(session);
@@ -834,17 +838,9 @@ impl Repl {
     /// process per script instead of reusing this.
     fn execute_script_with_header(&mut self, content: &str) -> i32 {
         let start = std::time::Instant::now();
-        let exit_code = match self.av_session.take() {
-            // PLAN-084 T-03: the candidate runs the submission as its own
-            // program inside the interactive session (taken out for the run:
-            // the run borrows the shell, the session borrows nothing of it).
-            Some(mut session) => {
-                let cancel = Arc::clone(&self.av_cancel);
-                let code = self.execute_av_submission(content, &mut session, &cancel);
-                self.av_session = Some(session);
-                code
-            }
-            None => self.execute_default_submission(content),
+        let exit_code = match self.shell.script_engine() {
+            ScriptEngine::Av => self.execute_av_submission(content),
+            ScriptEngine::AutoVm => self.execute_default_submission(content),
         };
         let elapsed = start.elapsed();
         let term_width = crossterm::terminal::size().map(|(w, _)| w).unwrap_or(0);
@@ -889,26 +885,18 @@ impl Repl {
     /// and exits, the callback returns, and the run ends as cancelled —
     /// nothing after that point in the script runs. The session changes
     /// only on success.
-    fn execute_av_submission(
-        &mut self,
-        content: &str,
-        session: &mut auto_shell::script_session::AvSession,
-        cancel: &Arc<AtomicBool>,
-    ) -> i32 {
-        use std::sync::atomic::Ordering;
-        cancel.store(false, Ordering::SeqCst);
-        let _guard = auto_shell::signal::AvRunGuard::new(cancel);
-        match self
-            .shell
-            .execute_script_in_session(content, session, Some(cancel.as_ref()))
-        {
+    fn execute_av_submission(&mut self, content: &str) -> i32 {
+        match self.shell.execute_av_editor(content) {
             RunOutcome::Success => 0,
             RunOutcome::Cancelled => {
                 println!("  已取消");
                 130
             }
             RunOutcome::Exit(code) => code,
-            RunOutcome::Failed(code) => code,
+            RunOutcome::Failed(message) => {
+                eprintln!("Error: {message}");
+                1
+            }
         }
     }
 

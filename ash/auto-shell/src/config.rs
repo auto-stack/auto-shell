@@ -158,7 +158,7 @@ impl AshShellConfig {
         }
 
         // 2. Fall back to ash.toml (TOML, backward compat).
-        let config_path = dirs::config_dir()
+        let config_path = crate::auto_config::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("ash.toml");
 

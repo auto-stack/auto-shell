@@ -91,6 +91,14 @@ impl Sandbox {
             .map(str::to_owned)
             .collect()
     }
+
+    fn autovm_events(&self) -> Vec<String> {
+        fs::read_to_string(self._root.join("autovm.log"))
+            .expect("read prepared AutoVM observation file")
+            .lines()
+            .map(|line| line.split_once(" autovm=").expect("AutoVM event").1.to_owned())
+            .collect()
+    }
 }
 
 impl Drop for Sandbox {
@@ -117,6 +125,11 @@ fn ash(sb: &Sandbox, args: &[&str], stdin: Option<&str>) -> Run {
     let stdin: Option<String> = stdin.map(str::to_owned);
     let trace = sb.trace.clone();
     let cwd = sb.cwd.clone();
+    let home = sb._root.join("home");
+    fs::create_dir_all(&home).expect("isolated ASH home");
+    let autovm_trace = sb._root.join("autovm.log");
+    fs::OpenOptions::new().create(true).append(true).open(&autovm_trace)
+        .expect("prepare AutoVM observation file");
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut command = Command::new(program);
@@ -124,6 +137,8 @@ fn ash(sb: &Sandbox, args: &[&str], stdin: Option<&str>) -> Run {
             .args(&argv)
             .current_dir(&cwd)
             .env("ASH_ENGINE_TRACE", &trace)
+            .env("ASH_AUTOVM_TRACE", &autovm_trace)
+            .env("ASH_HOME", &home)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(if stdin.is_some() {
@@ -152,6 +167,64 @@ fn ash(sb: &Sandbox, args: &[&str], stdin: Option<&str>) -> Run {
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         code: output.status.code().unwrap_or(-1),
     }
+}
+
+#[test]
+fn explicit_av_has_no_old_lifecycle_events_with_same_binary_positive_control() {
+    timed("explicit_av_has_no_old_lifecycle_events_with_same_binary_positive_control", || {
+        let source = "print(system(\"echo result\"))\n";
+        let av = Sandbox::new();
+        let file = av.script("fixture.ash", source);
+        let file = file.to_str().unwrap();
+        for (args, input, expected) in [
+            (vec!["-s"], Some(source), &b"result\n"[..]),
+            (vec![file], None, &b"result\n"[..]),
+            (vec!["-c", "source ../scripts/fixture.ash"], None, &b"result\n"[..]),
+            (vec!["-c", "../scripts/fixture.ash"], None, &b"result\n\n"[..]),
+        ] {
+            let run = ash(&av, &[&["--script-engine", "av"][..], &args].concat(), input);
+            assert_eq!((run.code, run.stdout.as_slice(), run.stderr.as_str()), (0, expected, ""), "{args:?}");
+        }
+        let error = ash(&av, &["--script-engine", "av", "-s"], Some("missing_085_function()\n"));
+        assert_eq!(error.code, 1);
+        assert!(error.stderr.contains("script engine 'av'"));
+        let plain = ash(&av, &["--script-engine", "av", "-c", "echo rust"], None);
+        assert_eq!((plain.code, plain.stdout.as_slice()), (0, &b"rust\n"[..]));
+        assert_eq!(av.trace().len(), 5, "plain Rust command does not dispatch");
+        assert!(av.trace().iter().all(|line| line.starts_with("engine=av ")));
+        assert!(av.autovm_events().is_empty());
+
+        let old = Sandbox::new();
+        let result = ash(&old, &["--script-engine", "autovm", "-s"], Some(source));
+        assert_eq!((result.code, result.stdout.as_slice()), (0, &b"result\n"[..]));
+        assert_eq!(old.autovm_events(), ["initialize", "register", "dispatch"]);
+    });
+}
+
+#[test]
+fn embedded_av_shares_state_with_smart_command_and_preserves_shell_boundaries() {
+    use auto_shell::script_engine::ScriptEngine;
+    use auto_shell::smart_command::{config::SmartCommandSpec, executor};
+    use auto_shell::Shell;
+
+    timed("embedded_av_shares_state_with_smart_command_and_preserves_shell_boundaries", || {
+        let scratch = Sandbox::new();
+        let body = scratch.script("body.ash", "var marker = system(\"echo $1\")\n");
+        let library = scratch.script("library.ash", "fn base() int { return 39 }\n");
+        let mut spec = SmartCommandSpec::new("fixture", "fixture");
+        spec.body = "body.ash".into();
+        spec.source_path = Some(body.with_file_name("command.at"));
+        let mut shell = Shell::with_script_engine(ScriptEngine::Av);
+        shell.source_file(&library).unwrap();
+        assert!(shell.has_auto_function("base"));
+        assert_eq!(shell.eval_auto("base() + 3").unwrap().as_deref(), Some("42"));
+        executor::execute(&spec, &["argument".to_owned()], &mut shell).unwrap();
+        assert_eq!(shell.eval_auto("marker").unwrap().as_deref(), Some("argument"));
+
+        let mut another = Shell::with_script_engine(ScriptEngine::Av);
+        assert!(!another.has_auto_function("base"));
+        assert!(another.eval_auto("marker").is_err());
+    });
 }
 
 /// Run a test body and report its wall time (setup and cleanup included:

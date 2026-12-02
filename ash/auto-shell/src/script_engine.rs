@@ -60,6 +60,23 @@ impl ScriptEntry {
     }
 }
 
+/// Observe the old runtime itself, including calls outside script-file dispatch.
+pub(crate) fn trace_autovm(event: &str) {
+    use std::io::Write;
+
+    let Some(path) = std::env::var_os("ASH_AUTOVM_TRACE") else {
+        return;
+    };
+    let line = format!(
+        "pid={} thread={:?} autovm={event}\n",
+        std::process::id(),
+        std::thread::current().id(),
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

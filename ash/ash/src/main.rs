@@ -9,10 +9,25 @@ use std::path::PathBuf;
 /// builds a `Shell` (`-c`, `-s`, script, REPL)
 /// must call this so terminal-dependent commands (`less`/`more`/`color`) and
 /// structured rendering behave identically to before the crate split.
-fn wire_shell(shell: &mut auto_shell::Shell) {
+fn prepare_shell(
+    engine: ScriptEngine,
+    policy: ash_core::security::SecurityPolicy,
+) -> auto_shell::Shell {
+    let mut shell = auto_shell::Shell::with_script_engine(engine);
     shell.set_render_hook(Box::new(ash::frontend::renderer::TuiRenderHook));
     shell.set_pager_hook(Box::new(ash::frontend::commands::TuiPagerHook));
     shell.register_commands(ash::frontend::commands::terminal_commands());
+    match engine {
+        ScriptEngine::Av => {
+            shell.set_policy(policy);
+            shell.load_env_persistence();
+        }
+        ScriptEngine::AutoVm => {
+            shell.load_env_persistence();
+            shell.set_policy(policy);
+        }
+    }
+    shell
 }
 
 fn main() -> Result<()> {
@@ -106,10 +121,10 @@ fn main() -> Result<()> {
             // Plan 029 §6: `ash ask "<nl>"` — NL→AutoLang. Generates and runs
             // an AutoLang script via the cloud model + eval_auto tool.
             "ask" => {
-                let ask_args: Vec<String> = args[i + 1..].to_vec();
+                let ask_args = without_script_engine_flag(&args[i + 1..]);
                 // Plan 072 M2 (S-5): the agent's shell runs under the CLI
                 // security policy.
-                return auto_shell::ai::ask::run(&ask_args, policy);
+                return auto_shell::ai::ask::run_with_script_engine(&ask_args, policy, script_engine);
             }
             "--json" => {
                 // Already handled by the global pre-scan; skip here.
@@ -140,11 +155,7 @@ fn main() -> Result<()> {
                     std::process::exit(2); // usage error
                 }
                 let command = &args[i + 1];
-                let mut shell = auto_shell::Shell::new();
-                wire_shell(&mut shell); // Plan 037 M2.2: hooks + terminal commands
-                shell.load_env_persistence(); // Plan 309 Task 1.2 P4: apply ~/.config/ash/env.at
-                // Plan 008: apply CLI security policy.
-                shell.set_policy(std::mem::take(&mut policy));
+                let mut shell = prepare_shell(script_engine, std::mem::take(&mut policy));
                 match shell.execute_for_agent(command, json_mode, bash_compat) {
                     Ok(output) => {
                         if let Some(s) = output {
@@ -175,18 +186,12 @@ fn main() -> Result<()> {
                     eprintln!("ash: failed to read stdin: {}", e);
                     std::process::exit(1);
                 }
-                let mut shell = auto_shell::Shell::new();
-                wire_shell(&mut shell); // Plan 037 M2.2: hooks + terminal commands
-                shell.load_env_persistence();
+                let mut shell = prepare_shell(script_engine, std::mem::take(&mut policy));
                 // Plan 007: --json serializes each command's output as a JSON
                 // line (NDJSON) for agent consumers.
                 shell.set_json_output(json_mode);
                 // Plan 036 P1: --bash-compat renders structured commands as text.
                 shell.set_bash_compat(bash_compat);
-                // Plan 008: apply CLI security policy.
-                shell.set_policy(std::mem::take(&mut policy));
-                // PLAN-084: the selected script engine (default: unchanged).
-                shell.set_script_engine(script_engine);
                 shell.execute_script_content_as(&input, ScriptEntry::Stdin)?;
                 // Plan 011: honor AutoLang `exit(code)`.
                 if shell.script_exit_requested() {
@@ -270,18 +275,12 @@ fn main() -> Result<()> {
             std::process::exit(1);
         }
 
-        let mut shell = auto_shell::Shell::new();
-        wire_shell(&mut shell); // Plan 037 M2.2: hooks + terminal commands
-        shell.load_env_persistence();
+        let mut shell = prepare_shell(script_engine, std::mem::take(&mut policy));
         // Plan 007: --json serializes each command's output as a JSON
         // line (NDJSON) for agent consumers.
         shell.set_json_output(json_mode);
         // Plan 036 P1: --bash-compat renders structured commands as text.
         shell.set_bash_compat(bash_compat);
-        // Plan 008: apply CLI security policy.
-        shell.set_policy(std::mem::take(&mut policy));
-        // PLAN-084: the selected script engine (default: unchanged).
-        shell.set_script_engine(script_engine);
         // Plan 034 Bug 2: pass positional args to the script ($1, $@, $#).
         let script_args: Vec<String> = without_script_engine_flag(&args[(i + 1)..]);
         shell.set_script_args(script_args);
@@ -319,14 +318,7 @@ fn main() -> Result<()> {
     println!("Type 'exit' or press Ctrl+D to exit");
     println!();
 
-    let mut repl = ash::frontend::Repl::new()?;
-    // Plan 008: apply CLI security policy to the REPL shell too.
-    if policy.active() {
-        repl.set_policy(policy);
-    }
-    // PLAN-084 T-03: the selected engine carries into the interactive
-    // AutoScript session (the default stays the historical path).
-    repl.set_script_engine(script_engine);
+    let mut repl = ash::frontend::Repl::with_script_engine(script_engine, policy)?;
     repl.run()?;
 
     Ok(())

@@ -1,13 +1,13 @@
-# Spec：ash 脚本运行时——引擎选路与 ACE/AV 候选路径
+# Spec：ash 脚本运行时——引擎选路与 Windows ACE/AV
 
 - 规范 ID：`docs/specs/script-runtime.md`（SD-01，PLAN-084 建立；本仓首个 module Spec）
-- 实现：`ash/auto-shell/src/script_engine.rs`、`ash/auto-shell/src/script_engine_av.rs`、`ash/auto-shell/src/script_session.rs`（`AvSession`、`StateCarry`、`RunOutcome`）、`ash/auto-shell/src/signal.rs`（`AvRunGuard`、`run_cancelled`）、`ash/auto-shell/src/shell.rs`（`execute_script_content_as`、`execute_script_in_session`、`execute_capture_for_av`、`execute_query_for_av`）、`ash/auto-shell/src/host.rs`（退出锁存）、`ash/ash/src/frontend/repl.rs`（`set_script_engine`）、`ash/ash/src/main.rs`、`ash-core/src/cmd/external.rs`（`execute_external_if`、`not_started`/`ProgramNotFound`）、`ash-core/src/security.rs`（`DeniedReason` 作为诊断，供调用方按类型区分拒绝）
+- 实现：`ash/auto-shell/src/script_engine.rs`、`script_engine_av.rs`、`script_session.rs`、`shell.rs`、`host.rs`、`signal.rs`，以及 CLI 的 `ash/ash/src/main.rs`、`frontend/repl.rs`。AI 工作线程的选路见 `ash/auto-shell/src/ash_command_tool.rs`。
 - 设计依据：[设计 041](../../designs/041-ace-script-runtime.md)、[设计 039](../../designs/039-shell-structured-interop.md)
-- 状态：全部交付。引擎选路、预处理复用、错误映射、观察面、平台契约、Shell 宿主回调、结构化值、交互会话与执行中取消都已实测，逐项见 §7（每行注明判据是用例还是代码路径）。来源计划：[PLAN-084](../plans/archive/084-ace-av-script-pilot.md) §8。宿主回调车道由 auto-lang 的 PLAN-1150 交付，状态携带内建由 auto-lang 的 PLAN-1157 交付。
+- 依据：[PLAN-084](../plans/archive/084-ace-av-script-pilot.md) 与 PLAN-085。auto-lang 的 PLAN-1150 提供宿主回调，PLAN-1157 提供状态携带。
 
 ## 1. 范围
 
-约束 `ash -s` 与 `ash <script>` 用哪个引擎求值 Auto 脚本，显式选择 ACE/AV 候选路径时的输入、输出、结局和支持范围，以及候选路径上的交互式 AutoScript（F2 编辑器）会话与执行中取消。不约束 `ash -c`（Rust 命令路径）、命令管道与 Atom 数据面，也不承诺旧脚本在 AV 上的完整兼容。
+覆盖 Windows `ash` CLI 与 Rust `auto_shell::Shell` 的 Auto 脚本和表达式入口。保留现行发布默认与平台范围。旧脚本语义和语言能力差额见 §7。纯 Rust 命令及 Atom 管道仍使用 Shell 自身执行路径。
 
 ## 2. 引擎选路
 
@@ -18,17 +18,20 @@
 | 候选 | `av`：经 `auto_lang_ace_host::shell_bridge::run_shell_script`（auto-lang PLAN-1150）显式执行。脚本按普通 Auto 源码车道编译，顶层语句就是脚本体 |
 | 未知名或缺值 | stderr 输出 `ash: --script-engine: …`，退出码 2，脚本不执行 |
 | 脚本参数 | 标志及其值不是脚本参数，不出现在 `$@` |
-| `ash -c` | Rust 命令路径，不受标志影响 |
-| 交互式会话 | `av`：`ash --script-engine av` 没有脚本入口时启动交互会话，F2 编辑器的每次提交作为一个程序在候选上运行（入口 `repl`），绑定经状态携带内建在提交之间保留（§6「会话携带」），Ctrl+C 取消在途的运行（§6「取消」）。提示符处直接输入的行、Ctrl+O 与 AI 对话走原来的路径，不受标志影响。`autovm`：历史行为 |
+| `ash -c` | 普通命令继续走 Rust。表达式或命令间接执行脚本时使用所选引擎。 |
+| 交互式会话 | Windows 上显式选择 AV 后，启动文件、插件函数、`source`、函数自动加载、提示符、F2 和 Ctrl+O 共享所属 Shell 的 AV 会话。启动文件和持久环境在所选引擎下处理。 |
+| 嵌入与工具 | `Shell::with_script_engine` 在构造前选路。SmartCommand 使用调用方 Shell，AI 工具线程持有独立 Shell 并继承引擎和权限。 |
 
-选路永不隐式发生：引擎只由这个标志决定，失败不会改选另一个引擎。
+AV 的 Shell 从构造到退出没有旧会话初始化、旧宿主注册和旧执行器派发。旧会话在明确使用 AutoVM 的首次求值时初始化。选路由命令行或 Rust 调用决定，执行失败保留所选引擎。
+
+`ASH_HOME` 可指定当前进程使用的 ASH 用户目录，供启动文件、配置、插件、函数和交互历史隔离。未设置时沿平台默认位置。
 
 ## 3. 入口与预处理
 
-- 入口有 `ash -s`（stdin）、`ash <script>`（文件；`source` 内建命令走同一入口）与交互式的 F2 编辑器（候选上的一次提交，Ctrl+Enter）。
+- stdin、文件和编辑器完整提交共用脚本预处理。直接表达式在同一会话中返回结果，宿主回调和脚本控制流仍由 AV 执行。
 - 两个引擎共用同一个预处理遍。`>` 五形态按设计 039 展开为 `shell_run(..)` 与 `shell_query(..)`，空行与注释行的处理不变。
 - `autovm`：Auto 块按遍历顺序逐块送入会话，这是历史行为。
-- `av`：整份脚本汇成一个程序（收集模式），遍历结束后执行一次。因此必须在预处理期执行的 heredoc 命令行无法保持输出顺序，在 `av` 上被具名拒绝。交互式的一次提交同理：它与会话的前导和保存尾巴拼成一个程序（§6）。
+- `av`：整份脚本汇成一个程序（收集模式），遍历结束后执行一次。因此必须在预处理期执行的 heredoc 命令行无法保持输出顺序，在 `av` 上被具名拒绝。交互式的一次提交同理：它与会话的前导和保存尾巴拼成一个程序（§6）。仅含声明的提交补入一条无副作用的语句，使 AV 校验并携带声明。
 
 ## 4. `av` 路径的执行与结局
 
@@ -58,6 +61,8 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 ```
 
 `outcome` 为 `ok`、`error`、`empty`、`unsupported/heredoc`、`exit/<code>`、`cancelled`（交互式 `av` 的运行被 Ctrl+C 取消：没有失败诊断，也不锁存），或失败的 `<stage>/<code>`（如 `bind/source.undefined`、`run/av.trap/DivByZero`、`resource/InstrSteps`）。未设置时不记录任何内容。它是引擎归属与零回退的判据。交互式 `av` 的每条记录都是 `engine=av entry=repl`；只有空白或注释的提交记 `empty`、不运行（经代码路径，未单独实测）。回调里嵌套的一次派发也记一行（`entry=repl`、`outcome=denied/host.reentry`），按它的入口算，不是外层入口的记录（§4、§6）。
+
+设置独立的 `ASH_AUTOVM_TRACE=<file>` 可观察实际旧运行时边界。初始化、宿主注册和派发分别记录 `autovm=initialize`、`autovm=register`、`autovm=dispatch`，每条附进程和线程。显式 AV 的旧运行时观测应为空。使用同一二进制显式选 AutoVM 并运行有宿主回调的脚本，确认三个观察点均能触发。
 
 ## 6. 宿主回调与值
 
@@ -91,7 +96,7 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 - 空查询是成功的空列表，脚本继续。
 - 每次调用交回的文本至多 1 MiB（auto-lang 的上限），超限是资源拒绝，不截断成成功。
 
-### 会话携带（交互式 `av`）
+### 会话携带（AV）
 
 六个状态携带内建来自 auto-lang 的 PLAN-1157（`shell.host/1`）：`state_save(key, value)`、`state_load(key)`、`state_load_int(key)`、`state_load_text(key)`、`state_load_bool(key)`、`state_load_float(key)`。ash 的交互会话把它们当作携带表，每次提交由 `AvSession::program` 拼成一个程序：
 
@@ -103,7 +108,7 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 提交自己的前导声明（第一条语句之前的 `fn`、`type`、`enum`）排在读回的绑定之前：语言只允许 `type` 出现在所有语句之前，而读回是语句。`pub` 修饰的声明从 `pub` 起算；`fn` 的参数表不是语句，所以 `fn` 之后、第一条语句之前的 `type`/`enum` 也算前导声明。没有体的 `type` 别名（`type Id = int`）到行尾（或 `;`）为止，也作为块声明携带。有体的声明以闭合大括号结束：大括号可以在声明的下一行（中间隔注释也行），声明头可以跨行（括号未闭合时不按行结束）；行尾既没有大括号、下一行也不以 `{` 开头的才算没有体。其余文本的行号不变（`ProgramLines` 记着三段各占几行）。
 
 - 只有成功的运行改变会话：失败、取消、`exit` 的提交不带走任何东西，先前的绑定照常可读。
-- 新进程是新的会话：第二个 `ash` 读不到第一个的绑定——`state_load_text("greeting")` 得宿主失败 `run/av.error`，消息 `shell.failed: nothing saved under \`greeting\``。
+- 独立 Shell 是新会话。第二个 `ash` 或独立嵌入实例读不到第一个的绑定——`state_load_text("greeting")` 得宿主失败 `run/av.error`，消息 `shell.failed: nothing saved under \`greeting\``。
 - 可携带的值域、拒绝与上限都是 PLAN-1157 的（见 auto-lang `docs/specs/ace-migration/m2-host.md` 的 PLAN-1157 节）。ash 侧的三条后果：
   - 类型里有不可携带叶子的绑定（如 `var narrow = [1u8]`）在保存尾巴处得绑定期诊断 `source.shell-host-argument`（``(`u8`): only `int` has a typed read``），它不落在提交的任何一行上，诊断说「in the session's declarations or saves around it」；整次提交失败——提交里自己的语句也不运行——不提交任何绑定，先前的绑定照常可读；
   - 块声明（`fn`、`type`、`enum`）不走携带表，由前导源码还原；提交里重新声明 `fn X` 或 `type X` 时，携带的同名块不再回放（以提交的为准），绑定 `X` 让出这个名字；提交里声明 `var X` 时，块 `X` 让出；重新声明被携带函数使用的 `type` 时，提交的声明排在其他携带的块之后、读回的绑定之前，携带的函数靠前向引用看到新类型，之后的提交里也保持新定义（实测）；
@@ -124,10 +129,10 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 | 契约面 | 状态 | 说明 |
 |---|---|---|
 | 引擎选路 | 已实测（Windows x64） | §2。「标志不进入 `$@`」只经代码路径，未单独实测 |
-| 预处理复用 | 已实测 | §3。默认引擎下 35 个示例脚本冒烟通过 |
+| 预处理复用 | 已实测 | §3。PLAN-085 的兼容结果覆盖现有示例与插件样例，各项差额按复现与属主记账。 |
 | 错误与退出 | 已实测 | §4 |
 | 观察面 | 已实测 | §5 |
-| 方言 | 子集 | 见下方「`av` 当前的方言」 |
+| 方言 | 子集 | 见下方「`av` 当前的方言」。旧的 `use auto:<module>:*` 在公开 Shell 车道具名拒绝。 |
 | Shell 宿主回调 | 已实测 | §6。六个回调都经 Shell 执行（`export`、`system_status()` 各有用例）；策略拒绝（命令名与路径两级；路径一级逐个检查 Shell 打开的重定向目标，设备名只对 Shell 自己打开的目标不检查；平台打开的路径（pipeline 段、`shell_query`、后台）与单条外部命令里本 Shell 未接管的剩余文本按结构规则整行拒绝，平台打开的行里字面量 `>` 照样拒）与宿主失败结束脚本（`av_path_level_refusal…`、`av_command_that_cannot_run…`、会话 `a_path_level_refusal_ends_a_session_submission`）；命令非零退出是结果；pipeline 的段与后台任务经平台回退、按结果交回（探针，无用例）；回调里 `source` 的嵌套派发被拒、外层继续（探针，无用例） |
 | 结构化值 | 已实测，有边界 | §6。记录可按下标与字段名读；动态值上的限制如上 |
 | 会话 | 已实测（Windows x64），有边界 | §6「会话携带」。跨提交携带文本、`int`、`bool`、`float`、记录、顶层函数与 `type` 声明，后到的 `type`（`fn` 之后、`pub` 修饰的也在内）可用（`v03_…`，十五次提交）；大括号在下一行（含中间隔一行注释）与跨行的声明头也按整段声明携带（`a_declaration_body_on_the_next_line…`）；失败的、`exit` 的、不可携带的、取消的提交不改变会话（`v03_…`、`v04_…`）；没闭合的构造在文本最后一行诊断（`v03_…`）；新进程不继承。边界如 §6 所列 |

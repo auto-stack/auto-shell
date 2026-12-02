@@ -31,6 +31,44 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+pub(crate) const EVAL_RESULT_KEY: &str = "$ash.result";
+
+/// Locate a final expression for the value-returning prompt and tool APIs.
+/// The syntax parser only locates the statement; ACE binds and runs its source.
+pub(crate) fn capture_tail_expression(source: &str) -> Option<String> {
+    use auto_lang_core::ast::{Expr, Stmt};
+
+    // A bare name from an earlier submission need not resolve in the
+    // syntax-only parser, which is unaware of the live AV bindings.
+    let trimmed = source.trim_end();
+    let bare_offset = trimmed.rfind('\n').map_or(0, |offset| offset + 1);
+    let (leading, name) = trimmed.split_at(bare_offset);
+    let name = name.trim().trim_end_matches(';');
+    if name.as_bytes().first().is_some_and(|&byte| is_ident_start(byte))
+        && name.bytes().all(is_ident)
+    {
+        return Some(format!("{leading}state_save(\"{EVAL_RESULT_KEY}\", {name})"));
+    }
+
+    let code = auto_lang_core::parse(source).ok()?;
+    let mut statements = code.stmts.iter().zip(code.source_lines).rev().filter(|(stmt, _)| {
+        !matches!(stmt, Stmt::EmptyLine(_) | Stmt::Comment(_))
+    });
+    let (statement, line) = statements.next()?;
+    if statements.next().is_some_and(|(_, previous)| previous == line) {
+        return None;
+    }
+    let offset = source.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+    let (leading, expression) = source.split_at(offset);
+    let expression = expression.trim_end().trim_end_matches(';');
+    match statement {
+        Stmt::Expr(Expr::Bina(_, auto_val::Op::Asn, _)) => return None,
+        Stmt::Expr(_) => {}
+        _ => return None,
+    }
+    Some(format!("{leading}state_save(\"{EVAL_RESULT_KEY}\", ({expression}\n))"))
+}
+
 /// A carried binding: what the script saved under a key, by the builtin that
 /// reads it back.
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +105,13 @@ impl Carried {
             Carried::Records(json) => json.clone(),
         })
     }
+
+    pub(crate) fn shell_text(&self) -> Option<String> {
+        match self {
+            Self::Text(text) => Some(text.clone()),
+            value => value.json().ok(),
+        }
+    }
 }
 
 /// The table behind `state_save` and the `state_load*` builtins for one run.
@@ -83,8 +128,8 @@ pub enum RunOutcome {
     Cancelled,
     /// `exit(code)` asked for the code.
     Exit(i32),
-    /// A diagnostic was printed and the failure latched.
-    Failed(i32),
+    /// A diagnostic to surface at the entry point. The failure is latched.
+    Failed(String),
 }
 
 /// What a submission declares at its top level.
@@ -99,6 +144,7 @@ struct Declarations {
     /// language lets a `type` stand only there, so the session keeps that
     /// part ahead of the bindings it reads back.
     lead_end: usize,
+    has_statements: bool,
 }
 
 /// Where the parts of an assembled program sit, in lines, so a diagnostic's
@@ -568,6 +614,7 @@ impl<'a> Scanner<'a> {
                 }
             }
         }
+        found.has_statements = self.saw_statement;
         found
     }
 }
@@ -575,6 +622,11 @@ impl<'a> Scanner<'a> {
 /// The top-level declarations of one submission.
 fn declarations(source: &str) -> Declarations {
     Scanner::new(source).scan()
+}
+
+pub(crate) fn declarations_only(source: &str) -> bool {
+    let declared = declarations(source);
+    !declared.has_statements && !declared.blocks.is_empty()
 }
 
 /// Whether a submission holds nothing but whitespace and comments.
@@ -585,7 +637,7 @@ pub fn is_blank_or_comments(source: &str) -> bool {
 }
 
 /// The interactive session: its carry table and its block declarations.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AvSession {
     bindings: BTreeMap<String, Carried>,
     /// Block declarations by name with their first-declared order.
@@ -617,6 +669,18 @@ impl StateCarry for Staged<'_> {
 impl AvSession {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn binding(&self, name: &str) -> Option<&Carried> {
+        self.bindings.get(name)
+    }
+
+    pub(crate) fn has_function(&self, name: &str) -> bool {
+        self.blocks.get(name).is_some_and(|(_, source)| {
+            let mut words = source.split_whitespace();
+            let kind = words.next();
+            kind == Some("fn") || (kind == Some("pub") && words.next() == Some("fn"))
+        })
     }
 
     /// The names carried: block declarations first, then bindings.

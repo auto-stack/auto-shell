@@ -19,7 +19,6 @@ use crate::script_engine::ScriptEntry;
 use crate::script_session::{Carried, RunOutcome, StateCarry};
 use crate::shell::Shell;
 use auto_lang_core::{AceOutcome, AceRunReport};
-use miette::Result;
 use std::sync::atomic::AtomicBool;
 
 /// `exit(code)` on this path: the `av.exit` host failure whose message
@@ -43,49 +42,49 @@ pub(crate) struct RunOptions<'a, 'b> {
     /// has. Diagnostic lines are reported in the text's own terms.
     pub lines: crate::script_session::ProgramLines,
     pub user_lines: usize,
-}
-
-/// Run one rewritten script program on the AV candidate path. The CLI has
-/// no session and no cancel flag; every outcome is recorded and latched by
-/// the run, and nothing is retried on another engine.
-pub(crate) fn run(shell: &mut Shell, program: &str, entry: ScriptEntry) -> Result<()> {
-    run_with(
-        shell,
-        program,
-        entry,
-        RunOptions {
-            cancel: None,
-            carry: None,
-            lines: crate::script_session::ProgramLines::default(),
-            user_lines: program.lines().count(),
-        },
-    );
-    Ok(())
+    /// For a requested expression value, the original program can execute
+    /// when the compiler determines that the expression returns Unit.
+    pub unit_program: Option<&'a str>,
 }
 
 /// One run on the AV candidate path: the console bytes are written before
 /// any diagnostic, then the outcome is recorded and latched.
-pub(crate) fn run_with(
+pub(crate) fn run_with<'a>(
     shell: &mut Shell,
-    program: &str,
+    mut program: &'a str,
     entry: ScriptEntry,
-    options: RunOptions<'_, '_>,
+    options: RunOptions<'a, '_>,
 ) -> RunOutcome {
     let RunOptions {
         cancel,
-        carry,
+        mut carry,
         lines,
         user_lines,
+        unit_program,
     } = options;
-    let report = match execute(shell, program, cancel, carry) {
+    let mut execute_with_carry = |program: &str| match &mut carry {
+        Some(carry) => execute(shell, program, cancel, Some(&mut **carry)),
+        None => execute(shell, program, cancel, None),
+    };
+    let mut result = execute_with_carry(program);
+    if let (Some(original), Ok(report)) = (unit_program, &result) {
+        // This is a binding rejection, before any script or host dispatch.
+        if matches!(&report.outcome, AceOutcome::Diagnostic { stage, code, message, .. }
+            if stage == "bind" && code == "source.shell-host-argument"
+                && message.ends_with("`state_save` has no overload for (str, unit)"))
+        {
+            program = original;
+            result = execute_with_carry(program);
+        }
+    }
+    let report = match result {
         Ok(report) => report,
         Err(code) => {
-            shell.av_script_failed(
+            return shell.av_script_failed(
                 entry,
                 code,
                 "the reference ACE executor is not available in this process",
             );
-            return RunOutcome::Failed(1);
         }
     };
 
@@ -109,22 +108,18 @@ pub(crate) fn run_with(
                     shell.av_script_exit(entry, code);
                     RunOutcome::Exit(code)
                 }
-                None => {
-                    shell.av_script_failed(entry, EXIT_CODE, message);
-                    RunOutcome::Failed(1)
-                }
+                None => shell.av_script_failed(entry, EXIT_CODE, message),
             }
         }
         // A run cancelled through its flag is not a failure: the dispatch is
         // recorded and no error latch is set.
         AceOutcome::Cancelled => {
-            shell.trace_script_engine(crate::script_engine::ScriptEngine::Av, entry, "cancelled");
+            shell.av_script_cancelled(entry);
             RunOutcome::Cancelled
         }
         failed => {
             let (code, message) = render(failed, program, lines, user_lines);
-            shell.av_script_failed(entry, &code, &message);
-            RunOutcome::Failed(1)
+            shell.av_script_failed(entry, &code, &message)
         }
     }
 }
