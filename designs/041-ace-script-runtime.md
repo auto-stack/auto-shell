@@ -1,6 +1,6 @@
 # 041 — AutoShell 的 ACE 脚本运行时
 
-> 决策日期 2026-11-28。当前 `ash` 仍嵌入 AutoVM。首轮 AV 接入见 [PLAN-084](../docs/plans/archive/084-ace-av-script-pilot.md)。
+> 决策日期 2026-11-28，替换路线更新于 2026-12-02。Windows 可显式启用 AV 执行所有脚本入口。 [PLAN-085](../docs/plans/archive/085-ace-av-windows-entrypoints.md) · [当前运行时规范](../docs/specs/script-runtime.md)
 
 ## 1. 应用与脚本的职责
 
@@ -12,7 +12,7 @@
 
 | 路径 | 在 AutoShell 中的职责 |
 |---|---|
-| AV | 新输入的 Auto 代码默认由 AV 执行。AV 是长期默认脚本执行层，也提供后续分层执行的行为基准。 |
+| AV | ACE 的长期默认脚本执行层。迁移完成后，新输入的 Auto 代码从 AV 开始执行，后续分层执行沿用 AV 的行为基准。 |
 | AJ | ACE 将来可用 JIT 编译已识别的热点。AJ 尚未交付。 |
 | AC | 最热的部分可由 AC 直接编译为可分发的原生包。ACE 在同一应用中组合 AV、AJ 和 AC 执行，具体热点选择、装载及代际规则由 ACE 定义。未来应用的主要发行物也可以由 AC 构建。 |
 | A2R | 可将选定的 Auto 应用代码生成 Rust，进入 Rust 构建和发布流程。A2R 生成的应用可以嵌入 AV 执行运行时收到的脚本。 |
@@ -28,6 +28,11 @@
 
 ## 4. 接入与发布顺序
 
-1. 在真实 CLI 提供显式选择的 AV 候选路径。先用 `ash -s` 验证同一脚本中的文本回调与结构化结果，再验直接文件、交互持久状态及中断。首轮 Windows，证据回交 auto-lang 的 PLAN-984/SHELL。
-2. 按实际调用补齐脚本、REPL、嵌入消费者及各平台的差额。默认切换和旧引擎退役依据完整产品验收。
-3. 对有具体发布需求的 Auto 应用代码验证 A2R 或 AC 产物。AJ 和 AC 热点接管沿 ACE 演进，仍使用 `ash` 的脚本行为基准。
+| 阶段 | 范围与通过条件 |
+|---|---|
+| Windows AV 试点，已交付 | `ash -s`、直接脚本文件和 F2 编辑器用 AV 真跑。验证文本回调、结构化值、有限的跨提交状态、执行中取消和前台子进程回收。 [PLAN-084](../docs/plans/archive/084-ace-av-script-pilot.md) |
+| Windows 全入口接管，已交付 | `ash` 和显式选 AV 的 Rust 嵌入宿主在构造 Shell 前确定引擎。启动文件、插件、`source`、直接输入、编辑器、脚本及命令触发的 Auto 求值、AI 和 SmartCommand 都使用所选 AV 会话。各 Shell 会话各自持有状态，专用工作线程继承引擎和权限。全生命周期的 AutoVM 初始化、宿主注册和派发均为零，同一二进制的 AutoVM 正对照确认三项观测有效。归档记录了 36 个脚本的逐项对照。 [PLAN-085](../docs/plans/archive/085-ace-av-windows-entrypoints.md) |
+| 跨平台默认切换 | 在 Windows、Linux、macOS 各自的目标环境运行真实发行物。补齐适用的语言、宿主和会话兼容要求，复验脚本与配置、权限拒绝、退出码、取消和升级后的状态。CLI、`ash-gui` 的受支持入口和 Rust 嵌入消费者分别验证。相应入口达到发布门槛后，默认用 ACE。记录受控升级和上一版发行物恢复结果。 [发布矩阵](../.github/workflows/release.yml) |
+| AutoVM 退役 | 删除受支持产品中的 `autovm` 选项、旧会话构造和宿主桥，移除旧执行器的构建与运行依赖。在旧执行器不可用的环境中重建发行物，核对生产依赖闭包，再走各平台的安装、启动、脚本、REPL 和嵌入回归。将旧版本发行物作为可验证的回滚点。 |
+
+PLAN-085 的运行计数证明选 AV 的会话不触达旧执行器。退役阶段还需要证明没有旧执行器的产品能够构建和运行。各阶段把实测证据回交 auto-lang 的 PLAN-984/SHELL。A2R 发布及后续 AJ/AC 热点执行独立推进，共用 Shell 的行为用例。
