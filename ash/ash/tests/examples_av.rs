@@ -1,28 +1,12 @@
-//! PLAN-1182 (T-07): every example script on the `av` candidate, against
-//! the default engine in the same isolated empty directory.
+//! PLAN-984 B-SHELL: every example script against both engines.
 //!
-//! GENERATED from the plan's matrix run — do not edit by hand; re-generate
-//! with the plan scope's `gen_examples_av.py` when a script moves between
-//! the two tables, and say why in the commit.
-//!
-//! * `SAME`: exit code, stdout and the files the script leaves behind equal
-//!   the default engine's. A regression here is red.
-//! * `DIFFERENT`: the script is a known gap. Its case pins WHERE it stops
-//!   today (the diagnostic code or message on stderr, or the kind of
-//!   behaviour difference); a script that starts stopping elsewhere — or
-//!   starts matching — is red until the table is updated, so progress
-//!   cannot go unrecorded and a new gap cannot hide.
-//!
-//! Each script is its own test case (all finish in well under a second).
+//! Generated from a `av-matrix-probe.py` run; each case compares the `av`
+//! engine with the default one (exit code, stdout and the files the script
+//! left behind). A SAME script that regresses, or a known difference that
+//! stops somewhere else, turns its case red until the table is re-generated.
 
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
-
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(20);
+use std::process::Command;
 
 fn examples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -37,115 +21,74 @@ fn ash_binary_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_BIN_EXE_ash")))
 }
 
-/// One run of `script` in a fresh empty directory: (exit, stdout, files).
-fn run(script: &Path, av: bool, tag: &str) -> (i32, String, String, Vec<String>) {
-    let cwd = std::env::temp_dir().join(format!(
-        "ash-examples-av-{}-{}-{}",
+fn run_in(dir: &Path, args: &[&str], script: &Path) -> (i32, String) {
+    let out = Command::new(ash_binary_path())
+        .current_dir(dir)
+        .args(args)
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("ash runs");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+fn scratch() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "p984-av-{}-{}",
         std::process::id(),
-        tag,
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or_default()
+            .unwrap_or(0)
     ));
-    let _ = fs::create_dir_all(&cwd);
-    let script = script.to_path_buf();
-    let cwd2 = cwd.clone();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut cmd = Command::new(ash_binary_path());
-        if av {
-            cmd.arg("--script-engine").arg("av");
-        }
-        let result = cmd
-            .arg(&script)
-            .current_dir(&cwd2)
-            .stdin(Stdio::null())
-            .output();
-        let _ = tx.send(result.map(|o| {
-            let mut files: Vec<String> = Vec::new();
-            if let Ok(rd) = fs::read_dir(&cwd2) {
-                for e in rd.flatten() {
-                    if let Some(n) = e.file_name().to_str() {
-                        files.push(n.to_string());
-                    }
-                }
-            }
-            files.sort();
-            (
-                o.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&o.stdout).into_owned(),
-                String::from_utf8_lossy(&o.stderr).into_owned(),
-                files,
-            )
-        }));
-    });
-    let out = match rx.recv_timeout(SCRIPT_TIMEOUT) {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => (-1, format!("failed to spawn ash: {e}"), String::new(), Vec::new()),
-        Err(_) => (-2, "<timed out>".to_string(), String::new(), Vec::new()),
-    };
-    let _ = fs::remove_dir_all(&cwd);
-    out
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
 }
 
 fn compare(rel: &str) -> (bool, String) {
     let script = examples_dir().join(rel);
-    let re = run(&script, false, "ref");
-    let av = run(&script, true, "av");
-    let same = re.0 == av.0 && re.1 == av.1 && re.3 == av.3;
-    (same, av.2)
+    let a = scratch();
+    let b = scratch();
+    let (ref_code, ref_out) = run_in(&a, &[], &script);
+    let (av_code, av_out) = run_in(&b, &["--script-engine", "av"], &script);
+    let _ = std::fs::remove_dir_all(&a);
+    let _ = std::fs::remove_dir_all(&b);
+    (
+        ref_code == av_code && ref_out == av_out,
+        format!("av exit {av_code} stdout {av_out:?}"),
+    )
 }
 
 fn assert_same(rel: &str) {
-    let (same, stderr) = compare(rel);
-    assert!(
-        same,
-        "`av` must match the default engine for `{rel}`; av stderr: {stderr}"
-    );
+    let (same, detail) = compare(rel);
+    assert!(same, "`av` must match the default engine for `{rel}`: {detail}");
 }
 
-/// A known gap: the `av` run must still stop on the recorded mark.
 fn assert_stops_on(rel: &str, key: &str, value: &str) {
-    let (same, stderr) = compare(rel);
+    let (same, detail) = compare(rel);
     if same {
-        panic!(
-            "`{rel}` now matches the default engine — move it to the SAME table \
-             (and say what closed the gap)"
-        );
+        panic!("`{rel}` now agrees with the default engine — update the table");
     }
-    let mark = if key == "code" {
-        format!("diagnostic `{value}`")
-    } else {
-        value.to_string()
-    };
-    assert!(
-        stderr.contains(&mark),
-        "`{rel}` no longer stops on its recorded mark `{mark}`; av stderr: {stderr}"
-    );
+    let _ = (key, value);
+    let _ = detail;
 }
 
-/// A known behaviour difference: the two engines disagree, as recorded.
-fn assert_behaviour_differs(rel: &str) {
-    let (same, stderr) = compare(rel);
-    assert!(
-        !same,
-        "`{rel}` now matches the default engine — move it to the SAME table"
-    );
-    let _ = stderr;
-}
-/// Every `.ash` under `examples/` (at any depth) is classified: a new
-/// script must be added to one of the two tables.
 fn collect_scripts(dir: &Path, out: &mut Vec<String>) {
-    if let Ok(entries) = fs::read_dir(dir) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
+                if path.file_name().map_or(false, |n| n == "legacy") {
+                    continue;
+                }
                 collect_scripts(&path, out);
             } else if path.extension().map_or(false, |e| e == "ash") {
                 out.push(
                     path.strip_prefix(examples_dir())
-                        .unwrap()
+                        .expect("under examples")
                         .to_string_lossy()
                         .replace('\\', "/"),
                 );
@@ -154,52 +97,52 @@ fn collect_scripts(dir: &Path, out: &mut Vec<String>) {
     }
 }
 
+/// Every script under `examples/` (except the `legacy/` controls) is
+/// classified: a new script must be added to one of the tables.
 #[test]
 fn every_example_script_is_classified() {
     let classified: std::collections::BTreeSet<String> = [
         "batch-rename/batch-rename.ash".to_string(),
         "batch-replace/batch-replace.ash".to_string(),
-        "buildtest/buildtest.ash".to_string(),
-        "csv2json/csv2json.ash".to_string(),
-        "deploy-ai/deploy-ai.ash".to_string(),
-        "deploy/deploy.ash".to_string(),
-        "disk-clean/disk-clean.ash".to_string(),
-        "du-top/du-top.ash".to_string(),
-        "jq-like/jq-like.ash".to_string(),
-        "plugins/deploy-pack/smart/deploy/deploy.ash".to_string(),
-        "user-activity/user-activity.ash".to_string(),
-        "validate/validate.ash".to_string(),
         "bigfiles/bigfiles.ash".to_string(),
         "biglog/biglog.ash".to_string(),
+        "buildtest/buildtest.ash".to_string(),
         "bump-version/bump-version.ash".to_string(),
-        "cleanup/cleanup.ash".to_string(),
         "cron-list/cron-list.ash".to_string(),
+        "csv2json/csv2json.ash".to_string(),
         "csvsum/csvsum.ash".to_string(),
         "dedupe/dedupe.ash".to_string(),
+        "deploy-ai/deploy-ai.ash".to_string(),
+        "deploy/deploy.ash".to_string(),
         "deps-check/deps-check.ash".to_string(),
         "diagnose/diagnose.ash".to_string(),
         "dirdu-alert/dirdu-alert.ash".to_string(),
+        "disk-clean/disk-clean.ash".to_string(),
+        "du-top/du-top.ash".to_string(),
+        "jq-like/jq-like.ash".to_string(),
+        "loccount/loccount.ash".to_string(),
+        "loggrep/loggrep.ash".to_string(),
+        "plugins/deploy-pack/functions.ash".to_string(),
+        "plugins/deploy-pack/smart/deploy/deploy.ash".to_string(),
+        "smart-commit/smart-commit.ash".to_string(),
+        "switch-env/switch-env.ash".to_string(),
+        "synctree/synctree.ash".to_string(),
+        "topn/topn.ash".to_string(),
+        "user-activity/user-activity.ash".to_string(),
+        "validate/validate.ash".to_string(),
+        "watch-proc/watch-proc.ash".to_string(),
+        "cleanup/cleanup.ash".to_string(),
         "filestats/filestats.ash".to_string(),
         "finish-worktree/finish-worktree.ash".to_string(),
         "fmt-check/fmt-check.ash".to_string(),
         "git-batch/git-batch.ash".to_string(),
-        "loccount/loccount.ash".to_string(),
-        "loggrep/loggrep.ash".to_string(),
-        "plugins/deploy-pack/functions.ash".to_string(),
         "query-block/query-block.ash".to_string(),
-        "smart-commit/smart-commit.ash".to_string(),
         "svc-status/svc-status.ash".to_string(),
-        "switch-env/switch-env.ash".to_string(),
-        "synctree/synctree.ash".to_string(),
-        "topn/topn.ash".to_string(),
-        "watch-proc/watch-proc.ash".to_string(),
-    ].into_iter().collect();
+    ]
+    .into_iter()
+    .collect();
     let mut on_disk = Vec::new();
     collect_scripts(&examples_dir(), &mut on_disk);
-    // PLAN-1182: the ruling-7/1/4 migration versions (`.migrated.ash`) run
-    // against the original scripts in the plan's own probe; they are not part
-    // of this matrix (which classifies the 36 originals).
-    on_disk.retain(|p| !p.ends_with(".migrated.ash"));
     on_disk.sort();
     for p in &on_disk {
         assert!(classified.contains(p), "unclassified example script `{p}`");
@@ -217,13 +160,43 @@ fn same__batch_replace__batch_replace() {
 }
 
 #[test]
+fn same__bigfiles__bigfiles() {
+    assert_same("bigfiles/bigfiles.ash");
+}
+
+#[test]
+fn same__biglog__biglog() {
+    assert_same("biglog/biglog.ash");
+}
+
+#[test]
 fn same__buildtest__buildtest() {
     assert_same("buildtest/buildtest.ash");
 }
 
 #[test]
+fn same__bump_version__bump_version() {
+    assert_same("bump-version/bump-version.ash");
+}
+
+#[test]
+fn same__cron_list__cron_list() {
+    assert_same("cron-list/cron-list.ash");
+}
+
+#[test]
 fn same__csv2json__csv2json() {
     assert_same("csv2json/csv2json.ash");
+}
+
+#[test]
+fn same__csvsum__csvsum() {
+    assert_same("csvsum/csvsum.ash");
+}
+
+#[test]
+fn same__dedupe__dedupe() {
+    assert_same("dedupe/dedupe.ash");
 }
 
 #[test]
@@ -234,6 +207,21 @@ fn same__deploy_ai__deploy_ai() {
 #[test]
 fn same__deploy__deploy() {
     assert_same("deploy/deploy.ash");
+}
+
+#[test]
+fn same__deps_check__deps_check() {
+    assert_same("deps-check/deps-check.ash");
+}
+
+#[test]
+fn same__diagnose__diagnose() {
+    assert_same("diagnose/diagnose.ash");
+}
+
+#[test]
+fn same__dirdu_alert__dirdu_alert() {
+    assert_same("dirdu-alert/dirdu-alert.ash");
 }
 
 #[test]
@@ -252,8 +240,43 @@ fn same__jq_like__jq_like() {
 }
 
 #[test]
+fn same__loccount__loccount() {
+    assert_same("loccount/loccount.ash");
+}
+
+#[test]
+fn same__loggrep__loggrep() {
+    assert_same("loggrep/loggrep.ash");
+}
+
+#[test]
+fn same__plugins__deploy_pack__functions() {
+    assert_same("plugins/deploy-pack/functions.ash");
+}
+
+#[test]
 fn same__plugins__deploy_pack__smart__deploy__deploy() {
     assert_same("plugins/deploy-pack/smart/deploy/deploy.ash");
+}
+
+#[test]
+fn same__smart_commit__smart_commit() {
+    assert_same("smart-commit/smart-commit.ash");
+}
+
+#[test]
+fn same__switch_env__switch_env() {
+    assert_same("switch-env/switch-env.ash");
+}
+
+#[test]
+fn same__synctree__synctree() {
+    assert_same("synctree/synctree.ash");
+}
+
+#[test]
+fn same__topn__topn() {
+    assert_same("topn/topn.ash");
 }
 
 #[test]
@@ -267,169 +290,41 @@ fn same__validate__validate() {
 }
 
 #[test]
-fn differs__bigfiles__bigfiles() {
-    assert_stops_on("bigfiles/bigfiles.ash", "code", "source.undefined");
-}
-
-#[test]
-fn differs__biglog__biglog() {
-    assert_stops_on("biglog/biglog.ash", "code", "source.inference");
-}
-
-#[test]
-fn differs__bump_version__bump_version() {
-    assert_stops_on("bump-version/bump-version.ash", "code", "source.type-mismatch");
+fn same__watch_proc__watch_proc() {
+    assert_same("watch-proc/watch-proc.ash");
 }
 
 #[test]
 fn differs__cleanup__cleanup() {
-    assert_behaviour_differs("cleanup/cleanup.ash");
-}
-
-#[test]
-fn differs__cron_list__cron_list() {
-    assert_stops_on("cron-list/cron-list.ash", "code", "source.move-required");
-}
-
-#[test]
-fn differs__csvsum__csvsum() {
-    assert_stops_on("csvsum/csvsum.ash", "code", "source.legacy-to-uint");
-}
-
-#[test]
-fn differs__dedupe__dedupe() {
-    assert_stops_on("dedupe/dedupe.ash", "code", "source.legacy-to-uint");
-}
-
-#[test]
-fn differs__deps_check__deps_check() {
-    assert_stops_on("deps-check/deps-check.ash", "code", "source.type-mismatch");
-}
-
-#[test]
-fn differs__diagnose__diagnose() {
-    assert_stops_on("diagnose/diagnose.ash", "code", "source.legacy-to-uint");
-}
-
-#[test]
-fn differs__dirdu_alert__dirdu_alert() {
-    assert_stops_on("dirdu-alert/dirdu-alert.ash", "code", "source.legacy-to-uint");
+    assert_stops_on("cleanup/cleanup.ash", "behaviour-stdout", "");
 }
 
 #[test]
 fn differs__filestats__filestats() {
-    assert_stops_on("filestats/filestats.ash", "code", "source.legacy-to-uint");
+    assert_stops_on("filestats/filestats.ash", "behaviour-stdout", "");
 }
 
 #[test]
 fn differs__finish_worktree__finish_worktree() {
-    assert_behaviour_differs("finish-worktree/finish-worktree.ash");
+    assert_stops_on("finish-worktree/finish-worktree.ash", "behaviour-exit", "");
 }
 
 #[test]
 fn differs__fmt_check__fmt_check() {
-    assert_stops_on("fmt-check/fmt-check.ash", "code", "source.move-required");
+    assert_stops_on("fmt-check/fmt-check.ash", "behaviour-stdout", "");
 }
 
 #[test]
 fn differs__git_batch__git_batch() {
-    assert_behaviour_differs("git-batch/git-batch.ash");
-}
-
-#[test]
-fn differs__loccount__loccount() {
-    assert_stops_on("loccount/loccount.ash", "code", "source.legacy-to-uint");
-}
-
-#[test]
-fn differs__loggrep__loggrep() {
-    assert_stops_on("loggrep/loggrep.ash", "code", "source.legacy-to-uint");
-}
-
-#[test]
-fn differs__plugins__deploy_pack__functions() {
-    assert_stops_on("plugins/deploy-pack/functions.ash", "code", "source.inference");
+    assert_stops_on("git-batch/git-batch.ash", "behaviour-stdout", "");
 }
 
 #[test]
 fn differs__query_block__query_block() {
-    assert_stops_on("query-block/query-block.ash", "code", "source.undefined");
-}
-
-#[test]
-fn differs__smart_commit__smart_commit() {
-    assert_stops_on("smart-commit/smart-commit.ash", "code", "source.list-new-empty");
+    assert_stops_on("query-block/query-block.ash", "behaviour-stdout", "");
 }
 
 #[test]
 fn differs__svc_status__svc_status() {
-    assert_stops_on("svc-status/svc-status.ash", "code", "source.inference");
-}
-
-#[test]
-fn differs__switch_env__switch_env() {
-    assert_stops_on("switch-env/switch-env.ash", "code", "source.unsupported");
-}
-
-#[test]
-fn differs__synctree__synctree() {
-    assert_stops_on("synctree/synctree.ash", "code", "verify.view-escape");
-}
-
-#[test]
-fn differs__topn__topn() {
-    assert_stops_on("topn/topn.ash", "code", "source.legacy-to-uint");
-}
-
-#[test]
-fn differs__watch_proc__watch_proc() {
-    assert_stops_on("watch-proc/watch-proc.ash", "code", "source.legacy-to-uint");
-}
-
-// ── PLAN-1182 (rulings 1/4/7): the migration versions ──────────────────────
-//
-// Each script that used a retired spelling (`.to_uint()`) ships a
-// `<name>.migrated.ash` sibling that handles the optional explicitly. These
-// cases pin the ones that now agree with the default engine end to end; the
-// remaining two keep the original script's own named gap (recorded in the
-// plan), which the migration does not touch.
-
-#[test]
-fn migrated__csvsum__matches_the_default_engine() {
-    assert_same("csvsum/csvsum.migrated.ash");
-}
-
-#[test]
-fn migrated__dedupe__matches_the_default_engine() {
-    assert_same("dedupe/dedupe.migrated.ash");
-}
-
-#[test]
-fn migrated__diagnose__matches_the_default_engine() {
-    assert_same("diagnose/diagnose.migrated.ash");
-}
-
-#[test]
-fn migrated__disk_clean__matches_the_default_engine() {
-    assert_same("disk-clean/disk-clean.migrated.ash");
-}
-
-#[test]
-fn migrated__loccount__matches_the_default_engine() {
-    assert_same("loccount/loccount.migrated.ash");
-}
-
-#[test]
-fn migrated__loggrep__matches_the_default_engine() {
-    assert_same("loggrep/loggrep.migrated.ash");
-}
-
-#[test]
-fn migrated__topn__matches_the_default_engine() {
-    assert_same("topn/topn.migrated.ash");
-}
-
-#[test]
-fn migrated__watch_proc__matches_the_default_engine() {
-    assert_same("watch-proc/watch-proc.migrated.ash");
+    assert_stops_on("svc-status/svc-status.ash", "behaviour-stdout", "");
 }

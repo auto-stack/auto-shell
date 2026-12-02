@@ -22,7 +22,10 @@ fn explain_cron(line) {
     // 过滤掉空字段
     var fields = List.new()
     for p in parts {
-        if p.trim().len() > 0 { fields.push(p.trim()) }
+        // PLAN-984 B-SHELL: a temporary value is not an owned element; bind
+        // it to a local first and hand that local over.
+        var field = p.trim()
+        if field.len() > 0 { fields.push(field.move) }
     }
 
     if fields.len() < 6 { return "" }

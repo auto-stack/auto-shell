@@ -6,6 +6,16 @@
 // 用法: ash examples/bigfiles/bigfiles.ash [目录] [数量]
 // 默认: 当前目录, 前 10 个
 
+// PLAN-984 B-SHELL: `.to_int()`/`.to_uint()` retired — handle the optional.
+fn parse_int(s Str) int {
+    var n = 0
+    is s.clone().parse_u64() {
+        Some(v) -> { n = v.to(i32) }
+        None -> { n = 0 }
+    }
+    return n
+}
+
 fn main() {
     // 解析参数
     var dir = "."
@@ -50,7 +60,8 @@ fn main() {
 
     var rows = table.trim().lines()
     // rows[0] 是表头,数据行从第二行开始;连表头一起打印 count+1 行 = 前 count 个文件
-    var limit = count.to_int() + 1
+    // PLAN-984 B-SHELL: `count` is text; parse it explicitly.
+    var limit = parse_int(count.clone()) + 1
     var shown = 0
     for row in rows {
         if shown < limit {

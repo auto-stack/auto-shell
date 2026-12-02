@@ -26,9 +26,12 @@ fn main() {
 
     for fpath in lines {
         if fpath.trim().len() == 0 { continue }
+        // PLAN-984 B-SHELL: a whole owned element is a view; copy it before
+        // slicing and composing commands from it.
+        var path = fpath.clone()
 
         // 计算相对路径 + 目标路径
-        var rel = fpath.sub(src.len(), fpath.len())
+        var rel = path.sub(src.len(), path.len())
         var target = dst + rel
 
         // 检查目标是否存在且比源旧(用 system 判断)

@@ -6,6 +6,17 @@
 // 例: ash dedupe.ash users.csv 0    # 按第 0 列去重
 //     ash dedupe.ash data.csv 2      # 按第 2 列去重
 
+// PLAN-1182（裁定 7）：`.to_uint()` 已退役。这里显式处理 `?u64`：
+// 解析失败按 0 处理（与原脚本把非数字当作 0 的行为一致）。
+fn parse_int(s Str) {
+    var n = 0
+    is s.clone().parse_u64() {
+        Some(v) -> { n = v.to(i32) }
+        None -> { n = 0 }
+    }
+    return n
+}
+
 fn main() {
     var file = system("echo $1").trim()
     var key_str = system("echo $2").trim()
@@ -16,7 +27,7 @@ fn main() {
         exit(1)
     }
 
-    var key_col = key_str.to_uint()
+    var key_col = parse_int(key_str)
 
     var content = system("cat \"" + file + "\"")
     var lines = content.trim().lines()
@@ -49,10 +60,10 @@ fn main() {
         var fields = line.split(",")
         if fields.len() > key_col {
             var key = fields[key_col].trim()
-            if seen.contains(key) {
+            if seen.contains(key.clone()) {
                 dropped = dropped + 1
             } else {
-                seen.insert_str(key, "1")
+                seen.insert_str(key.clone(), "1")
                 print(line)
                 kept = kept + 1
             }

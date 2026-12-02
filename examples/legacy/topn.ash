@@ -6,17 +6,6 @@
 // 例: ash topn.ash sales.csv region amount 3
 //     ash topn.ash scores.csv class score 5
 
-// PLAN-1182（裁定 7）：`.to_uint()` 已退役。这里显式处理 `?u64`：
-// 解析失败按 0 处理（与原脚本把非数字当作 0 的行为一致）。
-fn parse_int(s Str) {
-    var n = 0
-    is s.clone().parse_u64() {
-        Some(v) -> { n = v.to(i32) }
-        None -> { n = 0 }
-    }
-    return n
-}
-
 fn main() {
     var file = system("echo $1").trim()
     var group_col = system("echo $2").trim()
@@ -29,7 +18,7 @@ fn main() {
         exit(1)
     }
     if n_str.len() == 0 { n_str = "3" }
-    var n = parse_int(n_str.clone())
+    var n = n_str.to_uint()
 
     var content = system("cat \"" + file + "\"")
     var lines = content.trim().lines()
@@ -66,10 +55,10 @@ fn main() {
             var val = fields[v_idx].trim()
             var row = lines[ri]
             // 把 (val, row) 追加到该组(用换行分隔的缓冲)
-            var prev = groups.get_str(key.clone())
+            var prev = groups.get_str(key)
             var entry = val + "\t" + row
             if prev.len() == 0 {
-                groups.insert_str(key.clone(), entry)
+                groups.insert_str(key, entry)
             } else {
                 groups.insert_str(key, prev + "\n" + entry)
             }

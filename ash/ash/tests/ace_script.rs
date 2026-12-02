@@ -735,16 +735,12 @@ fn av_dialect_subset_and_its_named_exclusions() {
                 "indexing requires a List receiver",
             ),
             // A record list is a dynamic value: it reaches `print` through a
-            // text join, and has no `.len()` of its own.
+            // text join. Its `.len()` is supported now (PLAN-984 B-SHELL): an
+            // erased list answers a shape-agnostic length.
             (
                 "var rows = > ls\nprint(rows)\n",
                 "bind/source.console-argument",
                 "console argument must be int, bool, str, Str or char",
-            ),
-            (
-                "var rows = > ls\nprint(rows.len())\n",
-                "bind/source.undefined",
-                "no builtin method `len` on receiver type Dyn",
             ),
             // PLAN-984/SHELL's acceptance list names try/catch: it compiles
             // and runs, but a language trap is not caught.

@@ -5,7 +5,7 @@
 // 用法: ash svc-status.ash
 // 内置检查一组常见服务端口(可改脚本里的配置)
 
-fn check_port(name, port) {
+fn check_port(name Str, port Str) {
     // 用 curl 探活:连接成功返回 0,超时/拒绝返回非 0
     var out = system("curl -s -o /dev/null -w \"%{http_code}\" --max-time 3 http://localhost:" + port + " 2>/dev/null || echo 000")
     var code = out.trim()

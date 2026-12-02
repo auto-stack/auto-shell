@@ -16,20 +16,27 @@ fn summarize_changes() {
     }
 
     var lines = status.trim().lines()
-    var added = List.new()
-    var modified = List.new()
-    var deleted = List.new()
+    var added = List<Str>.new()
+    var modified = List<Str>.new()
+    var deleted = List<Str>.new()
 
     for line in lines {
         if line.len() < 3 { continue }
-        var flag = line.sub(0, 2).trim()
-        var path = line.sub(3, line.len()).trim()
+        // PLAN-984 B-SHELL: take a value copy of the element before slicing
+        // it — a whole owned element is a view, not a value.
+        var row = line.clone()
+        var flag = row.sub(0, 2).trim()
+        // PLAN-984 B-SHELL: each branch binds its own local and hands it
+        // over, so no path consumes a value another path needs.
         if flag == "??" || flag == "A" {
-            added.push(path)
+            var p = row.sub(3, row.len()).trim()
+            added.push(p.move)
         } else if flag == "D" {
-            deleted.push(path)
+            var d = row.sub(3, row.len()).trim()
+            deleted.push(d.move)
         } else {
-            modified.push(path)
+            var m = row.sub(3, row.len()).trim()
+            modified.push(m.move)
         }
     }
 

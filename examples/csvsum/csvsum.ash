@@ -5,6 +5,17 @@
 // 用法: ash csvsum.ash <文件.csv> <分组列> <求和列>
 // 例: ash csvsum.ash sales.csv region amount
 
+// PLAN-1182（裁定 7）：`.to_uint()` 已退役。这里显式处理 `?u64`：
+// 解析失败按 0 处理（与原脚本把非数字当作 0 的行为一致）。
+fn parse_int(s Str) {
+    var n = 0
+    is s.clone().parse_u64() {
+        Some(v) -> { n = v.to(i32) }
+        None -> { n = 0 }
+    }
+    return n
+}
+
 fn main() {
     var file = system("echo $1").trim()
     var group_col = system("echo $2").trim()
@@ -62,15 +73,15 @@ fn main() {
         if fields.len() > group_idx && fields.len() > sum_idx {
             var key = fields[group_idx].trim()
             var val_str = fields[sum_idx].trim()
-            var val = val_str.to_uint()
+            var val = parse_int(val_str)
 
-            var prev = totals.get_str(key)
+            var prev = totals.get_str(key.clone())
             if prev.len() == 0 {
-                totals.insert_str(key, val)
-                counts.insert_str(key, "1")
+                totals.insert_str(key.clone(), val.str())
+                counts.insert_str(key.clone(), "1")
             } else {
-                totals.insert_str(key, prev.to_uint() + val)
-                counts.insert_str(key, counts.get_str(key).to_uint() + 1)
+                totals.insert_str(key.clone(), (parse_int(prev) + val).str())
+                counts.insert_str(key.clone(), (parse_int(counts.get_str(key)) + 1).str())
             }
         }
         row = row + 1

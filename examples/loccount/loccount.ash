@@ -5,6 +5,17 @@
 // 用法: ash loccount.ash [目录]
 // 默认: 当前目录,递归统计
 
+// PLAN-1182（裁定 7）：`.to_uint()` 已退役。这里显式处理 `?u64`：
+// 解析失败按 0 处理（与原脚本把非数字当作 0 的行为一致）。
+fn parse_int(s Str) {
+    var n = 0
+    is s.clone().parse_u64() {
+        Some(v) -> { n = v.to(i32) }
+        None -> { n = 0 }
+    }
+    return n
+}
+
 fn main() {
     var dir = system("echo $1").trim()
     if dir.len() == 0 { dir = "." }
@@ -42,21 +53,21 @@ fn main() {
         var extension = parts[parts.len() - 1].lower()
 
         // 跳过不在映射里的扩展名
-        if !langs.contains(extension) { continue }
+        if !langs.contains(extension.clone()) { continue }
 
         // wc -l 数行数
         var wc_out = system("wc -l < \"" + fpath + "\" 2>/dev/null || echo 0")
         var n = wc_out.trim()
 
         // 累加到该语言的 loc / 文件数
-        var prev_loc = loc.get_str(extension)
-        var prev_fc = fcount.get_str(extension)
+        var prev_loc = loc.get_str(extension.clone())
+        var prev_fc = fcount.get_str(extension.clone())
         if prev_loc.len() == 0 {
-            loc.insert_str(extension, n)
-            fcount.insert_str(extension, "1")
+            loc.insert_str(extension.clone(), n.clone())
+            fcount.insert_str(extension.clone(), "1")
         } else {
-            loc.insert_str(extension, prev_loc.to_uint() + n.to_uint())
-            fcount.insert_str(extension, prev_fc.to_uint() + 1)
+            loc.insert_str(extension.clone(), (parse_int(prev_loc) + parse_int(n)).str())
+            fcount.insert_str(extension.clone(), (parse_int(prev_fc) + 1).str())
         }
     }
 
@@ -68,7 +79,7 @@ fn main() {
         var lang = langs.get_str(extension)
         var fc = fcount.get_str(extension)
         print(lang + " | " + fc + "      | " + lines_n)
-        grand_total = grand_total + lines_n.to_uint()
+        grand_total = grand_total + parse_int(lines_n)
     }
     print("------------|--------|-------")
     print("总计        |        | " + grand_total.str() + " 行")
