@@ -425,7 +425,6 @@ fn assert_av_session_for_shell_entries(name: &str, args: &[&str]) {
         let functions = config.join("functions");
         fs::create_dir_all(&plugin).unwrap();
         fs::create_dir_all(&functions).unwrap();
-        fs::write(home.join(".ashrc"), "fn rc_value() int { return 17 }\n").unwrap();
         fs::write(plugin.join("plugin.at"), "plugin { name: \"fixture\"\n version: \"1.0.0\"\n contributions: { functions: true }\n}\n").unwrap();
         fs::write(plugin.join("functions.ash"), "fn plugin_value() int { return 23 }\n").unwrap();
         fs::write(scratch.cwd.join("library.ash"), "fn imported_value() int { return 42 }\n").unwrap();
@@ -443,8 +442,9 @@ fn assert_av_session_for_shell_entries(name: &str, args: &[&str]) {
         assert!(child.wait_until(|_| scratch.trace().len() >= 3), "missing startup/source records: {:?}\n{}", scratch.trace(), child.screen());
         line("autoloaded");
         assert!(child.wait_for("7314") && child.wait_for_prompt(), "autoloaded function: {}", child.screen());
-        line(r#"print("prompt-" + rc_value().to_str())"#);
-        assert!(child.wait_for("prompt-17"), "prompt: {}", child.screen());
+        assert!(home.join(".ashrc").is_file(), "first launch seeds the shipped startup file");
+        line(r#"greet("installed")"#);
+        assert!(child.wait_for("hello, installed!"), "prompt: {}", child.screen());
         assert!(child.wait_for_prompt(), "prompt after direct input: {}", child.screen());
         child.submit(r#"var carried = imported_value() + plugin_value()
 print("editor-" + carried.to_str())"#);
