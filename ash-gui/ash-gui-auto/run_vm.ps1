@@ -1,4 +1,4 @@
-# run_vm.ps1 — ash-gui VM merged 模式启动脚本(Plan 061 M3 版)
+﻿# run_vm.ps1 — ash-gui VM merged 模式启动脚本(Plan 061 M3 版)
 #
 # 架构:`auto run -r vm` 单命令 —— pac.at 的 back: { project: "../ash-server" }
 # 让宿主①把 back.* 模块链接解析到外部后端项目(零复制),②装载其 cdylib
@@ -11,7 +11,7 @@
 # 旧入口 ash-runner(Plan 060 M3 手写宿主)已删除;merged 一律走本脚本。
 # MCP UI 服务默认 :9247,可用 AUTOUI_MCP_PORT 避让。
 param(
-    [string]$AutoBin = "D:\autostack\auto-lang\target\debug\auto.exe",
+    [string]$AutoBin = "",
     [string]$RunnerArgs = "",
     # Plan 064: 开机脚本 —— .\run_vm.ps1 -Script xxx.ash [-ScriptArgs "a b"]
     # 设 ASH_BOOT_SCRIPT/ASH_BOOT_ARGS 后启动,GUI 开窗即在块流里跑脚本
@@ -32,8 +32,16 @@ if (-not (Test-Path $BackendDll)) {
     Pop-Location
 }
 
+if ($AutoBin -eq "") {
+    $cmd = Get-Command auto -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $AutoBin = $cmd.Source
+    } else {
+        $AutoBin = "D:\autostack\auto-man\target\debug\auto.exe"
+    }
+}
 if (-not (Test-Path $AutoBin)) {
-    Write-Host "auto.exe 未找到($AutoBin)——请先构建 auto-lang 主检出(cargo build)。"
+    Write-Host "auto.exe 未找到($AutoBin)——请先安装候选或构建 auto-man(cargo build -p auto)。"
     exit 1
 }
 
