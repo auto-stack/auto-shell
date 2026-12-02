@@ -230,6 +230,11 @@ impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_, '_> {
                 };
                 match status {
                     Some(status) if status != 0 => {
+                        // A denied nested script is reported even when its
+                        // status returns normally to the outer program.
+                        if self.shell.script_had_error() {
+                            eprintln!("Error: {report}");
+                        }
                         return Ok(auto_lang_ace_host::shell_bridge::ShellRun {
                             status,
                             stdout: Vec::new(),

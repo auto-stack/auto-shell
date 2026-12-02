@@ -3215,7 +3215,13 @@ impl Shell {
             .into_diagnostic()
             .map_err(|e| miette::miette!("source: {}: {}", path.display(), e))?;
 
-        self.execute_script_content(&content)
+        if self.script_engine == ScriptEngine::AutoVm {
+            return self.execute_script_content(&content);
+        }
+        match self.run_av_submission(&content, ScriptEntry::Repl, false).0 {
+            RunOutcome::Failed(message) => Err(miette::miette!("{message}")),
+            _ => Ok(()),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -5498,12 +5504,11 @@ fn expand_braces_suffix(suffix: &str) -> String {
 /// Called from expand_variables.
 fn expand_arithmetic(input: &str) -> String {
     let mut result = String::new();
-    let bytes = input.as_bytes();
     let mut i = 0;
 
-    while i < bytes.len() {
+    while i < input.len() {
         // Look for $((
-        if i + 3 < bytes.len() && &input[i..i + 3] == "$((" {
+        if input[i..].starts_with("$((") {
             // Find the closing ))
             if let Some(close) = find_arithmetic_close(&input[i + 3..]) {
                 let expr = &input[i + 3..i + 3 + close];
@@ -5516,8 +5521,9 @@ fn expand_arithmetic(input: &str) -> String {
                 continue;
             }
         }
-        result.push(bytes[i] as char);
-        i += 1;
+        let ch = input[i..].chars().next().expect("nonempty input");
+        result.push(ch);
+        i += ch.len_utf8();
     }
     result
 }

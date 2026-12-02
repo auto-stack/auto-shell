@@ -55,18 +55,25 @@ pub(crate) fn capture_tail_expression(source: &str) -> Option<String> {
         !matches!(stmt, Stmt::EmptyLine(_) | Stmt::Comment(_))
     });
     let (statement, line) = statements.next()?;
-    if statements.next().is_some_and(|(_, previous)| previous == line) {
-        return None;
-    }
-    let offset = source.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
-    let (leading, expression) = source.split_at(offset);
-    let expression = expression.trim_end().trim_end_matches(';');
     match statement {
         Stmt::Expr(Expr::Bina(_, auto_val::Op::Asn, _)) => return None,
         Stmt::Expr(_) => {}
         _ => return None,
     }
-    Some(format!("{leading}state_save(\"{EVAL_RESULT_KEY}\", ({expression}\n))"))
+    let line_start = source.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
+    let (start, end) = if statements.next().is_some_and(|(_, previous)| previous == line) {
+        let (start, end) = Scanner::new(source).tail_after_semicolon()?;
+        if start < line_start {
+            return None;
+        }
+        (start, end)
+    } else {
+        (line_start, trimmed.trim_end_matches(';').len())
+    };
+    let leading = &source[..start];
+    let expression = &source[start..end];
+    let trailing = &source[end..];
+    Some(format!("{leading}state_save(\"{EVAL_RESULT_KEY}\", ({expression}\n)){trailing}"))
 }
 
 /// A carried binding: what the script saved under a key, by the builtin that
@@ -226,6 +233,35 @@ impl<'a> Scanner<'a> {
 
     fn at(&self, offset: usize) -> Option<u8> {
         self.bytes.get(self.pos + offset).copied()
+    }
+
+    /// The final nonempty statement after a top-level semicolon. Keep
+    /// comments and trailing separators outside the captured expression.
+    fn tail_after_semicolon(&mut self) -> Option<(usize, usize)> {
+        let mut groups = 0usize;
+        let mut after_separator = None;
+        let mut start = None;
+        let mut end = 0;
+        loop {
+            self.skip_space();
+            let Some(byte) = self.peek() else { break };
+            let top_level = self.depth == 0 && groups == 0;
+            self.next_token();
+            if top_level && byte == b';' {
+                after_separator = Some(self.pos);
+                continue;
+            }
+            if let Some(offset) = after_separator.take() {
+                start = Some(offset);
+            }
+            end = self.pos;
+            match byte {
+                b'(' | b'[' => groups += 1,
+                b')' | b']' => groups = groups.saturating_sub(1),
+                _ => {}
+            }
+        }
+        Some((start?, end))
     }
 
     /// Whether a statement can start here.

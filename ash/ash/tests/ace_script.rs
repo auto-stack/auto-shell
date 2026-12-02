@@ -117,6 +117,15 @@ struct Run {
 /// points at the sandbox trace file (set here, so a parent env value never
 /// leaks in) and is absent for the default engine's untraced runs.
 fn ash(sb: &Sandbox, args: &[&str], stdin: Option<&str>) -> Run {
+    ash_with_search_path(sb, args, stdin, None)
+}
+
+fn ash_with_search_path(
+    sb: &Sandbox,
+    args: &[&str],
+    stdin: Option<&str>,
+    search_path: Option<std::ffi::OsString>,
+) -> Run {
     let program = std::env::var_os("ASH_TEST_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ash")));
@@ -146,6 +155,9 @@ fn ash(sb: &Sandbox, args: &[&str], stdin: Option<&str>) -> Run {
             } else {
                 Stdio::null()
             });
+        if let Some(path) = search_path {
+            command.env("PATH", path);
+        }
         let spawned = command.spawn().and_then(|mut child| {
             if let Some(input) = stdin {
                 use std::io::Write;
@@ -198,6 +210,68 @@ fn explicit_av_has_no_old_lifecycle_events_with_same_binary_positive_control() {
         let result = ash(&old, &["--script-engine", "autovm", "-s"], Some(source));
         assert_eq!((result.code, result.stdout.as_slice()), (0, &b"result\n"[..]));
         assert_eq!(old.autovm_events(), ["initialize", "register", "dispatch"]);
+    });
+}
+
+#[test]
+fn av_returns_the_last_expression_after_an_inline_separator() {
+    timed("av_returns_the_last_expression_after_an_inline_separator", || {
+        let av = Sandbox::new();
+        let old = Sandbox::new();
+        let code = "1 + 2; 3 + 4";
+        for (engine, sandbox) in [("av", &av), ("autovm", &old)] {
+            let run = ash(sandbox, &["--script-engine", engine, "-c", code], None);
+            assert_eq!((run.code, run.stdout.as_slice(), run.stderr.as_str()), (0, &b"7\n"[..], ""));
+        }
+        let code = "let label = \"分;隔\"; print(label); 3 + 4; // end";
+        let run = ash(&av, &["--script-engine", "av", "-c", code], None);
+        assert_eq!((run.code, run.stdout.as_slice(), run.stderr.as_str()), (0, "分;隔\n7\n".as_bytes(), ""));
+        let run = ash(&av, &["--script-engine", "av", "-c", "echo 分隔"], None);
+        assert_eq!((run.code, run.stdout.as_slice()), (0, "分隔\n".as_bytes()));
+        assert!(av.autovm_events().is_empty());
+        assert_eq!(old.autovm_events(), ["initialize", "register", "dispatch"]);
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn av_failed_autoload_does_not_execute_a_matching_program() {
+    timed("av_failed_autoload_does_not_execute_a_matching_program", || {
+        let sb = Sandbox::new();
+        sb.script("ashplanfixture085.cmd", "@echo external-fallback\r\n");
+        let path = std::env::join_paths(
+            std::iter::once(sb.scripts.clone())
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .expect("child search path");
+        let args = ["--script-engine", "av", "-c", "ashplanfixture085"];
+        let control = ash_with_search_path(&sb, &args, None, Some(path.clone()));
+        assert_eq!((control.code, control.stdout.as_slice()), (0, &b"external-fallback\r\n"[..]));
+        let functions = sb._root.join("home").join(".config").join("ash").join("functions");
+        fs::create_dir_all(&functions).unwrap();
+        fs::write(functions.join("ashplanfixture085.at"), "undeclared_name_in_fixture()\n").unwrap();
+        let failed = ash_with_search_path(&sb, &args, None, Some(path));
+        assert_eq!((failed.code, failed.stdout.as_slice()), (1, &b""[..]));
+        assert!(failed.stderr.contains("`source.undefined`"), "{}", failed.stderr);
+        assert_eq!(sb.trace(), ["engine=av entry=repl outcome=bind/source.undefined"]);
+        assert!(sb.autovm_events().is_empty());
+    });
+}
+
+#[test]
+fn av_nested_source_keeps_the_host_status_and_diagnostic() {
+    timed("av_nested_source_keeps_the_host_status_and_diagnostic", || {
+        let sb = Sandbox::new();
+        sb.script("nested.ash", "print(\"should not run\")\n");
+        let code = "print(system(\"source ../scripts/nested.ash\"))\nprint(system_status())\n";
+        let run = ash(&sb, &["--script-engine", "av", "-s"], Some(code));
+        assert_eq!((run.code, run.stdout.as_slice()), (1, &b"\n1\n"[..]));
+        assert_eq!(run.stderr.matches("denied `host.reentry`").count(), 1);
+        assert_eq!(sb.trace(), [
+            "engine=av entry=repl outcome=denied/host.reentry",
+            "engine=av entry=stdin outcome=ok",
+        ]);
+        assert!(sb.autovm_events().is_empty());
     });
 }
 

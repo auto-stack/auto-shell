@@ -78,13 +78,15 @@ impl Repl {
         // persistent session and are callable from the prompt.
         if let Some(home) = auto_shell::auto_config::home_dir() {
             let rc_path = home.join(".ashrc");
-            if rc_path.exists() {
-                let _ = shell.source_file(&rc_path); // silently ignore errors
-            } else {
+            if !rc_path.exists() {
                 // First run: create a default .ashrc with example functions.
                 if let Ok(content) = std::str::from_utf8(auto_shell::DEFAULT_ASHRC.as_bytes()) {
                     let _ = std::fs::write(&rc_path, content);
-                    let _ = shell.source_file(&rc_path);
+                }
+            }
+            if let Err(error) = shell.source_file(&rc_path) {
+                if engine == ScriptEngine::Av {
+                    eprintln!("Error: {error}");
                 }
             }
         }
