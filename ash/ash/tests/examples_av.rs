@@ -15,12 +15,15 @@
 //!   order, stderr and the files on disk must still agree; only the position
 //!   of blank lines may differ.
 //! * `contract__*` — scripts whose fixture makes the engines differ in a
-//!   named way (a command the default engine retries through PowerShell, a
-//!   method only one engine implements, completion order of parallel probes).
+//!   named way (a missing program that only `av` treats as fatal, a method
+//!   only one engine implements, the order in which a map yields its keys).
 //!   Each engine's behaviour is asserted on its own terms.
 //!
 //! Fixtures live in a fresh scratch directory per run (same content for both
 //! engines), never in the repository.
+
+// Test names carry the contract kind (`same__`, `blank_lines__`, `contract__`).
+#![allow(non_snake_case)]
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -246,31 +249,23 @@ fn assert_same_modulo_blank_lines(rel: &str, what: &str) {
     );
 }
 
-/// With a populated fixture the child processes' output also moves relative
-/// to the `print` lines, so the lines are compared as a multiset; exit,
-/// stderr and the files on disk are still held strictly.
-fn assert_same_lines_unordered(rel: &str, what: &str, fixture: &dyn Fn(&Scratch)) {
-    let a = run_example("autovm", rel, &fixture);
-    let b = run_example("av", rel, &fixture);
-    assert_eq!(
-        a.code, b.code,
-        "`{rel}` ({what}): exit code differs\nautovm: {a:?}\nav: {b:?}"
-    );
-    let (mut la, mut lb) = (non_blank(&a.stdout), non_blank(&b.stdout));
-    la.sort();
-    lb.sort();
-    assert_eq!(
-        la, lb,
-        "`{rel}` ({what}): stdout lines differ\nautovm: {a:?}\nav: {b:?}"
-    );
-    assert_eq!(
-        a.stderr, b.stderr,
-        "`{rel}` ({what}): stderr differs\nautovm: {a:?}\nav: {b:?}"
-    );
-    assert_eq!(
-        a.files, b.files,
-        "`{rel}` ({what}): files left behind differ\nautovm: {a:?}\nav: {b:?}"
-    );
+/// `ESC [ … letter` sequences removed; the styled text itself is kept.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn collect_scripts(dir: &Path, out: &mut Vec<String>) {
@@ -545,11 +540,11 @@ fn blank_lines__query_block() {
 // Populated fixtures
 // ---------------------------------------------------------------------------
 
-/// `read` is not a program on this platform. The default engine runs a failed
-/// command again through PowerShell (which does not know `read` either, but
-/// answers with a status), so the script goes on to "已取消" and exits 0; on
-/// `av` a command that could not run ends the script (exit 1). Nothing is
-/// deleted either way.
+/// `read` is not a program on this platform. Both engines hand the line to
+/// PowerShell, which does not know `read` either; the default engine then
+/// goes on with a status (the script reaches "已取消" and exits 0), while
+/// `av` treats the failed command as the end of the script (exit 1). Nothing
+/// is deleted either way, and the files are byte-identical afterwards.
 #[test]
 fn contract__cleanup_declines_without_a_confirmation_on_both_engines() {
     fn fixture(s: &Scratch) {
@@ -557,42 +552,68 @@ fn contract__cleanup_declines_without_a_confirmation_on_both_engines() {
         s.write("old.bak", "old");
         s.write("keep.txt", "keep");
     }
+    let expected_files: BTreeMap<String, Vec<u8>> = [
+        ("junk.tmp".to_string(), b"junk".to_vec()),
+        ("keep.txt".to_string(), b"keep".to_vec()),
+        ("old.bak".to_string(), b"old".to_vec()),
+    ]
+    .into_iter()
+    .collect();
     for engine in ENGINES {
         let run = run_example(engine, "cleanup/cleanup.ash", &fixture);
         let lines = non_blank(&run.stdout);
-        for expected in [
+        // The script's own lines, in script order. What the `find` child
+        // wrote (the two `./…` paths) moves relative to them.
+        let own: Vec<&str> = lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| {
+                l.starts_with("扫描 ")
+                    || l.starts_with("找到 ")
+                    || l.contains("确认删除")
+                    || *l == "已取消"
+            })
+            .collect();
+        let mut expected_own = vec![
+            "扫描 . 下的临时文件...",
             "找到 2 个临时文件:",
-            "  ./junk.tmp",
-            "  ./old.bak",
             "确认删除以上文件? (y/n)",
-        ] {
-            assert!(
-                lines.iter().any(|l| l == expected),
-                "`cleanup` ({engine}): missing line {expected:?} in {lines:?}"
+        ];
+        if engine == "autovm" {
+            expected_own.push("已取消");
+        }
+        assert_eq!(
+            own, expected_own,
+            "`cleanup` ({engine}): the script's own lines, in order"
+        );
+        for path in ["./junk.tmp", "./old.bak"] {
+            assert_eq!(
+                lines.iter().filter(|l| l.as_str() == path).count(),
+                1,
+                "`cleanup` ({engine}): {path} listed exactly once, got {lines:?}"
             );
         }
         assert!(
             !run.stdout.contains("已删除"),
             "`cleanup` ({engine}): nothing was confirmed, nothing may be deleted"
         );
+        // PowerShell's complaint about `read` reaches stderr on both engines.
+        assert!(
+            run.stderr.contains("read"),
+            "`cleanup` ({engine}): the shell's reason for `read` is passed through: {:?}",
+            run.stderr
+        );
         assert_eq!(
-            run.files.keys().collect::<Vec<_>>(),
-            ["junk.tmp", "keep.txt", "old.bak"],
+            run.files, expected_files,
             "`cleanup` ({engine}): files on disk"
         );
         let expected_code = if engine == "av" { 1 } else { 0 };
         assert_eq!(run.code, expected_code, "`cleanup` ({engine}): {run:?}");
-        if engine == "autovm" {
-            assert!(
-                run.stdout.ends_with("已取消\n"),
-                "`cleanup` ({engine}): {run:?}"
-            );
-        }
     }
 }
 
-/// The three result blocks are printed in script order on both engines; only
-/// the listing the `ls` child wrote moves.
+/// The frame (title, two rules, total) is printed in script order on both
+/// engines; only the listing the `ls` child wrote moves.
 #[test]
 fn contract__filestats_counts_each_extension_once_per_file() {
     fn fixture(s: &Scratch) {
@@ -601,46 +622,98 @@ fn contract__filestats_counts_each_extension_once_per_file() {
         }
     }
     let av = run_example("av", "filestats/filestats.ash", &fixture);
-    assert_eq!(av.code, 0);
+    assert_eq!(av.code, 0, "{av:?}");
+    assert!(av.stderr.is_empty(), "`filestats` (av): {av:?}");
+    assert_eq!(
+        av.files.len(),
+        5,
+        "`filestats` (av): the listing is not changed"
+    );
     for line in [
         "  .rs: 2 个",
         "  .txt: 1 个",
         "  .md: 1 个",
         "  .无扩展名: 1 个",
-        "总计: 5 个文件",
     ] {
-        assert!(
-            non_blank(&av.stdout).contains(&line.to_string()),
-            "`filestats` (av): missing {line:?} in {:?}",
+        assert_eq!(
+            non_blank(&av.stdout)
+                .iter()
+                .filter(|l| l.as_str() == line)
+                .count(),
+            1,
+            "`filestats` (av): {line:?} exactly once, got {:?}",
             av.stdout
         );
     }
     // The default engine has no `parse_u64`: its `parse_int` helper reads 0
-    // for every count. Registered as D-984-01 (PLAN-984), not a property of
-    // the script.
+    // for every count, so each extension shows 1 and the total 0.
+    // Registered as D-984-01 (PLAN-984), not a property of the script.
     let autovm = run_example("autovm", "filestats/filestats.ash", &fixture);
-    assert_eq!(autovm.code, 0);
-    assert!(
-        non_blank(&autovm.stdout).contains(&"总计: 0 个文件".to_string()),
-        "`filestats` (autovm) changed — update the note on D-984-01: {:?}",
-        autovm.stdout
+    assert_eq!(autovm.code, 0, "{autovm:?}");
+    assert!(autovm.stderr.is_empty(), "`filestats` (autovm): {autovm:?}");
+    assert_eq!(autovm.files, av.files, "`filestats`: files on disk");
+    for line in [
+        "  .rs: 1 个",
+        "  .txt: 1 个",
+        "  .md: 1 个",
+        "  .无扩展名: 1 个",
+        "总计: 0 个文件",
+    ] {
+        assert!(
+            non_blank(&autovm.stdout).contains(&line.to_string()),
+            "`filestats` (autovm) changed — update the note on D-984-01: {:?}",
+            autovm.stdout
+        );
+    }
+    for (run, total) in [(&av, "总计: 5 个文件"), (&autovm, "总计: 0 个文件")] {
+        let frame: Vec<String> = non_blank(&run.stdout)
+            .into_iter()
+            .filter(|l| l.starts_with("统计 ") || l.starts_with("---") || l.starts_with("总计"))
+            .collect();
+        assert_eq!(
+            frame,
+            [
+                "统计 . 的文件类型分布:",
+                "-----------------------------------",
+                "-----------------------------------",
+                total
+            ],
+            "filestats: the frame is printed in script order"
+        );
+    }
+}
+
+/// `fmt-check` pipes `find … 2>/dev/null | sort || true`; on ash that chain
+/// yields nothing, so the script reports "没有找到 .rs 文件" although the
+/// fixture has two — on BOTH engines. Registered as D-984-02 (PLAN-984).
+#[test]
+fn contract__fmt_check_finds_no_file_on_either_engine() {
+    fn fixture(s: &Scratch) {
+        s.write("src/good.rs", "fn main() {}\n");
+        s.write("src/bad.rs", "fn main() {}\n    println!(  1 );\n");
+    }
+    let a = run_example("autovm", "fmt-check/fmt-check.ash", &fixture);
+    let b = run_example("av", "fmt-check/fmt-check.ash", &fixture);
+    assert_same_except_stdout("fmt-check/fmt-check.ash", &a, &b);
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(
+        non_blank(&a.stdout),
+        non_blank(&b.stdout),
+        "`fmt-check`: non-blank stdout lines"
+    );
+    assert_eq!(
+        non_blank(&a.stdout),
+        ["=== 格式化检查: src 下的 .rs 文件 ===", "没有找到 .rs 文件"],
+        "`fmt-check`: the message changed — update the note on D-984-02"
     );
 }
 
-#[test]
-fn contract__fmt_check_with_rust_files() {
-    fn fixture(s: &Scratch) {
-        s.write("src/good.rs", "fn main() {}\n");
-        s.write("src/bad.rs", "fn main() {}\n");
-    }
-    assert_same_lines_unordered("fmt-check/fmt-check.ash", "src with two files", &fixture);
-}
-
 /// The script discovers repositories with `find <parent> -maxdepth 2 -name
-/// .git -type d`. On this platform `system("find ...")` returns nothing, so
-/// the script reports no repositories and exits 1 on BOTH engines — the
-/// behaviour is the script's on ash today, not a difference between the
-/// engines. Registered as D-984-02 (PLAN-984).
+/// .git -type d`. ash's `find` returns nothing for `-name ".git"` (the same
+/// query with an ordinary directory name lists it), so the script reports no
+/// repositories and exits 1 on BOTH engines — the behaviour is the script's
+/// on ash today, not a difference between the engines. Registered as
+/// D-984-02 (PLAN-984).
 #[test]
 fn contract__git_batch_finds_no_repository_on_either_engine() {
     fn fixture(s: &Scratch) {
@@ -650,12 +723,7 @@ fn contract__git_batch_finds_no_repository_on_either_engine() {
             git(&repo, &["init", "-q", "-b", "main"]);
             git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
             if dirty {
-                std::fs::write(
-                    repo.join("w.txt"),
-                    "wip
-",
-                )
-                .expect("dirty file");
+                std::fs::write(repo.join("w.txt"), "wip\n").expect("dirty file");
             }
         }
     }
@@ -676,49 +744,92 @@ fn contract__git_batch_finds_no_repository_on_either_engine() {
 }
 
 /// A statement-position block prints its table on the default engine and
-/// plain lines on `av`; the captured block yields the same `total` row.
+/// plain lines on `av`; the captured block yields the same `total` row. The
+/// directory names share no letters with the total line, so a missing
+/// directory cannot hide behind another line.
 #[test]
 fn contract__query_block_lists_directories_and_captures_total() {
     fn fixture(s: &Scratch) {
-        s.write_bytes("x/f.bin", vec![0; 4096]);
-        s.write_bytes("y/f.bin", vec![0; 4096]);
+        s.write_bytes("alpha/f.bin", vec![0; 4096]);
+        s.write_bytes("bravo/f.bin", vec![0; 4096]);
     }
+    let mut files = BTreeMap::new();
+    files.insert("alpha/f.bin".to_string(), vec![0u8; 4096]);
+    files.insert("bravo/f.bin".to_string(), vec![0u8; 4096]);
     for engine in ENGINES {
         let run = run_example(engine, "query-block/query-block.ash", &fixture);
         assert_eq!(run.code, 0, "`query-block` ({engine}): {run:?}");
-        assert!(
-            run.stdout.contains("total bytes under .: 8192"),
-            "`query-block` ({engine}): total row missing in {:?}",
-            run.stdout
+        assert!(run.stderr.is_empty(), "`query-block` ({engine}): {run:?}");
+        assert_eq!(run.files, files, "`query-block` ({engine}): files on disk");
+        // The last line is the script's own; what precedes it is the listing.
+        let lines: Vec<&str> = run.stdout.lines().collect();
+        let (last, listing) = lines.split_last().expect("some output");
+        assert_eq!(
+            *last, "total bytes under .: 8192",
+            "`query-block` ({engine}): {run:?}"
         );
-        for name in ["x", "y"] {
+        // The default engine draws the listing as an ANSI box table with a
+        // style run around every letter; `av` prints plain lines.
+        let shown = strip_ansi(&listing.concat()).to_ascii_lowercase();
+        for name in ["alpha", "bravo"] {
             assert!(
-                run.stdout.contains(name),
+                shown.contains(name),
                 "`query-block` ({engine}): directory {name:?} not listed in {:?}",
                 run.stdout
             );
         }
+        // The table's column title is printed once, by whichever renderer.
+        assert_eq!(
+            shown.matches("name").count(),
+            1,
+            "`query-block` ({engine}): {:?}",
+            run.stdout
+        );
     }
 }
 
+/// Two errors of one category: the second one takes the branch that reads the
+/// stored count back and adds to it (the `get_str` an unguarded read of which
+/// raised KeyError on `av`). `av` counts 2; the default engine's count stays
+/// 1 because it reads every stored number as 0 (D-984-01).
 #[test]
 fn contract__diagnose_counts_a_category_with_data() {
     fn fixture(s: &Scratch) {
         s.write(
             "app.log",
-            "2026-01-01 ERROR disk full\n2026-01-01 INFO ok\n2026-01-02 WARN disk full\n",
+            "2026-01-01 ERROR disk full\n2026-01-01 INFO ok\n2026-01-02 ERROR disk full\n",
         );
     }
     let a = run_example_with("autovm", "diagnose/diagnose.ash", &["app.log"], &fixture);
     let b = run_example_with("av", "diagnose/diagnose.ash", &["app.log"], &fixture);
-    assert_eq!(a.code, b.code, "{a:?}\n{b:?}");
-    let (mut la, mut lb) = (non_blank(&a.stdout), non_blank(&b.stdout));
+    assert_eq!(a.code, 0, "{a:?}");
+    assert_eq!(b.code, 0, "{b:?}");
+    assert!(a.stderr.is_empty() && b.stderr.is_empty(), "{a:?}\n{b:?}");
+    // Everything but the count is the same on both engines.
+    let strip_count = |run: &Run| -> Vec<String> {
+        non_blank(&run.stdout)
+            .into_iter()
+            .map(|l| {
+                if l.starts_with("UNKNOWN | ") {
+                    "UNKNOWN | <n>".to_string()
+                } else {
+                    l
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let (mut la, mut lb) = (strip_count(&a), strip_count(&b));
     la.sort();
     lb.sort();
     assert_eq!(la, lb, "diagnose: stdout lines differ\n{a:?}\n{b:?}");
+    let tip = "    | 需人工排查(后续 AI 自动分析)";
     assert!(
-        lb.contains(&"UNKNOWN | 1    | 需人工排查(后续 AI 自动分析)".to_string()),
-        "{b:?}"
+        non_blank(&b.stdout).contains(&format!("UNKNOWN | 2{tip}")),
+        "`diagnose` (av): {b:?}"
+    );
+    assert!(
+        non_blank(&a.stdout).contains(&format!("UNKNOWN | 1{tip}")),
+        "`diagnose` (autovm) changed — update the note on D-984-01: {a:?}"
     );
 }
 
@@ -734,6 +845,12 @@ fn contract__csvsum_sums_each_group_on_av() {
         &fixture,
     );
     assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.stderr.is_empty(), "`csvsum` (av): {run:?}");
+    assert_eq!(
+        run.files.keys().collect::<Vec<_>>(),
+        ["sales.csv"],
+        "`csvsum` (av): the input is not changed"
+    );
     for line in ["west | 17 | 2", "east | 5 | 1", "✓ 汇总完成"] {
         assert!(
             non_blank(&run.stdout).contains(&line.to_string()),
@@ -845,6 +962,12 @@ fn contract__finish_worktree_stops_when_commit_fails() {
             format!("{FINISH}git commit failed\n"),
             "`finish-worktree` ({engine}): the push step must not run"
         );
+        // git's "nothing to commit" is on stdout on the default engine
+        // (it runs the command a second time through PowerShell).
+        assert!(
+            run.stdout.contains("nothing to commit") || run.stderr.contains("nothing to commit"),
+            "`finish-worktree` ({engine}): git's own reason must be visible: {run:?}"
+        );
         assert_eq!(
             commit_count(&repo),
             1,
@@ -874,6 +997,11 @@ fn contract__finish_worktree_stops_when_push_fails() {
             format!("{FINISH}> pushing...\ngit push failed\n"),
             "`finish-worktree` ({engine})"
         );
+        assert!(
+            run.stderr.contains("No configured push destination"),
+            "`finish-worktree` ({engine}): git's own reason is passed through: {:?}",
+            run.stderr
+        );
         assert_eq!(
             commit_count(&repo),
             2,
@@ -893,9 +1021,11 @@ fn contract__finish_worktree_stops_when_push_fails() {
 }
 
 /// A repository with a remote: every step succeeds and only then is `done.`
-/// printed; the remote holds the commit.
+/// printed; the remote holds the commit, under the message given — spaces
+/// included, as in the README's example.
 #[test]
 fn contract__finish_worktree_prints_done_only_when_every_step_succeeds() {
+    let message = "fix: handle empty input";
     for engine in ENGINES {
         let scratch = Scratch::new("fw-ok");
         let remote = scratch.path("remote.git");
@@ -924,7 +1054,13 @@ fn contract__finish_worktree_prints_done_only_when_every_step_succeeds() {
         git(&repo, &["config", "push.default", "current"]);
         std::fs::write(repo.join("b.txt"), "second\n").expect("change");
 
-        let run = run_finish(engine, &repo);
+        let run = run(
+            engine,
+            &repo,
+            &examples_dir().join("finish-worktree/finish-worktree.ash"),
+            &[message],
+            &[],
+        );
         assert_eq!(run.code, 0, "`finish-worktree` ({engine}): {run:?}");
         assert_eq!(
             script_lines(&run.stdout),
@@ -936,11 +1072,21 @@ fn contract__finish_worktree_prints_done_only_when_every_step_succeeds() {
             2,
             "`finish-worktree` ({engine}): the remote holds the pushed commit"
         );
+        let head = Command::new("git")
+            .args(["log", "-1", "--format=%s"])
+            .current_dir(&remote)
+            .output()
+            .expect("git log");
+        assert_eq!(
+            String::from_utf8_lossy(&head.stdout).trim(),
+            message,
+            "`finish-worktree` ({engine}): the message reaches git whole"
+        );
     }
 }
 
 // ---------------------------------------------------------------------------
-// svc-status: controlled responses, completion order free
+// svc-status: controlled responses, report order free
 // ---------------------------------------------------------------------------
 
 struct Server {
@@ -953,8 +1099,8 @@ impl Server {
     fn up(status: &'static str) -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        // The listener is held by the thread and by the guard: dropped
-        // together with the test's `Server`, which ends the accept loop.
+        // The guard keeps the port reserved for the test's lifetime; the
+        // thread owns its own handle and answers until the process ends.
         let kept = listener.try_clone().expect("clone listener");
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -980,8 +1126,8 @@ impl Server {
     fn down() -> Server {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        // The listener is held by the thread and by the guard: dropped
-        // together with the test's `Server`, which ends the accept loop.
+        // The guard keeps the port reserved for the test's lifetime; the
+        // thread owns its own handle and answers until the process ends.
         let kept = listener.try_clone().expect("clone listener");
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
@@ -995,23 +1141,34 @@ impl Server {
     }
 }
 
-/// One probe run: returns (exit code, the service lines sorted, the other
-/// lines in order). The script takes its targets as `Name=Port,...`.
-fn svc_status(engine: &str, spec: &str) -> (i32, Vec<String>, Vec<String>) {
+/// One probe run. `args` is the script's whole command line (`[]` = the
+/// built-in table). Returns the exit code and the non-blank stdout lines,
+/// split where they stand: the service reports must form one unbroken block
+/// between the title and the summary, in whatever order.
+fn svc_status(engine: &str, args: &[&str]) -> (i32, Vec<String>, Vec<String>) {
     let scratch = Scratch::new("svc");
     let script = examples_dir().join("svc-status/svc-status.ash");
-    let run = run(engine, &scratch.dir, &script, &[spec], &[]);
-    let mut service: Vec<String> = Vec::new();
-    let mut rest: Vec<String> = Vec::new();
-    for line in run.stdout.lines().filter(|l| !l.trim().is_empty()) {
-        if line.starts_with("  ✓ ") || line.starts_with("  ✗ ") {
-            service.push(line.to_owned());
-        } else {
-            rest.push(line.to_owned());
-        }
-    }
-    service.sort();
+    let run = run(engine, &scratch.dir, &script, args, &[]);
     assert!(run.stderr.is_empty(), "`svc-status` ({engine}): {run:?}");
+    let lines: Vec<String> = run
+        .stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    let is_service = |l: &str| l.starts_with("  ✓ ") || l.starts_with("  ✗ ");
+    let first = lines.iter().position(|l| is_service(l));
+    let last = lines.iter().rposition(|l| is_service(l));
+    let (service, rest): (Vec<String>, Vec<String>) = match (first, last) {
+        (Some(f), Some(l)) if lines[f..=l].iter().all(|x| is_service(x)) => {
+            let mut service = lines[f..=l].to_vec();
+            service.sort();
+            let mut rest = lines[..f].to_vec();
+            rest.extend(lines[l + 1..].iter().cloned());
+            (service, rest)
+        }
+        _ => panic!("`svc-status` ({engine}): the reports are not one block between title and summary: {lines:?}"),
+    };
     (run.code, service, rest)
 }
 
@@ -1031,14 +1188,14 @@ fn assert_service_lines(engine: &str, got: Vec<String>, mut expected: Vec<String
 }
 
 #[test]
-fn contract__svc_status_reports_two_up_two_down_regardless_of_completion_order() {
+fn contract__svc_status_reports_two_up_two_down_regardless_of_report_order() {
     let web = Server::up("200 OK");
     let api = Server::up("204 No Content");
     let db = Server::down();
     let cache = Server::down();
     let spec = ports(&[("Web", &web), ("API", &api), ("DB", &db), ("Cache", &cache)]);
     for engine in ENGINES {
-        let (code, service, rest) = svc_status(engine, &spec);
+        let (code, service, rest) = svc_status(engine, &[spec.as_str()]);
         assert_eq!(code, 1, "`svc-status` ({engine})");
         assert_service_lines(
             engine,
@@ -1063,14 +1220,14 @@ fn contract__svc_status_reports_two_up_two_down_regardless_of_completion_order()
 }
 
 #[test]
-fn contract__svc_status_reports_all_up_regardless_of_completion_order() {
+fn contract__svc_status_reports_all_up_regardless_of_report_order() {
     let web = Server::up("200 OK");
     let api = Server::up("201 Created");
     let db = Server::up("200 OK");
     let cache = Server::up("204 No Content");
     let spec = ports(&[("Web", &web), ("API", &api), ("DB", &db), ("Cache", &cache)]);
     for engine in ENGINES {
-        let (code, service, rest) = svc_status(engine, &spec);
+        let (code, service, rest) = svc_status(engine, &[spec.as_str()]);
         assert_eq!(code, 0, "`svc-status` ({engine})");
         assert_service_lines(
             engine,
@@ -1094,11 +1251,11 @@ fn contract__svc_status_reports_all_up_regardless_of_completion_order() {
     }
 }
 
-/// Nothing to pass on the command line: the built-in table is used.
+/// No argument at all: the built-in table is used.
 #[test]
 fn contract__svc_status_default_table_names_four_services() {
     for engine in ENGINES {
-        let (code, service, rest) = svc_status(engine, "");
+        let (code, service, rest) = svc_status(engine, &[]);
         // 8080/3000/5432/6379 may be in use on the machine running the tests,
         // so the statuses are not predicted — only that each built-in service
         // is reported exactly once and the summary matches the reports.
@@ -1124,6 +1281,40 @@ fn contract__svc_status_default_table_names_four_services() {
             code,
             if down == 0 { 0 } else { 1 },
             "`svc-status` ({engine}): {rest:?}"
+        );
+    }
+}
+
+/// A spec without a single `Name=Port` is refused. Before this check the
+/// script kept an empty table and answered "0 在线, 0 离线 / ✓ 全部在线" with
+/// exit 0 — a clean bill of health for a typo.
+#[test]
+fn contract__svc_status_refuses_a_malformed_spec() {
+    let up = Server::up("200 OK");
+    for spec in ["BadEntry", "Web=", "=8080", " , "] {
+        for engine in ENGINES {
+            let scratch = Scratch::new("svc-bad");
+            let script = examples_dir().join("svc-status/svc-status.ash");
+            let run = run(engine, &scratch.dir, &script, &[spec], &[]);
+            assert_ne!(
+                run.code, 0,
+                "`svc-status` ({engine}): {spec:?} must not exit 0: {run:?}"
+            );
+            assert!(
+                !run.stdout.contains("全部在线"),
+                "`svc-status` ({engine}): {spec:?} must not be reported healthy: {run:?}"
+            );
+        }
+    }
+    // A good entry next to a bad one is still probed.
+    let spec = format!("BadEntry,Web={}", up.port);
+    for engine in ENGINES {
+        let (code, service, _) = svc_status(engine, &[spec.as_str()]);
+        assert_eq!(code, 0, "`svc-status` ({engine})");
+        assert_service_lines(
+            engine,
+            service,
+            vec![format!("  ✓ Web (:{})  HTTP 200", up.port)],
         );
     }
 }

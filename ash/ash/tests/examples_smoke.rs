@@ -50,6 +50,9 @@ fn discover_examples() -> Vec<Example> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
+                if path.file_name().map_or(false, |n| n == "legacy") {
+                    continue;
+                }
                 if let Ok(inner) = fs::read_dir(&path) {
                     for f in inner.flatten() {
                         let fp = f.path();
@@ -59,10 +62,7 @@ fn discover_examples() -> Vec<Example> {
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("?")
                                 .to_string();
-                            out.push(Example {
-                                name,
-                                script: fp,
-                            });
+                            out.push(Example { name, script: fp });
                         }
                     }
                 }
