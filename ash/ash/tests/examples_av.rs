@@ -162,12 +162,15 @@ fn collect_scripts(dir: &Path, out: &mut Vec<String>) {
 #[test]
 fn every_example_script_is_classified() {
     let classified: std::collections::BTreeSet<String> = [
-        "csv2json/csv2json.ash".to_string(),
-        "disk-clean/disk-clean.ash".to_string(),
-        "jq-like/jq-like.ash".to_string(),
-        "plugins/deploy-pack/smart/deploy/deploy.ash".to_string(),
         "batch-rename/batch-rename.ash".to_string(),
         "batch-replace/batch-replace.ash".to_string(),
+        "csv2json/csv2json.ash".to_string(),
+        "deploy/deploy.ash".to_string(),
+        "disk-clean/disk-clean.ash".to_string(),
+        "du-top/du-top.ash".to_string(),
+        "jq-like/jq-like.ash".to_string(),
+        "plugins/deploy-pack/smart/deploy/deploy.ash".to_string(),
+        "user-activity/user-activity.ash".to_string(),
         "bigfiles/bigfiles.ash".to_string(),
         "biglog/biglog.ash".to_string(),
         "buildtest/buildtest.ash".to_string(),
@@ -177,11 +180,9 @@ fn every_example_script_is_classified() {
         "csvsum/csvsum.ash".to_string(),
         "dedupe/dedupe.ash".to_string(),
         "deploy-ai/deploy-ai.ash".to_string(),
-        "deploy/deploy.ash".to_string(),
         "deps-check/deps-check.ash".to_string(),
         "diagnose/diagnose.ash".to_string(),
         "dirdu-alert/dirdu-alert.ash".to_string(),
-        "du-top/du-top.ash".to_string(),
         "filestats/filestats.ash".to_string(),
         "finish-worktree/finish-worktree.ash".to_string(),
         "fmt-check/fmt-check.ash".to_string(),
@@ -195,7 +196,6 @@ fn every_example_script_is_classified() {
         "switch-env/switch-env.ash".to_string(),
         "synctree/synctree.ash".to_string(),
         "topn/topn.ash".to_string(),
-        "user-activity/user-activity.ash".to_string(),
         "validate/validate.ash".to_string(),
         "watch-proc/watch-proc.ash".to_string(),
     ]
@@ -210,13 +210,33 @@ fn every_example_script_is_classified() {
 }
 
 #[test]
+fn same__batch_rename__batch_rename() {
+    assert_same("batch-rename/batch-rename.ash");
+}
+
+#[test]
+fn same__batch_replace__batch_replace() {
+    assert_same("batch-replace/batch-replace.ash");
+}
+
+#[test]
 fn same__csv2json__csv2json() {
     assert_same("csv2json/csv2json.ash");
 }
 
 #[test]
+fn same__deploy__deploy() {
+    assert_same("deploy/deploy.ash");
+}
+
+#[test]
 fn same__disk_clean__disk_clean() {
     assert_same("disk-clean/disk-clean.ash");
+}
+
+#[test]
+fn same__du_top__du_top() {
+    assert_same("du-top/du-top.ash");
 }
 
 #[test]
@@ -230,22 +250,13 @@ fn same__plugins__deploy_pack__smart__deploy__deploy() {
 }
 
 #[test]
-fn differs__batch_rename__batch_rename() {
-    assert_stops_on("batch-rename/batch-rename.ash", "code", "source.undefined");
-}
-
-#[test]
-fn differs__batch_replace__batch_replace() {
-    assert_stops_on(
-        "batch-replace/batch-replace.ash",
-        "code",
-        "source.undefined",
-    );
+fn same__user_activity__user_activity() {
+    assert_same("user-activity/user-activity.ash");
 }
 
 #[test]
 fn differs__bigfiles__bigfiles() {
-    assert_stops_on("bigfiles/bigfiles.ash", "code", "source.view-escape");
+    assert_stops_on("bigfiles/bigfiles.ash", "code", "source.undefined");
 }
 
 #[test]
@@ -293,13 +304,8 @@ fn differs__deploy_ai__deploy_ai() {
 }
 
 #[test]
-fn differs__deploy__deploy() {
-    assert_stops_on("deploy/deploy.ash", "code", "source.shell-host-argument");
-}
-
-#[test]
 fn differs__deps_check__deps_check() {
-    assert_stops_on("deps-check/deps-check.ash", "code", "source.list-new-empty");
+    assert_stops_on("deps-check/deps-check.ash", "code", "source.type-mismatch");
 }
 
 #[test]
@@ -317,11 +323,6 @@ fn differs__dirdu_alert__dirdu_alert() {
 }
 
 #[test]
-fn differs__du_top__du_top() {
-    assert_stops_on("du-top/du-top.ash", "code", "source.iterate-scrutinee");
-}
-
-#[test]
 fn differs__filestats__filestats() {
     assert_stops_on("filestats/filestats.ash", "code", "source.unsupported");
 }
@@ -333,12 +334,12 @@ fn differs__finish_worktree__finish_worktree() {
 
 #[test]
 fn differs__fmt_check__fmt_check() {
-    assert_stops_on("fmt-check/fmt-check.ash", "code", "source.list-new-empty");
+    assert_stops_on("fmt-check/fmt-check.ash", "code", "source.move-required");
 }
 
 #[test]
 fn differs__git_batch__git_batch() {
-    assert_stops_on("git-batch/git-batch.ash", "code", "source.inference");
+    assert_stops_on("git-batch/git-batch.ash", "code", "source.undefined");
 }
 
 #[test]
@@ -392,15 +393,6 @@ fn differs__synctree__synctree() {
 #[test]
 fn differs__topn__topn() {
     assert_stops_on("topn/topn.ash", "code", "source.unsupported");
-}
-
-#[test]
-fn differs__user_activity__user_activity() {
-    assert_stops_on(
-        "user-activity/user-activity.ash",
-        "code",
-        "source.view-escape",
-    );
 }
 
 #[test]

@@ -534,7 +534,9 @@ fn av_dialect_subset_and_its_named_exclusions() {
         // Plain `while` and a valueless `return` run (they used to be in the
         // exclusion table): the loop counts two rounds, the bare `return`
         // leaves `flag_ok` before its print. (`say` is a console builtin here,
-        // so the helper carries another name.)
+        // so the helper carries another name.) So do text-and-number `+` and
+        // `Str.replace`, which the script dialect added (auto-lang
+        // PLAN-1182).
         let loops = ash(
             &sb,
             &["--script-engine", "av", "-s"],
@@ -542,15 +544,24 @@ fn av_dialect_subset_and_its_named_exclusions() {
                 "fn flag_ok(ok bool) {\n    if !ok { return }\n    print(\"yes\")\n}\n",
                 "var w = 0\nwhile w < 2 {\n    w = w + 1\n}\n",
                 "print(w)\nflag_ok(true)\nflag_ok(false)\n",
+                "print(\"rounds=\" + w + \" \" + w + 1)\n",
+                "print(\"a-b\".replace(\"-\", \"+\"))\n",
+                "for l in \"x y\".split(\" \") {\n    print(\"item \" + l)\n}\n",
+                "for x in [1, 2] {\n    print(\"lit \" + x)\n}\n",
             )),
         );
-        assert_eq!(loops.stdout, "2\nyes\n".as_bytes());
+        assert_eq!(
+            loops.stdout,
+            "2\nyes\nrounds=2 21\na+b\nitem x\nitem y\nlit 1\nlit 2\n".as_bytes()
+        );
         assert!(loops.stderr.is_empty(), "stderr: {}", loops.stderr);
         assert_eq!(loops.code, 0);
 
-        // (script, diagnostic code, a fragment of the message). Plain `while`
-        // and a valueless `return` left this table when they joined the
-        // profile (auto-lang PLAN-984 B-SHELL); they run in `supported` above.
+        // (script, diagnostic code, a fragment of the message). Plain `while`,
+        // a valueless `return`, text-and-number `+` and `for … in <list>`
+        // (a literal or a computed list) left this table when they joined the
+        // script (auto-lang PLAN-984 B-SHELL, PLAN-1182); they run in the
+        // snippet above.
         for (script, code, fragment) in [
             (
                 "var f = fn(x) { return x * 2 }\nprint(f(21))\n",
@@ -558,19 +569,9 @@ fn av_dialect_subset_and_its_named_exclusions() {
                 "found `fn`",
             ),
             (
-                "for x in [1, 2] {\n    print(x)\n}\n",
-                "bind/source.iterate-scrutinee",
-                "`for` requires a Range, List, or Iter<T>",
-            ),
-            (
                 "print(\"12\".to_uint())\n",
                 "bind/source.legacy-to-uint",
                 "use `.parse_u64()`",
-            ),
-            (
-                "print(\"a\" + 1)\n",
-                "verify/source.type-mismatch",
-                "expected i32, found str",
             ),
             (
                 "let a = 1\na = 2\nprint(a)\n",
