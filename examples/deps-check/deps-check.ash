@@ -38,16 +38,31 @@ fn main() {
 
         if in_deps && t.len() > 0 && !t.starts_with("#") {
             // 形如: serde = "1.0"  或  serde = { version = "1.0", features = [...] }
-            var eq_pos = t.find("=")
+            // PLAN-984 B-SHELL: each `find` answer is handled explicitly; a
+            // miss keeps the legacy fall-through (no name split, no version
+            // override) rather than a negative index.
+            var eq_pos = -1
+            is t.find("=") {
+                Some(i) -> { eq_pos = i }
+                None -> { eq_pos = -1 }
+            }
             if eq_pos > 0 {
                 var name = t.sub(0, eq_pos).trim()
                 var rest = t.sub(eq_pos + 1, t.len()).trim()
                 // 提取版本号(引号之间的部分)
                 var version = rest
-                var q1 = rest.find("\"")
+                var q1 = -1
+                is rest.find("\"") {
+                    Some(i) -> { q1 = i }
+                    None -> { q1 = -1 }
+                }
                 if q1 >= 0 {
                     var after = rest.sub(q1 + 1, rest.len())
-                    var q2 = after.find("\"")
+                    var q2 = -1
+                    is after.find("\"") {
+                        Some(i) -> { q2 = i }
+                        None -> { q2 = -1 }
+                    }
                     if q2 >= 0 { version = after.sub(0, q2) }
                 }
                 deps.push(name + "|" + version)

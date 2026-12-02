@@ -6,17 +6,6 @@
 // 例: ash watch-proc.ash node 80 5
 //     ash watch-proc.ash chrome 50
 
-// PLAN-1182（裁定 7）：`.to_uint()` 已退役。这里显式处理 `?u64`：
-// 解析失败按 0 处理（与原脚本把非数字当作 0 的行为一致）。
-fn parse_int(s Str) {
-    var n = 0
-    is s.clone().parse_u64() {
-        Some(v) -> { n = v.to(i32) }
-        None -> { n = 0 }
-    }
-    return n
-}
-
 fn check_once(proc_name, threshold) {
     // ps 取进程列表(Linux/macOS 兼容写法)
     var ps_out = system("ps -eo pid,pcpu,comm 2>/dev/null | grep -i \"" + proc_name + "\" | grep -v grep || true")
@@ -53,8 +42,8 @@ fn main() {
     if thresh_str.len() == 0 { thresh_str = "80" }
     if rounds_str.len() == 0 { rounds_str = "3" }
 
-    var threshold = parse_int(thresh_str)
-    var rounds = parse_int(rounds_str)
+    var threshold = thresh_str.to_uint()
+    var rounds = rounds_str.to_uint()
 
     print("=== 监控 " + proc + " (CPU > " + threshold.str() + "% 告警, 检查 " + rounds.str() + " 次) ===")
     print("")

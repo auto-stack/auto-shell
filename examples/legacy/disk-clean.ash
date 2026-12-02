@@ -6,17 +6,6 @@
 // 例: ash disk-clean.ash /tmp 100
 //     ash disk-clean.ash ~/Downloads 50
 
-// PLAN-1182（裁定 7）：`.to_uint()` 已退役。这里显式处理 `?u64`：
-// 解析失败按 0 处理（与原脚本把非数字当作 0 的行为一致）。
-fn parse_int(s Str) {
-    var n = 0
-    is s.clone().parse_u64() {
-        Some(v) -> { n = v.to(i32) }
-        None -> { n = 0 }
-    }
-    return n
-}
-
 fn main() {
     var dir = system("echo $1").trim()
     var size_str = system("echo $2").trim()
@@ -28,6 +17,7 @@ fn main() {
     print("")
 
     // find 按大小过滤:直接用 -size +NM 单位(find 原生支持 M=MB),
+    // 避开在脚本里做 `mb * 1024 * 1024` 的字节换算 —— ash 的 .to_uint() 目前
     // 在 auto-lang 里有返回类型 bug(见 Plan 034 附录 Bug 1),算术会出错,
     // 所以这里把阈值原样(字符串)传给 find,由 find 自己换算。
     var cmd = "find " + dir + " -type f -size +" + size_str + "M 2>/dev/null | head -50 || true"

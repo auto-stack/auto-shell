@@ -6,15 +6,17 @@
 // 例: ash switch-env.ash production
 //     ash switch-env.ash staging
 
-fn validate_env(content) {
+fn validate_env(content Str) {
     // 必填的 key 列表(按项目调整)
     var required = ["DATABASE_URL", "API_KEY", "SECRET_KEY"]
-    var missing = List.new()
+    var missing = List<Str>.new()
 
     for key in required {
         // 检查是否以 key= 开头(忽略注释行)
-        if !content.contains(key + "=") {
-            missing.push(key)
+        // PLAN-984 B-SHELL: bind a copy of the element before composing text.
+        var k = key.clone()
+        if !content.contains(k + "=") {
+            missing.push(k.move)
         }
     }
     return missing
@@ -61,7 +63,8 @@ fn main() {
         var backup = system("test -f .env && cp .env .env.backup || true")
 
         // 复制并生效
-        var copy = system("cp \"" + src + "\" .env")
+        // PLAN-1182 裁定 1：`copy` 是硬关键字，局部改名。
+        var copy_output = system("cp \"" + src + "\" .env")
         print("✓ 已切换: " + src + " → .env")
         print("  (旧 .env 备份到 .env.backup)")
 

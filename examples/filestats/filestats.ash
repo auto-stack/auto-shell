@@ -4,6 +4,17 @@
 //
 // 用法: ash filestats.ash [目录]
 
+// PLAN-1182（裁定 7）：`.to_uint()` 已退役。这里显式处理 `?u64`：
+// 解析失败按 0 处理（与原脚本把非数字当作 0 的行为一致）。
+fn parse_int(s Str) {
+    var n = 0
+    is s.clone().parse_u64() {
+        Some(v) -> { n = v.to(i32) }
+        None -> { n = 0 }
+    }
+    return n
+}
+
 fn main() {
     var dir = system("echo $1").trim()
     if dir.len() == 0 { dir = "." }
@@ -27,7 +38,12 @@ fn main() {
         // NOTE: 不调 .lower() —— split 产生的字符串上调 .lower() 会触发 native
         // 栈布局问题(返回 -2147483647);.upper() 则正常。扩展名按原样统计。
         var extension = "无扩展名"
-        var dot_pos = fname.find(".")
+        // PLAN-1182（裁定 3）：`find` 返回 `?int`，命中/未命中显式处理。
+        var dot_pos = -1
+        is fname.find(".") {
+            Some(i) -> { dot_pos = i }
+            None -> { dot_pos = -1 }
+        }
         if dot_pos >= 0 {
             // 找最后一个点
             var parts = fname.split(".")
@@ -38,11 +54,11 @@ fn main() {
         }
 
         // 累加计数
-        var count = stats.get_str(extension)
+        var count = stats.get_str(extension.clone())
         if count.len() == 0 {
-            stats.insert_str(extension, "1")
+            stats.insert_str(extension.clone(), "1")
         } else {
-            stats.insert_str(extension, count.to_uint() + 1)
+            stats.insert_str(extension, (parse_int(count) + 1).str())
         }
     }
 
@@ -50,7 +66,7 @@ fn main() {
     var total = 0
     for (extension, count) in stats {
         print("  ." + extension + ": " + count + " 个")
-        total = total + count.to_uint()
+        total = total + parse_int(count)
     }
 
     print("-----------------------------------")

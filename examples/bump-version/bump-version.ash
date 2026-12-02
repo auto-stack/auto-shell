@@ -14,15 +14,26 @@ fn bump_file(path, pattern, new_version, is_dry) {
     }
 
     // 找当前版本号(引号包住的 x.y.z)
-    var ppos = content.find(pattern)
-    if ppos < 0 { return false }
+    // PLAN-984 B-SHELL: `find` answers an optional; a miss is the same
+    // `return false` the legacy spelling expressed as a negative index.
+    var ppos = -1
+    is content.find(pattern) {
+        Some(i) -> { ppos = i }
+        None -> { return false }
+    }
 
     var after = content.sub(ppos + pattern.len(), content.len())
-    var q1 = after.find("\"")
-    if q1 < 0 { return false }
+    var q1 = -1
+    is after.find("\"") {
+        Some(i) -> { q1 = i }
+        None -> { return false }
+    }
     var rest = after.sub(q1 + 1, after.len())
-    var q2 = rest.find("\"")
-    if q2 < 0 { return false }
+    var q2 = -1
+    is rest.find("\"") {
+        Some(i) -> { q2 = i }
+        None -> { return false }
+    }
     var old_version = rest.sub(0, q2)
 
     print("  " + path + ": " + old_version + " → " + new_version)

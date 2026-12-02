@@ -5,17 +5,6 @@
 // 用法: ash diagnose.ash <日志文件>
 // 例: ash diagnose.ash /var/log/app.log
 
-// PLAN-1182（裁定 7）：`.to_uint()` 已退役。这里显式处理 `?u64`：
-// 解析失败按 0 处理（与原脚本把非数字当作 0 的行为一致）。
-fn parse_int(s Str) {
-    var n = 0
-    is s.clone().parse_u64() {
-        Some(v) -> { n = v.to(i32) }
-        None -> { n = 0 }
-    }
-    return n
-}
-
 fn categorize(line) {
     // 启发式:按关键词判断错误类别(后续 Plan 029 用 AI 替代)
     if line.contains("timeout") || line.contains("Timeout") { return "TIMEOUT" }
@@ -67,12 +56,12 @@ fn main() {
 
     for line in lines {
         var cat = categorize(line)
-        var prev = counts.get_str(cat.clone())
+        var prev = counts.get_str(cat)
         if prev.len() == 0 {
-            counts.insert_str(cat.clone(), "1")
-            samples.insert_str(cat.clone(), line.trim())
+            counts.insert_str(cat, "1")
+            samples.insert_str(cat, line.trim())
         } else {
-            counts.insert_str(cat.clone(), (parse_int(prev) + 1).str())
+            counts.insert_str(cat, prev.to_uint() + 1)
         }
     }
 

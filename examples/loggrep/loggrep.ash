@@ -6,6 +6,17 @@
 // 用法: ash examples/loggrep/loggrep.ash <文件> <关键词> [显示条数]
 // 默认: 显示前 10 条匹配
 
+// PLAN-1182（裁定 7）：`.to_uint()` 已退役。这里显式处理 `?u64`：
+// 解析失败按 0 处理（与原脚本把非数字当作 0 的行为一致）。
+fn parse_int(s Str) {
+    var n = 0
+    is s.clone().parse_u64() {
+        Some(v) -> { n = v.to(i32) }
+        None -> { n = 0 }
+    }
+    return n
+}
+
 // ── 格式化报告头 ──
 fn print_header(file, keyword) {
     print("╔══════════════════════════════════════╗")
@@ -75,7 +86,7 @@ fn main() {
         keyword = parts[1]
     }
     if parts.len() > 2 && parts[2].len() > 0 {
-        limit = parts[2].to_uint()
+        limit = parse_int(parts[2])
     }
 
     if file.len() == 0 {

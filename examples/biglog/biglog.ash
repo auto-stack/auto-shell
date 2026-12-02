@@ -6,7 +6,17 @@
 // 例: ash biglog.ash /var/log/app.log
 //     ash biglog.ash huge.log
 
-fn classify(line) {
+// PLAN-984 B-SHELL: `.to_uint()` retired — handle the optional by name.
+fn parse_int(s Str) int {
+    var n = 0
+    is s.clone().parse_u64() {
+        Some(v) -> { n = v.to(i32) }
+        None -> { n = 0 }
+    }
+    return n
+}
+
+fn classify(line Str) {
     // 根据日志级别关键词归类
     if line.contains("FATAL") || line.contains("CRITICAL") { return "FATAL" }
     if line.contains("ERROR") { return "ERROR" }
@@ -46,7 +56,8 @@ fn main() {
     var total = 0
     for (level, cnt) in counts {
         print(level + "   | " + cnt)
-        total = total + cnt.to_uint()
+        // PLAN-984 B-SHELL: explicit `?u64`; a non-number counts as 0.
+        total = total + parse_int(cnt)
     }
     print("------------|-----------")
     print("总计匹配    | " + total.str())

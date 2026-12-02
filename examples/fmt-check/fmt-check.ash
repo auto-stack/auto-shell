@@ -33,7 +33,9 @@ fn main() {
         if code == 0 {
             clean = clean + 1
         } else {
-            unformatted.push(fpath.trim())
+            // PLAN-984 B-SHELL: bind before handing the value over.
+            var bad = fpath.trim()
+            unformatted.push(bad.move)
         }
     }
 
