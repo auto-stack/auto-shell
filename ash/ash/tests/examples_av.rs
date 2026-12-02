@@ -164,7 +164,9 @@ fn every_example_script_is_classified() {
     let classified: std::collections::BTreeSet<String> = [
         "batch-rename/batch-rename.ash".to_string(),
         "batch-replace/batch-replace.ash".to_string(),
+        "buildtest/buildtest.ash".to_string(),
         "csv2json/csv2json.ash".to_string(),
+        "deploy-ai/deploy-ai.ash".to_string(),
         "deploy/deploy.ash".to_string(),
         "disk-clean/disk-clean.ash".to_string(),
         "du-top/du-top.ash".to_string(),
@@ -173,13 +175,11 @@ fn every_example_script_is_classified() {
         "user-activity/user-activity.ash".to_string(),
         "bigfiles/bigfiles.ash".to_string(),
         "biglog/biglog.ash".to_string(),
-        "buildtest/buildtest.ash".to_string(),
         "bump-version/bump-version.ash".to_string(),
         "cleanup/cleanup.ash".to_string(),
         "cron-list/cron-list.ash".to_string(),
         "csvsum/csvsum.ash".to_string(),
         "dedupe/dedupe.ash".to_string(),
-        "deploy-ai/deploy-ai.ash".to_string(),
         "deps-check/deps-check.ash".to_string(),
         "diagnose/diagnose.ash".to_string(),
         "dirdu-alert/dirdu-alert.ash".to_string(),
@@ -220,8 +220,18 @@ fn same__batch_replace__batch_replace() {
 }
 
 #[test]
+fn same__buildtest__buildtest() {
+    assert_same("buildtest/buildtest.ash");
+}
+
+#[test]
 fn same__csv2json__csv2json() {
     assert_same("csv2json/csv2json.ash");
+}
+
+#[test]
+fn same__deploy_ai__deploy_ai() {
+    assert_same("deploy-ai/deploy-ai.ash");
 }
 
 #[test]
@@ -265,11 +275,6 @@ fn differs__biglog__biglog() {
 }
 
 #[test]
-fn differs__buildtest__buildtest() {
-    assert_stops_on("buildtest/buildtest.ash", "code", "source.undefined");
-}
-
-#[test]
 fn differs__bump_version__bump_version() {
     assert_stops_on(
         "bump-version/bump-version.ash",
@@ -296,11 +301,6 @@ fn differs__csvsum__csvsum() {
 #[test]
 fn differs__dedupe__dedupe() {
     assert_stops_on("dedupe/dedupe.ash", "code", "source.legacy-to-uint");
-}
-
-#[test]
-fn differs__deploy_ai__deploy_ai() {
-    assert_stops_on("deploy-ai/deploy-ai.ash", "code", "source.type-mismatch");
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn differs__fmt_check__fmt_check() {
 
 #[test]
 fn differs__git_batch__git_batch() {
-    assert_stops_on("git-batch/git-batch.ash", "code", "source.undefined");
+    assert_behaviour_differs("git-batch/git-batch.ash");
 }
 
 #[test]
