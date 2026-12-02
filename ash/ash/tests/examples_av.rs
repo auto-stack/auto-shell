@@ -387,7 +387,7 @@ fn differs__switch_env__switch_env() {
 
 #[test]
 fn differs__synctree__synctree() {
-    assert_stops_on("synctree/synctree.ash", "code", "source.type-mismatch");
+    assert_stops_on("synctree/synctree.ash", "code", "verify.view-escape");
 }
 
 #[test]
