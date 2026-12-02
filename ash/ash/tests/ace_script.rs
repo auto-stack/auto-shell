@@ -220,6 +220,10 @@ fn embedded_av_shares_state_with_smart_command_and_preserves_shell_boundaries() 
         assert_eq!(shell.eval_auto("base() + 3").unwrap().as_deref(), Some("42"));
         executor::execute(&spec, &["argument".to_owned()], &mut shell).unwrap();
         assert_eq!(shell.eval_auto("marker").unwrap().as_deref(), Some("argument"));
+        shell.execute("def wrapper [] { echo wrapped }").unwrap();
+        assert!(shell.has_auto_function("wrapper"));
+        assert_eq!(shell.eval_auto("wrapper()").unwrap(), None);
+        assert!(!shell.script_had_error());
 
         let mut another = Shell::with_script_engine(ScriptEngine::Av);
         assert!(!another.has_auto_function("base"));

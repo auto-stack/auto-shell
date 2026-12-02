@@ -3432,7 +3432,7 @@ impl Shell {
                         for seg in segs.iter().take(segs.len().saturating_sub(1)) {
                             auto_block.push_str(&format!(
                                 "{}\n",
-                                Self::rewrite_shell_cmd_to_bridge(seg, "shell_run")
+                                self.rewrite_shell_statement(seg, brace_depth)
                             ));
                         }
                         let last = segs.last().cloned().unwrap_or_default();
@@ -3470,7 +3470,7 @@ impl Shell {
                     for seg in segs.iter().take(segs.len().saturating_sub(1)) {
                         out.push_str(&format!(
                             "{}\n",
-                            Self::rewrite_shell_cmd_to_bridge(seg, "shell_run")
+                            self.rewrite_shell_statement(seg, brace_depth)
                         ));
                     }
                     let last = segs.last().cloned().unwrap_or_default();
@@ -3506,7 +3506,7 @@ impl Shell {
                     for seg in &segs {
                         out.push_str(&format!(
                             "{}\n",
-                            Self::rewrite_shell_cmd_to_bridge(seg, "shell_run")
+                            self.rewrite_shell_statement(seg, brace_depth)
                         ));
                     }
                     out
@@ -3517,7 +3517,7 @@ impl Shell {
                     }
                     format!(
                         "{}\n",
-                        Self::rewrite_shell_cmd_to_bridge(cmd, "shell_run")
+                        self.rewrite_shell_statement(cmd, brace_depth)
                     )
                 };
                 brace_depth += Self::count_net_braces(&emitted);
@@ -3847,6 +3847,17 @@ impl Shell {
             .filter(|s| !s.is_empty())
             .collect();
         (segments, tail)
+    }
+
+    fn rewrite_shell_statement(&self, command: &str, brace_depth: i32) -> String {
+        let call = Self::rewrite_shell_cmd_to_bridge(command, "shell_run");
+        if self.av_collect.is_some() && brace_depth > 0 {
+            // A nested AV statement cannot discard a non-unit call. Testing
+            // the status evaluates it once without introducing a binding.
+            format!("if {call} == 0 {{}}")
+        } else {
+            call
+        }
     }
 
     /// Rewrite a shell command (from a `>` form) into an AutoLang bridge
@@ -4759,12 +4770,17 @@ impl Shell {
             auto_body.push('\n');
         }
 
-        // Generate AutoLang fn
-        let auto_fn = if params.is_empty() {
-            format!("fn {}() {{\n{}\n}}", name, auto_body.trim_end())
+        // A shell command body without an explicit return is a procedure.
+        // AV needs the return type because the command bridge itself returns
+        // a status, independent of the definition's return value.
+        let return_type = if self.script_engine == ScriptEngine::Av
+            && !body.lines().any(|line| line.trim_start().starts_with("return "))
+        {
+            " void"
         } else {
-            format!("fn {}({}) {{\n{}\n}}", name, params, auto_body.trim_end())
+            ""
         };
+        let auto_fn = format!("fn {name}({params}){return_type} {{\n{}\n}}", auto_body.trim_end());
 
         self.execute_auto(&auto_fn).map_err(|e| miette::miette!("def: {}", e))?;
         Ok(None)
