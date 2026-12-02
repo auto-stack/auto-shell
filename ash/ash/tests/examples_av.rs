@@ -196,6 +196,10 @@ fn every_example_script_is_classified() {
     ].into_iter().collect();
     let mut on_disk = Vec::new();
     collect_scripts(&examples_dir(), &mut on_disk);
+    // PLAN-1182: the ruling-7/1/4 migration versions (`.migrated.ash`) run
+    // against the original scripts in the plan's own probe; they are not part
+    // of this matrix (which classifies the 36 originals).
+    on_disk.retain(|p| !p.ends_with(".migrated.ash"));
     on_disk.sort();
     for p in &on_disk {
         assert!(classified.contains(p), "unclassified example script `{p}`");
@@ -380,4 +384,52 @@ fn differs__topn__topn() {
 #[test]
 fn differs__watch_proc__watch_proc() {
     assert_stops_on("watch-proc/watch-proc.ash", "code", "source.legacy-to-uint");
+}
+
+// ── PLAN-1182 (rulings 1/4/7): the migration versions ──────────────────────
+//
+// Each script that used a retired spelling (`.to_uint()`) ships a
+// `<name>.migrated.ash` sibling that handles the optional explicitly. These
+// cases pin the ones that now agree with the default engine end to end; the
+// remaining two keep the original script's own named gap (recorded in the
+// plan), which the migration does not touch.
+
+#[test]
+fn migrated__csvsum__matches_the_default_engine() {
+    assert_same("csvsum/csvsum.migrated.ash");
+}
+
+#[test]
+fn migrated__dedupe__matches_the_default_engine() {
+    assert_same("dedupe/dedupe.migrated.ash");
+}
+
+#[test]
+fn migrated__diagnose__matches_the_default_engine() {
+    assert_same("diagnose/diagnose.migrated.ash");
+}
+
+#[test]
+fn migrated__disk_clean__matches_the_default_engine() {
+    assert_same("disk-clean/disk-clean.migrated.ash");
+}
+
+#[test]
+fn migrated__loccount__matches_the_default_engine() {
+    assert_same("loccount/loccount.migrated.ash");
+}
+
+#[test]
+fn migrated__loggrep__matches_the_default_engine() {
+    assert_same("loggrep/loggrep.migrated.ash");
+}
+
+#[test]
+fn migrated__topn__matches_the_default_engine() {
+    assert_same("topn/topn.migrated.ash");
+}
+
+#[test]
+fn migrated__watch_proc__matches_the_default_engine() {
+    assert_same("watch-proc/watch-proc.migrated.ash");
 }
