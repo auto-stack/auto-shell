@@ -84,10 +84,8 @@ fn main() -> Result<()> {
     // PLAN-090: --private starts an ephemeral in-memory history session (nothing persisted).
     let private_mode = args.iter().any(|a| a == "--private");
 
-    // PLAN-084: `--script-engine <autovm|av>` selects the engine for the
-    // script entries (`-s`, `<script>`). A global flag like `--json`; an
-    // unknown name is a usage error that runs nothing — the engine is never
-    // chosen implicitly.
+    // Select the engine for all script and interactive entries before any
+    // Shell is constructed. An unknown name is a usage error.
     let script_engine = match script_engine_flag(&args) {
         Ok(engine) => engine,
         Err(message) => {
@@ -265,11 +263,10 @@ fn main() -> Result<()> {
                 println!("  --bash-compat     Render structured commands (ls/grep/wc/ps) as");
                 println!("                    bash-style plain text instead of a table");
                 println!("  --private         Start interactive REPL with in-memory private history");
+                println!("  --script-engine <name>  Script and REPL engine: av or autovm");
                 println!(
-                    "  --script-engine <name>  Engine for `ash -s`, `ash <script>` and the F2 editor"
-                );
-                println!(
-                    "                    AutoScript editor: autovm (default) or av (ACE/AV pilot)"
+                    "                    Default on this platform: {}",
+                    default_cli_script_engine().as_str()
                 );
                 println!();
                 println!("  SECURITY (Plan 008):");
@@ -365,12 +362,20 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// PLAN-084: resolve `--script-engine <autovm|av>` from anywhere on the
-/// command line. Absent = the default engine; an unknown name is a usage
-/// error (the engine is never chosen implicitly).
+// The released Windows CLI uses the validated AV host. Other targets and
+// embedded hosts have separate release gates.
+fn default_cli_script_engine() -> ScriptEngine {
+    if cfg!(windows) {
+        ScriptEngine::Av
+    } else {
+        ScriptEngine::default()
+    }
+}
+
+/// Resolve the global override or use the platform's CLI default.
 fn script_engine_flag(args: &[String]) -> Result<ScriptEngine, String> {
     let Some(at) = args.iter().position(|a| a == "--script-engine") else {
-        return Ok(ScriptEngine::AutoVm);
+        return Ok(default_cli_script_engine());
     };
     let value = args
         .get(at + 1)

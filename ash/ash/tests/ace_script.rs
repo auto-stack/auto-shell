@@ -2,7 +2,7 @@
 //! driven through the real `ash` binary (auto-built by cargo).
 //!
 //! Scope of this file:
-//!   * the switch itself: global, validated, never implicit;
+//!   * the switch itself: global and validated, with a platform default;
 //!   * V-05 control: plain `ash -c` pipelines are byte-identical with the
 //!     flag on and off, and dispatch no script engine at all;
 //!   * the `av` path runs a callback-free script from both script entries;
@@ -13,7 +13,7 @@
 //!   * a script the `av` path cannot serve is refused BEFORE anything runs,
 //!     with a stderr diagnostic and a non-zero exit — and neither the AutoVM
 //!     nor the system shell runs it instead. `ASH_ENGINE_TRACE` is the
-//!     oracle for engine attribution; the same script on the default engine
+//!     oracle for engine attribution; the same script on explicit AutoVM
 //!     is the control that shows the oracle can tell the two apart.
 
 use std::fs;
@@ -411,8 +411,7 @@ fn v05_rust_command_path_is_identical_with_the_flag_on_and_off() {
     );
 }
 
-/// V-05's second leg: the pilot script on the DEFAULT engine is unchanged —
-/// the V-01 expectation still holds and every dispatch is the AutoVM's.
+/// The same pilot on the platform default and on an explicit AutoVM control.
 #[test]
 fn v05_default_engine_still_runs_the_pilot_script() {
     timed("v05_default_engine_still_runs_the_pilot_script", || {
@@ -428,29 +427,37 @@ fn v05_default_engine_still_runs_the_pilot_script() {
         assert!(file.stderr.is_empty(), "stderr: {}", file.stderr);
         assert_eq!(file.code, 0);
 
-        // The explicit default name selects the same path.
+        let indirect = ash(&sb, &["-c", "source ../scripts/pilot.ash"], None);
+        assert_eq!(indirect.stdout, b"a.txt:b.txt\nmarker\n");
+        assert!(indirect.stderr.is_empty(), "stderr: {}", indirect.stderr);
+        assert_eq!(indirect.code, 0);
+
+        let engine = if cfg!(windows) { "av" } else { "autovm" };
+        assert_eq!(
+            sb.trace(),
+            ["stdin", "file", "repl"].map(|entry| format!("engine={engine} entry={entry} outcome=ok")),
+            "default engine dispatched the script from each entry",
+        );
+        if cfg!(windows) {
+            assert!(sb.autovm_events().is_empty());
+            eprintln!("default script entries: stdin/file/source each dispatched AV; AutoVM init/register/dispatch=0/0/0");
+        }
+
+        let old = Sandbox::new();
         let explicit = ash(
-            &sb,
+            &old,
             &["--script-engine", "autovm", "-s"],
             Some(PILOT_SCRIPT),
         );
         assert_eq!(explicit.stdout, b"a.txt:b.txt\nmarker\n");
+        assert!(explicit.stderr.is_empty(), "stderr: {}", explicit.stderr);
         assert_eq!(explicit.code, 0);
-
-        let trace = sb.trace();
-        assert!(
-            trace.iter().all(|line| line.starts_with("engine=autovm ")),
-            "{trace:?}"
-        );
         assert_eq!(
-            trace,
-            vec![
-                "engine=autovm entry=stdin outcome=ok",
-                "engine=autovm entry=file outcome=ok",
-                "engine=autovm entry=stdin outcome=ok",
-            ],
-            "one AutoVM dispatch per script, attributed to its entry"
+            old.trace(),
+            ["engine=autovm entry=stdin outcome=ok"],
         );
+        assert_eq!(old.autovm_events(), ["initialize", "register", "dispatch"]);
+        eprintln!("explicit AutoVM control: init/register/dispatch=1/1/1");
     });
 }
 
@@ -898,12 +905,12 @@ fn v02_permission_empty_query_and_errors_are_told_apart_without_fallback() {
                 denied.stderr
             );
 
-            // Control: the default engine prints the same refusal and carries on
+            // Control: AutoVM prints the same refusal and carries on
             // with empty output (its existing behaviour, unchanged here). The
             // two engines are told apart by the exit code and what runs.
             let control = ash(
                 &sb,
-                &["--read-only", "-s"],
+                &["--script-engine", "autovm", "--read-only", "-s"],
                 Some("var out = system(\"touch marker.txt\")\nprint(\"unreachable\")\n"),
             );
             assert!(!sb.cwd.join("marker.txt").exists());

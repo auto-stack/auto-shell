@@ -588,7 +588,9 @@ impl Drop for Scratch {
     }
 }
 
-/// The `ash` binary cargo built for these tests.
+/// The installed binary under verification, or the binary built by Cargo.
 pub fn ash_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_ash"))
+    std::env::var_os("ASH_TEST_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ash")))
 }

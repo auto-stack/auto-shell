@@ -3,7 +3,7 @@
 - 规范 ID：`docs/specs/script-runtime.md`（SD-01，PLAN-084 建立；本仓首个 module Spec；PLAN-086 扩展至 Linux x64）
 - 实现：`ash/auto-shell/src/script_engine.rs`、`script_engine_av.rs`、`script_session.rs`、`shell.rs`、`host.rs`、`signal.rs`，以及 CLI 的 `ash/ash/src/main.rs`、`frontend/repl.rs`。AI 工作线程的选路见 `ash/auto-shell/src/ash_command_tool.rs`。
 - 设计依据：[设计 041](../../designs/041-ace-script-runtime.md)、[设计 039](../../designs/039-shell-structured-interop.md)
-- 依据：[PLAN-084](../plans/archive/084-ace-av-script-pilot.md)、[PLAN-085](../plans/archive/085-ace-av-windows-entrypoints.md) 与 PLAN-086。auto-lang 的 PLAN-1150 提供宿主回调，PLAN-1157 提供状态携带。
+- 依据：[PLAN-084](../plans/archive/084-ace-av-script-pilot.md)、[PLAN-085](../plans/archive/085-ace-av-windows-entrypoints.md)、PLAN-086 与 PLAN-986 的 Windows CLI 默认切换。auto-lang 的 PLAN-1150 提供宿主回调，PLAN-1157 提供状态携带。
 
 ## 1. 范围
 
@@ -14,12 +14,12 @@
 | 项 | 契约 |
 |---|---|
 | 标志 | `--script-engine <autovm\|av>`，全局，可出现在命令行任意位置 |
-| 默认 | `autovm`：持久 AutoVM 会话，行为与本规范建立前一致 |
-| 候选 | `av`：经 `auto_lang_ace_host::shell_bridge::run_shell_script`（auto-lang PLAN-1150）显式执行。脚本按普通 Auto 源码车道编译，顶层语句就是脚本体 |
+| 默认 | Windows `ash` CLI 选 `av`，包括无参数启动。其他平台的 CLI 与 Rust `Shell::new()` 选 `autovm`。显式标志优先于 CLI 默认 |
+| `av` | 经 `auto_lang_ace_host::shell_bridge::run_shell_script`（auto-lang PLAN-1150）执行。顶层语句就是脚本体 |
 | 未知名或缺值 | stderr 输出 `ash: --script-engine: …`，退出码 2，脚本不执行 |
 | 脚本参数 | 标志及其值不是脚本参数，不出现在 `$@` |
 | `ash -c` | 普通命令继续走 Rust。表达式或命令间接执行脚本时使用所选引擎。 |
-| 交互式会话 | Windows 上显式选择 AV 后，启动文件、插件函数、`source`、`def`、函数自动加载、提示符、F2 和 Ctrl+O 共享所属 Shell 的 AV 会话。启动文件和持久环境在所选引擎下处理。 |
+| 交互式会话 | Windows 上使用 AV 时，启动文件、插件函数、`source`、`def`、函数自动加载、提示符、F2 和 Ctrl+O 共享所属 Shell 的 AV 会话。启动文件和持久环境在所选引擎下处理。 |
 | 嵌入与工具 | `Shell::with_script_engine` 在构造前选路。SmartCommand 使用调用方 Shell，AI 工具线程持有独立 Shell 并继承引擎和权限。 |
 
 AV 的 Shell 从构造到退出没有旧会话初始化、旧宿主注册和旧执行器派发。旧会话在明确使用 AutoVM 的首次求值时初始化。选路由命令行或 Rust 调用决定，执行失败保留所选引擎。
@@ -63,15 +63,15 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 
 `outcome` 为 `ok`、`error`、`empty`、`unsupported/heredoc`、`exit/<code>`、`cancelled`（交互式 `av` 的运行被 Ctrl+C 取消：没有失败诊断，也不锁存），或失败的 `<stage>/<code>`（如 `bind/source.undefined`、`run/av.trap/DivByZero`、`resource/InstrSteps`）。未设置时不记录任何内容。它是引擎归属与零回退的判据。交互式 `av` 的每条记录都是 `engine=av entry=repl`；只有空白或注释的提交记 `empty`、不运行（经代码路径，未单独实测）。回调里嵌套的一次派发也记一行（`entry=repl`、`outcome=denied/host.reentry`），按它的入口算，不是外层入口的记录（§4、§6）。
 
-设置独立的 `ASH_AUTOVM_TRACE=<file>` 可观察实际旧运行时边界。初始化、宿主注册和派发分别记录 `autovm=initialize`、`autovm=register`、`autovm=dispatch`，每条附进程和线程。显式 AV 的旧运行时观测应为空。使用同一二进制显式选 AutoVM 并运行有宿主回调的脚本，确认三个观察点均能触发。
+设置独立的 `ASH_AUTOVM_TRACE=<file>` 可观察实际旧运行时边界。初始化、宿主注册和派发分别记录 `autovm=initialize`、`autovm=register`、`autovm=dispatch`，每条附进程和线程。AV 的旧运行时观测应为空。Windows 安装验收从安装目录启动同一二进制，默认脚本和交互入口分别验证零计数，并用显式 AutoVM 运行带宿主回调的脚本确认观察点有效。
 
 ## 6. 宿主回调与值
 
-回调经同一个 Shell、沿默认引擎原生所走的路径执行，所以策略与参数插值不随引擎变；渲染与命令的解析链见下面各行（候选的捕获下，跑了的命令不重跑，默认引擎照旧）。
+回调经同一个 Shell 执行，策略与参数插值由 Shell 处理。渲染与命令解析见下表。AV 捕获路径中已执行的命令只运行一次。
 
 | 回调 | 在 `av` 上的行为 |
 |---|---|
-| `system(cmd)` | 经 Shell 执行（纯文本渲染，`$1`/`$@`/`$VAR` 先插值）。只有 ash 注册的与内建的命令（如 `echo`）的 stdout 被捕获并交回，去掉末尾的全部换行；外部命令的输出直接写到终端，调用交回空串——默认引擎亦然。命令跑了但以非零退出是结果不是失败：脚本继续，退出码经 `system_status()` 可读；只有执行链上一个进程都没能起来的命令是宿主失败（下文） |
+| `system(cmd)` | 经 Shell 执行（纯文本渲染，`$1`/`$@`/`$VAR` 先插值）。只有 ash 注册的与内建的命令（如 `echo`）的 stdout 被捕获并交回，去掉末尾的全部换行；外部命令的输出直接写到终端，调用交回空串——AutoVM 亦然。命令跑了但以非零退出是结果不是失败：脚本继续，退出码经 `system_status()` 可读；只有执行链上一个进程都没能起来的命令是宿主失败（下文） |
 | `shell_query(cmd)` | 经 Shell 的查询路径取管道末段的结构化值，按 `to_json` 的渲染交回记录列表；脚本可 `rows[0].name` |
 | `shell_run(cmd)` | 经 Shell 执行：内建命令的 stdout 被捕获、由执行器写进本次运行的 console，按程序顺序；外部命令的输出直接写到终端（不缓冲，所以先于本次运行缓冲的 `print` 出现）；返回退出码（非零也是） |
 | `shell_exec(cmd)` | 显式单条前台命令结构化结果（PLAN-087，见 [command-result.md](command-result.md)）：不回退平台 Shell，并发收集双流（上限 `1_044_480` 字节），返回 `Dyn` 对象 `{version, outcome, exit_code, stdout, stderr, diagnostic}` |
@@ -82,13 +82,13 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 权限与失败：
 
 - 策略拒绝（如 `--read-only` 下的写命令）：Shell 的策略检查在派发前拦下命令，不产生副作用。在 `av` 上拒绝作为宿主的拒绝交回，脚本以 `run/av.error` 的诊断结束（`shell.denied: ` 加 Shell 自己的原因），CLI 退出 1，其后的语句不执行。拒绝有两个来源，结局相同：命令名一级的（`touch`、`cp` 这类）与路径一级的（`--read-only` 下的重定向目标、`--sandbox` 外的重定向读写、`--writable` 根之外）。路径一级的检查覆盖 Shell 自己打开的重定向文件——内建、注册命令与外部命令都一样（`echo x > f` 与 `cmd /c echo x > f` 的目标逐个检查）；pipeline 段、`shell_query` 的行与后台任务的重定向不由 Shell 打开，它们按下文的结构规则整行拒绝（`a | b > f`、`shell_query("cmd /c echo x > f")`、`system("cmd /c echo x > f &")` 在限制下都被拒）。Windows 的设备名（`NUL`、`CON`、`PRN`、`AUX`、`CONIN$`、`CONOUT$`、`COM1`～`9`、`LPT1`～`9`，原名，任意目录；末尾的点与空格按 Windows 的规则忽略，`NUL.` 也是设备）不是路径：不受策略检查、也不规范化。`> NUL` 是丢弃、不建文件；`> CON` 写到控制台（退出 0）；`> PRN`/`> AUX`/`> COM1`/`> LPT9` 起不了进程，按结果交回（退出 1、`os error 2`）。带扩展名的 `NUL.txt`/`NUL.log` 与 `CLOCK$` 在本平台是普通文件（实测），照常检查。由平台 Shell 打开的行（pipeline 段、`shell_query` 的行、后台任务，以及外部命令的单条命令行里、本 Shell 打开的定向之外剩下的那部分）按另一条规则处理：平台会先去掉引号、`^`、替掉 `%VAR%` 再解析这段文本，ash 读到的名字与平台将要打开的名字可以不同（十二轮复审各找到一处这种差异，见计划 §8.13～§8.25）。因此不逐词法追踪，而是**结构性判断**：路径限制生效时，这段文本里不允许出现重定向或展开/转义记号——`>`、`<`（`--read-only` 只管写，所以此时 `<` 不算）、`%`、`$`、反引号、`!`、`^`；`>&`/`<&` 的文件描述符复制没有路径，不算（`2>&1` 在平台打开的行上照常）。单条命令上 `>&2`/`<&0` 先经 ash 自己的解析器，它把 `>`/`<` 后的 `&2`/`&0` 当成文件名——既有行为，与本规则无关。命中即整行拒绝（`shell.denied`，`rule=platform-line`），其后的语句不执行。没有路径限制时照旧交给平台。要在限制下写文件，用单条命令（`system("cmd /c echo x > f")`）：这条重定向由 Shell 自己打开，目标按上面的路径策略检查。代价（fail closed）：限制生效时，平台打开的路径里连字面量 `>`、`%`、`^` 也会被拒；单条命令在限制下也拒绝含这些字符的剩余文本（如 `echo 100%`）——不是「它一定是重定向」，是「ash 无法证明它不是」。策略只作用于 Shell 自己解析并打开的文件（重定向目标、`cd`、逐路径检查的文件命令如 `cat`/`mkdir`/`touch`）；`ls`/`find`/`du` 的目录遍历、`tee`、`..\` 前缀脚本的读取，以及进程替换 `<(...)` 写到系统临时目录的临时文件，都不逐条路径检查——既有缺口，见 §10 的路由。
-默认引擎（`autovm`）的呈现不在本规范的契约内（§1），实测按回调：`system()` 的路径一级拒绝在单条、pipeline 与后台三种形态下都是静默的（没有诊断行，`system_status()` 读到 1，脚本继续，退出 0）；`shell_query()` 打印一行、`system_status()` 0、退出 0；`shell_run()` 打印一行、状态 1、退出 1；命令名一级的拒绝打印一行、状态 1、退出 0（V-02 的对照）。
+旧引擎（`autovm`）的呈现不在本规范的契约内（§1），实测按回调：`system()` 的路径一级拒绝在单条、pipeline 与后台三种形态下都是静默的（没有诊断行，`system_status()` 读到 1，脚本继续，退出 0）；`shell_query()` 打印一行、`system_status()` 0、退出 0；`shell_run()` 打印一行、状态 1、退出 1；命令名一级的拒绝打印一行、状态 1、退出 0（V-02 的对照）。
 - 宿主失败的第一种：命令在 Shell 的执行链上一个进程都没能起来——程序不存在。判据是 runner 的类型化报告（`io::ErrorKind::NotFound`；平台回退也没能让命令跑起来时交回的就是这个报告），不是错误文本，所以裸名与带路径的写法、以及重定向后面的同一程序一致：结束脚本，CLI 退出 1，诊断带 Shell 的原文——裸名是 `program not found`（Rust 自己的固定文本），带路径的写法（`.\nosuch.exe`、`sub\x.exe`）是操作系统的文本（`os error 2`/`3`，随系统语言）。经 `&&`/`||` 链的同一程序一并如此。程序只在当前目录、用裸名调用时也报这个：Rust 的搜索与 PowerShell 都不在 cwd 里找程序，命令确实没跑。重定向的目标文件在命令启动之前就由 Shell 创建或截断（与 bash 相同）：程序不存在时宿主失败，目标已被截成空文件（`av_command_that_cannot_run…` 断言）。
 - 同一命令的另两种执行形态不是宿主失败：`pipeline` 的段与后台任务在直接启动找不到程序时沿平台回退交给 PowerShell/CMD。回退起来的是解释器，不是命令本身，ash 不等它的退出码，所以按结果交回——脚本继续，`system_status()` 读到 0（回退器的报错写在 stderr）。`dir` 这类只有平台 Shell 认识的命令正靠这条回退可用（单条命令如此，pipeline 里也如此）。
 - 宿主失败的第二种（会话）：`state_load`/`state_load_*` 读一个没有保存过的键，是 auto-lang 桥的宿主失败（`shell.failed: nothing saved under …`），与程序是否存在无关。
-- 回调里再进一次脚本引擎不是宿主失败，也不结束外层脚本：`system("source lib.ash")`、`system(".\lib.ash")`（以及 `.\` 前缀的现有非程序文件——它被当脚本读）让嵌套的一次派发被车道以 `denied host.reentry` 拒绝，诊断一行写到 stderr，外层脚本继续，`system_status()` 读到 1，CLI 因脚本级错误锁存退出 1（§4、§5）。默认引擎在同一形状上会挂住（§10 路由，既有）。
+- 回调里再进一次脚本引擎不是宿主失败，也不结束外层脚本：`system("source lib.ash")`、`system(".\lib.ash")`（以及 `.\` 前缀的现有非程序文件——它被当脚本读）让嵌套的一次派发被车道以 `denied host.reentry` 拒绝，诊断一行写到 stderr，外层脚本继续，`system_status()` 读到 1，CLI 因脚本级错误锁存退出 1（§4、§5）。AutoVM 在同一形状上会挂住（§10 路由，既有）。
 - `system`/`shell_run` 收到一行 Shell 解析不了的命令（未闭合的引号、`cat <`）：是结果，脚本继续（实测 `system_status()` 读到 0）。它既不是宿主失败，也不是程序不存在。
-- 命令跑了但失败了不是宿主失败，内建与外部命令一样（`findstr` 无匹配退出 1、`cat` 找不到文件、`ls` 的未知选项）：`system()` 交回（外部命令为空串），脚本继续，`system_status()` 读到那个码（内建失败是 1），CLI 退出码不受影响。候选的捕获下，跑了的外部命令不会再经 PowerShell 或 CMD 重跑——命令的效果只发生一次；程序不存在时仍沿 Shell 的解析链经 PowerShell 试一次。默认引擎上同样继续，只是外部命令失败后还会经 PowerShell 再跑一遍（既有行为，本计划不改）。
+- 命令跑了但失败了不是宿主失败，内建与外部命令一样（`findstr` 无匹配退出 1、`cat` 找不到文件、`ls` 的未知选项）：`system()` 交回（外部命令为空串），脚本继续，`system_status()` 读到那个码（内建失败是 1），CLI 退出码不受影响。候选的捕获下，跑了的外部命令不会再经 PowerShell 或 CMD 重跑——命令的效果只发生一次；程序不存在时仍沿 Shell 的解析链经 PowerShell 试一次。AutoVM 上同样继续，只是外部命令失败后还会经 PowerShell 再跑一遍（既有行为，本计划不改）。
 
 - 这些路径都不重试别的引擎。
 
@@ -124,7 +124,7 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 - 回调里启动的子进程由控制台事件自己结束：`system("ping -n 60 127.0.0.1")` 的 `ping` 在 Ctrl+C 时退出并被回收；被 Ctrl+C 打断的命令不会再经 PowerShell 或 CMD 重跑（`execute_external_if` 在运行已取消时不再回退），它以普通结果交回，运行在标志上以 `Cancelled` 结束，不是宿主失败。
 - 墙钟：ash 给每次运行一天（`AceRequest.wall`）。车道的缺省是 2 秒，那会让任何超过 2 秒的 `system()` 在跑完之后以 `resource/ExecutionWall` 结束，也会让 2 秒之后的 Ctrl+C 变成资源失败而不是取消；现在 Ctrl+C 在 2.5 秒时仍是 `cancelled`，`ping -n 4`（约 3 秒）照常跑完。
 - 观察面：一行 `outcome=cancelled`；提示符处 `  已取消`，后面是 REPL 既有的红色耗时 ✗ 状态标记（这次提交的状态码 130）；其后的宿主调用不再发生（取消点之后的 `system()` 不产生文件），取消的提交里声明的绑定与函数不存在，下一次提交照常成功，Shell 存活。Shell 被结束之后也没有迟到的副作用——用例在结束后看了 300 ms，保证来自运行已在取消处结束（代码路径）。
-- 默认引擎（`autovm`）的 Ctrl+C 行为不变。
+- AutoVM 的 Ctrl+C 按其既有路径处理。
 - 「Shell 存活」只对在途的运行成立：提示符处收到控制台的 Ctrl+C 事件会结束 Shell（两个引擎都是，既有行为）。
 
 ## 7. 支持范围
@@ -159,7 +159,7 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 ## 8. 验证入口
 
 - `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script`：经真实 `ash` 进程覆盖 §2～§7，每条断言对应一行契约。V-01 是 `v01_pilot_script_runs_on_av_from_stdin_and_file`，V-02 是 `v02_permission_empty_query_and_errors_are_told_apart_without_fallback`。 第一轮复审补的五例：`av_nonzero_exit_is_a_result_and_the_command_runs_once`、`av_command_that_cannot_run_is_still_a_host_failure`、`av_long_host_calls_are_not_capped_at_two_seconds`、`av_diagnostic_at_the_end_of_the_text_names_its_last_line`、`av_export_reaches_the_shell_environment`。 第二轮复审补的一例：`av_failing_builtin_is_a_result`。
-- `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_repl`：`ash` 在自己的隐藏控制台上运行，测试加入该控制台、向 F2 编辑器打字、逐行读回屏幕（`ash/ash/tests/support/console_driver.rs`；三条用例排队跑）。对照 `the_default_engine_runs_an_editor_submission`（默认引擎，0.47s）；V-03 `v03_the_candidate_session_carries_bindings_across_submissions`（9.1s，十五次提交）；V-04 `v04_ctrl_c_cancels_the_run_and_reaps_the_child`（4.8s，Ctrl+C 在 2.5 秒）。判据是屏幕上脚本打印的文本（编辑器会回显脚本，所以等待的文本都是运行时拼出来的）、`ASH_ENGINE_TRACE` 记录、磁盘文件与子进程的存活。
+- `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_repl`：`ash` 在自己的隐藏控制台上运行，测试加入该控制台、向 F2/Ctrl+O 编辑器打字、逐行读回屏幕（`ash/ash/tests/support/console_driver.rs`；用例排队跑）。默认 AV 用 `windows_default_av_uses_one_session_for_startup_imports_prompt_and_editors` 验证，AutoVM 用 `explicit_autovm_runs_an_editor_submission` 对照；V-03 `v03_the_candidate_session_carries_bindings_across_submissions`；V-04 `v04_ctrl_c_cancels_the_run_and_reaps_the_child`。安装验收给 `ace_script` 和 `ace_repl` 设置 `ASH_TEST_BIN`，指向已安装的 `ash.exe`。
 - `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_repl_linux`（Linux x64，需真实 PTY，支持 `ASH_TEST_BIN` 从源码树外安装目录启动）：`v01_linux_installed_cli_and_pty_share_one_av_session`（文件与 stdin 输出 `42`、`source`/提示符/F2/Ctrl+O 共享会话、AutoVM 零计数）、`v02_linux_pty_cancel_reaps_child_and_readonly_denies`（Ctrl+C 回收子进程 PID 与 `--read-only` 零副作用拒绝）、`v03_linux_autovm_positive_control_observes_all_hooks`（同版二进制显式 `--script-engine autovm` 正对照）。
 - `cargo test --manifest-path ash/Cargo.toml -p ash --test command_result`：结构化单条前台命令结果（`--result-json -c` 与 AV `shell_exec`，覆盖 V-01～V-04）。
 - `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_reuse`：同会话 AV 编译复用、A/B 冷暖对照、声明失效、会话隔离、暖路径策略撤权与关闭释放（覆盖 V-01～V-03）。

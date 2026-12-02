@@ -77,14 +77,16 @@ fn flattened(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Control: the default engine runs an editor submission and returns to the
+/// Control: AutoVM runs an editor submission and returns to the
 /// prompt. The printed text is built at run time so the editor's echo of the
 /// script cannot satisfy the wait.
 #[test]
-fn the_default_engine_runs_an_editor_submission() {
-    timed("the_default_engine_runs_an_editor_submission", || {
+fn explicit_autovm_runs_an_editor_submission() {
+    timed("explicit_autovm_runs_an_editor_submission", || {
         let scratch = Scratch::new("control");
-        let child = ConsoleChild::spawn(&ash_bin(), &[], &scratch.cwd, &scratch.env());
+        let child = ConsoleChild::spawn(
+            &ash_bin(), &["--script-engine", "autovm"], &scratch.cwd, &scratch.env(),
+        );
         at_prompt(&child);
         let before = scratch.trace().len();
 
@@ -396,7 +398,23 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
 
 #[test]
 fn explicit_av_uses_one_session_for_startup_imports_prompt_and_editors() {
-    timed("explicit_av_uses_one_session_for_startup_imports_prompt_and_editors", || {
+    assert_av_session_for_shell_entries(
+        "explicit_av_uses_one_session_for_startup_imports_prompt_and_editors",
+        &["--script-engine", "av"],
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_default_av_uses_one_session_for_startup_imports_prompt_and_editors() {
+    assert_av_session_for_shell_entries(
+        "windows_default_av_uses_one_session_for_startup_imports_prompt_and_editors",
+        &[],
+    );
+}
+
+fn assert_av_session_for_shell_entries(name: &str, args: &[&str]) {
+    timed(name, || {
         use std::fs;
 
         let scratch = Scratch::new("all-entrypoints");
@@ -415,7 +433,7 @@ fn explicit_av_uses_one_session_for_startup_imports_prompt_and_editors() {
         let autovm_trace = scratch.root.join("autovm.log");
         fs::write(&autovm_trace, "").unwrap();
 
-        let child = ConsoleChild::spawn(&ash_bin(), &["--script-engine", "av"], &scratch.cwd, &env);
+        let child = ConsoleChild::spawn(&ash_bin(), args, &scratch.cwd, &env);
         at_prompt(&child);
         let line = |input: &str| {
             child.type_text(input);
@@ -447,6 +465,7 @@ print("editor-" + carried.to_str())"#);
         assert_eq!(trace.len(), 8, "{trace:?}");
         assert!(trace.iter().all(|event| event == "engine=av entry=repl outcome=ok"), "{trace:?}");
         assert!(fs::read_to_string(autovm_trace).unwrap().is_empty());
+        eprintln!("{name}: exit=0 AV dispatches={} AutoVM init/register/dispatch=0/0/0", trace.len());
     });
 }
 
