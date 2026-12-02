@@ -30,11 +30,21 @@ fn main() {
     var target_spec = system("echo $1").trim()
     if target_spec.len() > 0 {
         var items = target_spec.split(",")
+        var added = 0
         for item in items {
             var pair = item.trim().split("=")
             if pair.len() == 2 {
-                services.insert_str(pair[0].trim(), pair[1].trim())
+                var sname = pair[0].trim()
+                var sport = pair[1].trim()
+                if sname.len() > 0 && sport.len() > 0 {
+                    services.insert_str(sname, sport)
+                    added = added + 1
+                }
             }
+        }
+        if added == 0 {
+            print("无效的服务参数: " + target_spec + " (期望 Name=Port,...)")
+            exit(1)
         }
     } else {
         services.insert_str("Web", "8080")

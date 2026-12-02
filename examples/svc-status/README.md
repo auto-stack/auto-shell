@@ -5,13 +5,16 @@
 ```bash
 # 检查内置的一组服务端口
 ash examples/svc-status/svc-status.ash
+
+# 传参覆盖端口表（格式 Name=Port,...）
+ash examples/svc-status/svc-status.ash "Web=8080,API=3000"
 ```
 
 ## ash 版本亮点
 
-- 用 `curl` 探活 `localhost:PORT`,取 HTTP 状态码
-- HashMap 配置服务名 → 端口,改一处即可定制
-- 在线/离线汇总,离线则非零退出(便于告警串联)
+- 用 `curl` 探活 `127.0.0.1:PORT`，经管道捕回末行 HTTP 状态码（空码或 `000` 按未响应处理）
+- HashMap 配置服务名 → 端口，也可经 `$1` 传 `Name=Port,...` 覆盖
+- 在线/离线汇总，离线则非零退出（便于告警串联）
 
 ## bash 对照
 

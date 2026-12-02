@@ -176,6 +176,18 @@ fn execute(
     Err("ace.host/lane-unavailable")
 }
 
+/// The shell's capture hands back what a command wrote without its final
+/// line break. `system()` trims the text anyway, but a statement-position
+/// block (`> { … }`) has its captured stream written to the console as is,
+/// and the next `print` would land on the last line (`bravototal bytes …`).
+/// A non-empty stream therefore ends on a line of its own.
+fn line_terminated(mut text: String) -> String {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
 /// The shell side of the bridge. One callback, one shell path — the same the
 /// default engine's native uses — so policy (`--read-only`, `--no-exec`),
 /// argument interpolation and rendering do not depend on the engine. Unlike
@@ -248,7 +260,7 @@ impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_, '_> {
         };
         Ok(auto_lang_ace_host::shell_bridge::ShellRun {
             status: self.shell.last_exit_code(),
-            stdout: stdout.unwrap_or_default().into_bytes(),
+            stdout: line_terminated(stdout.unwrap_or_default()).into_bytes(),
             stderr: Vec::new(),
         })
     }

@@ -1,8 +1,8 @@
 # dirdu-alert —— 目录大小阈值告警
 
 捕获 `du` 的记录数组，对超过阈值的目录逐条告警。展示 PLAN-082 捕获形态：
-`var rows = > 管道` 得到 `Array<Obj>`，`rows.len()` / `r.bytes.to_uint()`
-等字段与方法直接可用——不再是 JSON 文本。
+`var rows = > 管道` 得到记录数组，`rows.len()` 及 `r.bytes` 经 `parse_u64()`
+解析为数值——不再是 JSON 文本。
 
 ## 运行
 
@@ -26,8 +26,8 @@ checked 2 entries, 1 over 1MB
 - `var rows = > du $dir | where path != total | where path != .` —— 捕获的
   是结构化记录数组；v0.1.0 时代同样写法拿到的是 JSON 字符串、
   `rows.name` 静默返回 0
-- `r.bytes.to_uint() > limit` —— 记录字段上直接做数值比较（csvsum 同款
-  方法面），阈值 `1048576` 换算也在脚本内完成
+- `parse_int(r.bytes) > limit` —— 通过 `parse_u64()` 把记录字段解析为整数再比较
+  （csvsum 同款写法），阈值 `1048576` 换算也在脚本内完成
 - 结构化过滤（where）在管道里做，AutoLang 只做告警逻辑
 
 ## bash 对照

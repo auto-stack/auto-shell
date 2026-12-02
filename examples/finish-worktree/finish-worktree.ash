@@ -23,7 +23,7 @@ if system_status() != 0 {
 }
 
 print("> committing...")
-system("git commit -m $1")
+system("git commit -m \"$1\"")
 if system_status() != 0 {
     print("git commit failed")
     exit(1)
