@@ -60,14 +60,14 @@ fn main() {
         var n = wc_out.trim()
 
         // 累加到该语言的 loc / 文件数
-        var prev_loc = loc.get_str(extension.clone())
-        var prev_fc = fcount.get_str(extension.clone())
-        if prev_loc.len() == 0 {
+        if !loc.contains(extension.clone()) {
             loc.insert_str(extension.clone(), n.clone())
-            fcount.insert_str(extension.clone(), "1")
+            fcount.insert_str(extension, "1")
         } else {
+            var prev_loc = loc.get_str(extension.clone())
+            var prev_fc = fcount.get_str(extension.clone())
             loc.insert_str(extension.clone(), (parse_int(prev_loc) + parse_int(n)).str())
-            fcount.insert_str(extension.clone(), (parse_int(prev_fc) + 1).str())
+            fcount.insert_str(extension, (parse_int(prev_fc) + 1).str())
         }
     }
 

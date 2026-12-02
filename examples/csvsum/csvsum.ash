@@ -75,11 +75,11 @@ fn main() {
             var val_str = fields[sum_idx].trim()
             var val = parse_int(val_str)
 
-            var prev = totals.get_str(key.clone())
-            if prev.len() == 0 {
+            if !totals.contains(key.clone()) {
                 totals.insert_str(key.clone(), val.str())
-                counts.insert_str(key.clone(), "1")
+                counts.insert_str(key, "1")
             } else {
+                var prev = totals.get_str(key.clone())
                 totals.insert_str(key.clone(), (parse_int(prev) + val).str())
                 counts.insert_str(key.clone(), (parse_int(counts.get_str(key)) + 1).str())
             }

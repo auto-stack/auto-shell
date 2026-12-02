@@ -54,10 +54,10 @@ fn main() {
         }
 
         // 累加计数
-        var count = stats.get_str(extension.clone())
-        if count.len() == 0 {
-            stats.insert_str(extension.clone(), "1")
+        if !stats.contains(extension.clone()) {
+            stats.insert_str(extension, "1")
         } else {
+            var count = stats.get_str(extension.clone())
             stats.insert_str(extension, (parse_int(count) + 1).str())
         }
     }

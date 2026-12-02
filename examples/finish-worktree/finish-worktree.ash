@@ -2,22 +2,38 @@
 //
 // Usage:  ash smart run git.finish-worktree "fix-empty-input"
 //
-// Demonstrates the SmartCommand body pattern: AutoLang control flow + shell
-// lines (`>`) to drive git. The commit message is passed as $1 and used in a
-// `>` line (where shell-level $1 expansion applies).
+// Demonstrates the SmartCommand body pattern: AutoLang control flow driving
+// git through the shell host. The commit message is passed as $1.
 //
-// NOTE on $1: it is a SHELL-LEVEL expansion (Plan 034), so it works inside `>`
-// lines and system("...") strings, but not as a bare AutoLang term. Keep $1
-// usage in shell lines. For multi-word messages, quote appropriately in the
-// shell line (the example uses a single-token message for clarity).
+// NOTE on $1: it is a SHELL-LEVEL expansion (Plan 034), so it works inside
+// system("...") strings, but not as a bare AutoLang term.
+//
+// PLAN-984 (B-SHELL): every step checks its own result. A command that ran
+// and returned non-zero is a RESULT, not a host failure — the host does not
+// stop the script for it (auto-shell script-runtime §6). So the script reads
+// system_status() after each step itself: a failed step reports, exits
+// non-zero, and the steps after it do not run; only a fully successful run
+// prints "done.".
 
 print("> staging all changes...")
-> git add -A
+system("git add -A")
+if system_status() != 0 {
+    print("git add failed")
+    exit(1)
+}
 
 print("> committing...")
-> git commit -m $1
+system("git commit -m $1")
+if system_status() != 0 {
+    print("git commit failed")
+    exit(1)
+}
 
 print("> pushing...")
-> git push
+system("git push")
+if system_status() != 0 {
+    print("git push failed")
+    exit(1)
+}
 
 print("done.")

@@ -67,12 +67,12 @@ fn main() {
 
     for line in lines {
         var cat = categorize(line)
-        var prev = counts.get_str(cat.clone())
-        if prev.len() == 0 {
+        if !counts.contains(cat.clone()) {
             counts.insert_str(cat.clone(), "1")
-            samples.insert_str(cat.clone(), line.trim())
+            samples.insert_str(cat, line.trim())
         } else {
-            counts.insert_str(cat.clone(), (parse_int(prev) + 1).str())
+            var prev = counts.get_str(cat.clone())
+            counts.insert_str(cat, (parse_int(prev) + 1).str())
         }
     }
 

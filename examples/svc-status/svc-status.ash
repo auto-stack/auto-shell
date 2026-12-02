@@ -2,13 +2,20 @@
 // 服务状态检查:按端口检查一组服务是否在响应。
 // 展示: HashMap 配置表 + for 循环 + curl 探活 + 状态汇总
 //
-// 用法: ash svc-status.ash
-// 内置检查一组常见服务端口(可改脚本里的配置)
+// 用法: ash svc-status.ash [Name=Port,Name=Port,...]
+// 不传参时内置检查一组常见服务端口(可传参覆盖,便于测试或定制)
 
-fn check_port(name Str, port Str) {
-    // 用 curl 探活:连接成功返回 0,超时/拒绝返回非 0
-    var out = system("curl -s -o /dev/null -w \"%{http_code}\" --max-time 3 http://localhost:" + port + " 2>/dev/null || echo 000")
-    var code = out.trim()
+fn check_port(name Str, port Str) bool {
+    // 用 curl 探活:通过管道捕回末行 HTTP 状态码(000 或空串表示未响应)
+    var out = system("curl -s -w \"\\n%{http_code}\" --max-time 2 http://127.0.0.1:" + port + " | cat")
+    var code = "000"
+    var rows = out.trim().lines()
+    if rows.len() > 0 {
+        var last = rows[rows.len() - 1].trim()
+        if last.len() > 0 {
+            code = last
+        }
+    }
     if code == "000" {
         print("  ✗ " + name + " (:" + port + ")  未响应")
         return false
@@ -18,12 +25,23 @@ fn check_port(name Str, port Str) {
 }
 
 fn main() {
-    // 服务配置:名字 → 端口(改这里即可定制)
+    // 服务配置:名字 → 端口(可通过 $1 传 "Web=8080,API=3000,..." 覆盖)
     var services = HashMap.new()
-    services.insert_str("Web", "8080")
-    services.insert_str("API", "3000")
-    services.insert_str("DB", "5432")
-    services.insert_str("Cache", "6379")
+    var target_spec = system("echo $1").trim()
+    if target_spec.len() > 0 {
+        var items = target_spec.split(",")
+        for item in items {
+            var pair = item.trim().split("=")
+            if pair.len() == 2 {
+                services.insert_str(pair[0].trim(), pair[1].trim())
+            }
+        }
+    } else {
+        services.insert_str("Web", "8080")
+        services.insert_str("API", "3000")
+        services.insert_str("DB", "5432")
+        services.insert_str("Cache", "6379")
+    }
 
     print("=== 服务状态检查 ===")
     print("")

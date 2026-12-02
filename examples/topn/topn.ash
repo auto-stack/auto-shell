@@ -66,11 +66,11 @@ fn main() {
             var val = fields[v_idx].trim()
             var row = lines[ri]
             // 把 (val, row) 追加到该组(用换行分隔的缓冲)
-            var prev = groups.get_str(key.clone())
             var entry = val + "\t" + row
-            if prev.len() == 0 {
-                groups.insert_str(key.clone(), entry)
+            if !groups.contains(key.clone()) {
+                groups.insert_str(key, entry)
             } else {
+                var prev = groups.get_str(key.clone())
                 groups.insert_str(key, prev + "\n" + entry)
             }
         }
