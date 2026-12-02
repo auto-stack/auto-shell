@@ -5,9 +5,9 @@ completion_kind: delivered
 feature_name: Windows AV 接管 AutoShell 全部脚本入口
 author: [agent]
 created_at: 2026-12-02T02:12:03+08:00
-updated_at: 2026-12-02T10:44:21+08:00
+updated_at: 2026-12-02T10:47:58+08:00
 plan_revision: 1
-current_step: 6
+current_step: 7
 total_steps: 7
 supersedes_spec_components:
   - docs/specs/script-runtime.md
@@ -141,8 +141,9 @@ cargo test --manifest-path ash/Cargo.toml -p auto-shell
 - [x] T-06 独立复审
   - owner_stage: review。基于冻结版本复核覆盖和观察点，实测 AV 及旧引擎正对照，核对 SD-01 与证据。AC-06。
   - 冻结代码 `cf0c6b6b3c8e`。确认真实旧构造、宿主注册和派发集中在 `session_run` 的 AutoVM 分支，核对启动顺序、Rust 嵌入、AI 工具线程来源和策略继承。临时隔离目录内，同一个 Windows 产物在正对照上得到 `1 / 1 / 1`；显式 AV 的 CLI、真实终端和工作线程为 `0 / 0 / 0`。复验结果与已知基线差额见 §9。
-- [ ] T-07 合入和归档
+- [x] T-07 合入和归档
   - owner_stage: merge。核冻结验证与规范，归档并更新计划、设计的相对链接，将交付证据和差额回交 PLAN-984/SHELL。AC-07。
+  - `cf0c6b6b3c8e` 已在 `main`。归档提交 `fcce9d3ffd02`，PLAN-984/SHELL 交接提交 `0dc4edb69061`，三棵计划工作树、已合分支与自有证据目录已清理。
 
 ### V-05 逐项对照
 
@@ -205,6 +206,7 @@ cargo test --manifest-path ash/Cargo.toml -p auto-shell
 最终门使用离线锁定 debug/test 构建并串行执行用例。检查机器上其他 Cargo/nextest 工作期间，等待 ACE 固定组、AV worker 和 AutoUI 等任务，最后一次等候 0.2 s，前一轮等候 37.1 s，前序多次 42～55 s 检查窗口均单独于执行计时。最终各新增用例耗时：正对照 0.406 s，真实终端跨入口 1.466 s，SmartCommand/嵌入 0.381 s，AI 工具 0.075 s，同一行尾表达式及 UTF-8 0.197 s，失败的函数自动加载 0.246 s，嵌套 `source` 0.068 s。发现与清理耗时未分开采样。
 
 - 2026-12-02，`stage: merge | plan_id: PLAN-085 | plan_revision: 1 | checkpoint: landed, archived | landed_commit: cf0c6b6b3c8ede29f4ebf77403648b76c095973c | canonical_spec: docs/specs/script-runtime.md | source_blob: 0bbda8e62196e90e571b1ca5c27701d627368f07 | archive_path: docs/plans/archive/085-ace-av-windows-entrypoints.md | cleanup_state: pending`。主分支从 `d84635e725c0` 快进，规范 SHA256 与复审一致。主检出目录从已复审二进制执行 `-c "1 + 2; 3 + 4"`，两引擎均打印 `7` 并退出 0，生命周期分别为 AV `0 / 0 / 0`、AutoVM `1 / 1 / 1`。归档位置、6/7 任务状态、36 条结果、相对链接、设计入口和编号登记已在主检出核对。交接和清理完成后记录终态。
+- 2026-12-02，`stage: merge | plan_id: PLAN-085 | plan_revision: 1 | outcome: pass | checkpoint: cleaned | task_ids: T-07 | acceptance_ids: AC-07 | archive_commit: fcce9d3ffd0294e36acde3c1c55f7865069b3dd2 | handoff_commit: 0dc4edb69061d758a73267ee506188411b4c42a4 | cleanup_state: complete`。PLAN-984/SHELL 已收 Windows 验证和差额，默认切换按设计 041 与 PLAN-1182 的适用语言合同继续验收。三个干净工作树经 reparse point 检查后分别移除，已合分支与空组目录亦移除。折叠原始证据后删除 `D:/autostack/plan-artifacts/plan-085/auto-shell`，共 47 个文件、3,079,283 字节，公共父目录下的 `auto-os` 独立持有项保留。归档正文的历史日志名与哈希用于识别本次运行。主检出原有的无关未提交改动仍在原工作区。
 
 | 最终 Windows 工作验证 | 结果 | 准备 | 测试 | 总墙钟 |
 |---|---|---:|---:|---:|
