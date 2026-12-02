@@ -307,11 +307,18 @@ fn v03_the_candidate_session_carries_bindings_across_submissions() {
             );
             let screen = child.screen();
             let diagnostic = last_diagnostic(&screen);
+            // The console can wrap inside a word in this diagnostic.
+            let compact = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            let observed = compact(diagnostic);
             assert!(
-                diagnostic.contains("bind diagnostic `source.shell-host-argument`")
-                    && diagnostic.contains("cannot carry a value of type `list`")
-                    && diagnostic.contains("`u8`): only `int` has a typed read")
-                    && diagnostic.contains("(in the session's declarations or saves around it)"),
+                [
+                    "bind diagnostic `source.shell-host-argument`",
+                    "cannot carry a value of type `list`",
+                    "`u8`): only `int` has a typed read",
+                    "(in the session's declarations or saves around it)",
+                ]
+                .iter()
+                .all(|expected| observed.contains(&compact(expected))),
                 "the save of a `u8` list is refused by name at no line of the submission: {diagnostic}"
             );
             assert!(
