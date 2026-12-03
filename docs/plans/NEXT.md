@@ -4,8 +4,11 @@
 > **约定**:立项时先读本文件取下一个可用编号,写计划文件的同时把本文件 +1
 > 并在同一次提交里入库;归档(移入 archive/)不改号。
 
-- 下一个可用编号:**086**
+- 下一个可用编号:**089**
 - 近期在册:
+  - 088 ACE AV 交互会话的编译复用 — [草案](088-ace-av-interactive-reuse.md)
+  - 087 CLI 与 AV 脚本的结构化命令结果 — [草案](087-structured-command-result.md)
+  - 086 Linux 和 macOS 的 ACE AV Shell 宿主 — [草案](086-ace-av-unix-shell-host.md)
   - 085 Windows AV 接管 AutoShell 全部脚本入口（设计 041）— [已归档](archive/085-ace-av-windows-entrypoints.md)
   - 084 AutoShell AV 脚本接入试点（设计 041；av 候选、docs/specs/script-runtime.md；跨仓 auto-lang）— 已归档
   - 083 AI 回合提速 + 工具 schema 兜底(thinking 控制/命令工具真 schema/思考流可见/循环纠偏/错误分类;designs/040;跨仓 auto-ai) — 已归档

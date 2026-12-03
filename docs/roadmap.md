@@ -1,7 +1,7 @@
 # ash RoadMap
 
 **版本**: v0.4 → 未来
-**最后更新**: 2026-11-28
+**最后更新**: 2026-12-04
 **状态**: 战略路线图（活文档，随进展更新）
 
 ---
@@ -52,7 +52,17 @@ ash 的独特定位：唯一同时具备 **跨平台 + 结构化输出 + 沙盒�
 
 ### ACE 脚本运行时
 
-AV 是 AutoShell 的长期默认脚本执行层。首轮在现有 Rust CLI 中接入 AV，实测 `ash -s`、脚本文件、交互会话和 Shell 回调。ACE 后续用 AJ 编译热点，用 AC 为最热的部分构建原生包。A2R 服务于选定的 Auto 应用发布，按实际发布需要验证。当前仍运行 AutoVM，切换默认需完成产品验收。 [设计 041](../designs/041-ace-script-runtime.md) · [PLAN-084](plans/archive/084-ace-av-script-pilot.md)
+AV 是 AutoShell 的长期默认脚本执行层。PLAN-085 已交 Windows 显式 AV 的全入口接管，PLAN-986 的 Windows x64 CLI 默认候选已通过隔离安装验证，当前待合入。PLAN-984 已交 `ash-server` 显式 AV 选路，GUI 安装复验仍属 PLAN-986。各平台的默认切换和 AutoVM 退役分别由 PLAN-986、987 验收。 [设计 041](../designs/041-ace-script-runtime.md) · [PLAN-085](plans/archive/085-ace-av-windows-entrypoints.md) · [PLAN-986](../../auto-lang/docs/plans/986-ace-m2-release.md) · [PLAN-987](../../auto-lang/docs/plans/987-ace-m2-retirement.md)
+
+### 下一批 AutoShell 计划
+
+| 优先级 | 计划 | 首个可验结果 |
+|---|---|---|
+| 1 | [PLAN-086 · Linux 和 macOS 的 AV Shell 宿主](plans/086-ace-av-unix-shell-host.md) | Linux 上从真实安装目录运行 AV 脚本和终端会话，再验 macOS。平台证据交 PLAN-986 |
+| 2 | [PLAN-087 · 结构化命令结果](plans/087-structured-command-result.md) | Windows CLI 和 AV 脚本读取同一条外部命令的 stdout、stderr 与退出码，命令只执行一次 |
+| 3 | [PLAN-088 · AV 交互编译复用](plans/088-ace-av-interactive-reuse.md) | 先量化重复编译，再用真实终端验证复用、失效、权限与会话关闭 |
+
+PLAN-087 的 Windows 合同可独立实施。PLAN-088 可在 Windows 显式 AV 上先做接口探针，Unix 复验在 PLAN-086 接通后开展。AJ 和 AC 热点执行沿设计 041 消费这些基准。
 
 ---
 
