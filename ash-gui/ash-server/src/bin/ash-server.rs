@@ -16,8 +16,18 @@ use std::net::SocketAddr;
 
 #[tokio::main]
 async fn main() {
-    eprintln!("ash-server: spawning Shell worker...");
-    let shell = ash_server::spawn();
+    let engine = match ash_server::resolve_script_engine_from_env() {
+        Ok(e) => e,
+        Err(msg) => {
+            eprintln!("ash-server: {msg}");
+            std::process::exit(2);
+        }
+    };
+    eprintln!(
+        "ash-server: spawning Shell worker (script_engine={})...",
+        engine.as_str()
+    );
+    let shell = ash_server::spawn_with_script_engine(engine);
 
     let bind = std::env::var("ASH_SERVER_BIND").unwrap_or_else(|_| "127.0.0.1:3000".into());
     let addr: SocketAddr = bind.parse().unwrap_or_else(|_| {

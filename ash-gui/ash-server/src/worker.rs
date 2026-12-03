@@ -23,7 +23,11 @@ use crate::types::*;
 /// A request to the Shell worker thread.
 enum CommandReq {
     /// Run `cmd`, attribute the result to `block_id`.
-    Run { block_id: usize, cmd: String },
+    Run {
+        block_id: usize,
+        cmd: String,
+        script_engine: Option<auto_shell::script_engine::ScriptEngine>,
+    },
     /// Plan 057: periodic no-op that drives the job reaper — previously the
     /// reaper only ran when a new request arrived, so `job_done` events (and
     /// the removal from the jobs list) were delayed until the user's next
@@ -169,9 +173,16 @@ pub struct ShellHandle {
     event_rx: broadcast::Sender<ShellEvent>,
     /// Boot snapshot (filled by the worker thread at startup).
     boot: Arc<tokio::sync::Mutex<Option<BootSnapshot>>>,
+    /// Configured default script engine for this worker.
+    default_engine: auto_shell::script_engine::ScriptEngine,
 }
 
 impl ShellHandle {
+    /// Default script engine configured on this worker.
+    pub fn script_engine(&self) -> auto_shell::script_engine::ScriptEngine {
+        self.default_engine
+    }
+
     /// Boot data: cwd + command list + SmartCommands. Polls until the worker
     /// has initialized (bounded).
     pub async fn command_list(&self) -> Result<BootSnapshot, String> {
@@ -187,7 +198,21 @@ impl ShellHandle {
     /// Submit a command (non-blocking). The result arrives as a
     /// `ShellEvent::CommandResult` on the event stream.
     pub fn run_command(&self, block_id: usize, cmd: String) {
-        let _ = self.tx.send(CommandReq::Run { block_id, cmd });
+        self.run_command_with_engine(block_id, cmd, None);
+    }
+
+    /// Submit a command with an optional per-request script engine override.
+    pub fn run_command_with_engine(
+        &self,
+        block_id: usize,
+        cmd: String,
+        script_engine: Option<auto_shell::script_engine::ScriptEngine>,
+    ) {
+        let _ = self.tx.send(CommandReq::Run {
+            block_id,
+            cmd,
+            script_engine,
+        });
     }
 
     /// Produce completions for `line` at `cursor`.
@@ -247,13 +272,39 @@ impl ShellHandle {
 
 // ── Worker spawn ─────────────────────────────────────────────────────────────
 
-/// Spawn the Shell worker thread. Returns a handle for commands + events.
+/// Environment variable selecting the default script engine (`autovm` or `av`).
+pub const SCRIPT_ENGINE_ENV: &str = "AUTO_SHELL_SCRIPT_ENGINE";
+
+/// Parse an optional script engine string. `None` or empty/whitespace resolves
+/// to `ScriptEngine::default()` (`autovm`). Non-empty unknown values fail closed.
+pub fn parse_script_engine_opt(raw: Option<&str>) -> Result<auto_shell::script_engine::ScriptEngine, String> {
+    match raw {
+        None => Ok(auto_shell::script_engine::ScriptEngine::default()),
+        Some(s) if s.trim().is_empty() => Ok(auto_shell::script_engine::ScriptEngine::default()),
+        Some(s) => auto_shell::script_engine::ScriptEngine::parse(s)
+            .ok_or_else(|| format!("invalid {SCRIPT_ENGINE_ENV} '{s}'; expected 'autovm' or 'av'")),
+    }
+}
+
+/// Resolve the default script engine from `AUTO_SHELL_SCRIPT_ENGINE`.
+pub fn resolve_script_engine_from_env() -> Result<auto_shell::script_engine::ScriptEngine, String> {
+    let raw = std::env::var(SCRIPT_ENGINE_ENV).ok();
+    parse_script_engine_opt(raw.as_deref())
+}
+
+/// Spawn the Shell worker thread using `AUTO_SHELL_SCRIPT_ENGINE` (or default).
+pub fn spawn() -> ShellHandle {
+    let engine = resolve_script_engine_from_env().unwrap_or_else(|e| panic!("ash-server: {e}"));
+    spawn_with_script_engine(engine)
+}
+
+/// Spawn the Shell worker thread with an explicit default script engine.
 ///
 /// The Shell is `!Send` (auto-lang VM uses `Rc`), so it lives on one dedicated
 /// thread. This function constructs + initializes the Shell **before** entering
 /// the Tokio runtime (Shell::new calls `blocking_lock` internally, which panics
 /// inside a runtime context — see Plan 041 bugfix).
-pub fn spawn() -> ShellHandle {
+pub fn spawn_with_script_engine(default_engine: auto_shell::script_engine::ScriptEngine) -> ShellHandle {
     let _ = WORKER_START.set(Instant::now());
     let (tx, mut rx) = mpsc::unbounded_channel::<CommandReq>();
     // Plan 062 T10: dedicated completion channel/thread.
@@ -266,10 +317,10 @@ pub fn spawn() -> ShellHandle {
     // Plan 062 T10: session snapshot shared with the completion thread.
     let session = SharedSession::default();
 
-    spawn_completion_worker(complete_rx, session.clone());
+    spawn_completion_worker(complete_rx, session.clone(), default_engine);
     // Plan 062 T12: chat worker shares the session snapshot (context) and the
     // event broadcast (streaming + result delivery).
-    spawn_chat_worker(chat_rx, session.clone(), event_tx.clone());
+    spawn_chat_worker(chat_rx, session.clone(), event_tx.clone(), default_engine);
     let cancel_for_thread = cancel.clone();
     let event_tx_for_thread = event_tx.clone();
     let boot_for_thread = boot.clone();
@@ -285,7 +336,7 @@ pub fn spawn() -> ShellHandle {
         .spawn(move || {
             // Construct + initialize the Shell BEFORE entering the runtime
             // (Shell::new → AutovmReplSession → blocking_lock panics in runtime).
-            let mut shell = auto_shell::Shell::new();
+            let mut shell = auto_shell::Shell::with_script_engine(default_engine);
             init_shell(&mut shell);
             // Plan 062 T11: 预填会话 cwd 快照 —— 首条命令(可能是 `?` 翻译)
             // 之前快照为空,翻译上下文会缺「当前目录」。
@@ -349,7 +400,14 @@ pub fn spawn() -> ShellHandle {
                         // Plan 057: Tick only exists to run the reaper at the
                         // top of this loop (job_done events in real time).
                         CommandReq::Tick => {}
-                        CommandReq::Run { block_id, cmd } => {
+                        CommandReq::Run {
+                            block_id,
+                            cmd,
+                            script_engine,
+                        } => {
+                            let effective_engine = script_engine.unwrap_or(default_engine);
+                            let engine_label = effective_engine.as_str().to_string();
+                            shell.set_script_engine(default_engine);
                             // Plan 062 T11: `?` 前缀 → NL→命令翻译(CLI F3 的
                             // GUI 等价)。拦截在历史展开之前 —— 问题文本不是
                             // 命令。块保持 Running 直到 nl 线程发 CommandResult
@@ -373,6 +431,7 @@ pub fn spawn() -> ShellHandle {
                                             output: RenderedOutput::Empty,
                                             duration_ms: 0,
                                             exit_code: -1,
+                                            script_engine: engine_label.clone(),
                                         }),
                                     );
                                     continue;
@@ -403,6 +462,7 @@ pub fn spawn() -> ShellHandle {
                                             output: RenderedOutput::Empty,
                                             duration_ms: 0,
                                             exit_code: -1,
+                                            script_engine: engine_label.clone(),
                                         }),
                                     );
                                     continue;
@@ -434,6 +494,7 @@ pub fn spawn() -> ShellHandle {
                                             output: RenderedOutput::Empty,
                                             duration_ms: 0,
                                             exit_code: -1,
+                                            script_engine: engine_label.clone(),
                                         },
                                     ));
                                 };
@@ -507,8 +568,12 @@ pub fn spawn() -> ShellHandle {
                                 if std::env::var("ASH_DEBUG_SMART").is_ok() {
                                     eprintln!("[dbg064] script executing ({} bytes)", content_s.len());
                                 }
-                                let exec_result =
-                                    shell.execute_script_content(&content_s);
+                                shell.set_script_engine(effective_engine);
+                                let exec_result = shell.execute_script_content_checked(
+                                    &content_s,
+                                    auto_shell::script_engine::ScriptEntry::File,
+                                );
+                                shell.set_script_engine(default_engine);
                                 if std::env::var("ASH_DEBUG_SMART").is_ok() {
                                     eprintln!("[dbg064] script done: {:?}", exec_result.is_ok());
                                 }
@@ -522,7 +587,12 @@ pub fn spawn() -> ShellHandle {
                                 let (status_s, exit_s) = match exec_result {
                                     Ok(()) => (CommandStatus::Success, 0),
                                     Err(e) => {
-                                        (CommandStatus::Failed(format!("{e}")), -1)
+                                        let code = if shell.last_exit_code() != 0 {
+                                            shell.last_exit_code()
+                                        } else {
+                                            -1
+                                        };
+                                        (CommandStatus::Failed(format!("{e}")), code)
                                     }
                                 };
                                 let cwd_s = shell.pwd().to_string_lossy().to_string();
@@ -534,6 +604,7 @@ pub fn spawn() -> ShellHandle {
                                         output: RenderedOutput::Text(acc_text_s),
                                         duration_ms: started_s.elapsed().as_millis() as u64,
                                         exit_code: exit_s,
+                                        script_engine: engine_label.clone(),
                                     },
                                 ));
                                 let _ = append_history(trimmed_in);
@@ -557,6 +628,7 @@ pub fn spawn() -> ShellHandle {
                                             output: RenderedOutput::Empty,
                                             duration_ms: 0,
                                             exit_code: -1,
+                                            script_engine: engine_label.clone(),
                                         }),
                                     );
                                     continue;
@@ -592,6 +664,7 @@ pub fn spawn() -> ShellHandle {
                                                 output: RenderedOutput::Empty,
                                                 duration_ms: 0,
                                                 exit_code: -1,
+                                                script_engine: engine_label.clone(),
                                             },
                                         ));
                                     }
@@ -607,6 +680,7 @@ pub fn spawn() -> ShellHandle {
                                         let cmd_iv = trimmed.to_string();
                                         let cancel_iv = cancel_for_thread.clone();
                                         let event_iv = event_tx_for_thread.clone();
+                                        let eng_iv = engine_label.clone();
                                         let wait = std::thread::Builder::new()
                                             .name(format!("console-handover-{block_id}"))
                                             .spawn(move || {
@@ -617,6 +691,7 @@ pub fn spawn() -> ShellHandle {
                                                     cwd_iv,
                                                     cancel_iv,
                                                     event_iv,
+                                                    eng_iv,
                                                 );
                                             });
                                         if wait.is_ok() {
@@ -634,6 +709,7 @@ pub fn spawn() -> ShellHandle {
                                                 output: RenderedOutput::Text(note),
                                                 duration_ms: 0,
                                                 exit_code: -1,
+                                                script_engine: engine_label.clone(),
                                             }),
                                         );
                                     }
@@ -647,17 +723,18 @@ pub fn spawn() -> ShellHandle {
                                 // 报 Failed("exit code N")—— 修复流式外部命令
                                 // 失败(如未知命令经 cmd /C 退出 1)被误报
                                 // Success/exit 0 的问题。
-                                let (status, output, exit_code) =
-                                    match run_command(
-                                        &mut shell,
-                                        &cmd,
-                                        &captured,
-                                        &cancel_for_thread,
-                                        block_id,
-                                        &event_tx_for_thread,
-                                    )
-                                    .await
-                                    {
+                                shell.set_script_engine(effective_engine);
+                                let run_res = run_command(
+                                    &mut shell,
+                                    &cmd,
+                                    &captured,
+                                    &cancel_for_thread,
+                                    block_id,
+                                    &event_tx_for_thread,
+                                )
+                                .await;
+                                shell.set_script_engine(default_engine);
+                                let (status, output, exit_code) = match run_res {
                                         Ok((out, streamed_code)) => {
                                             let code = streamed_code
                                                 .unwrap_or_else(|| shell.last_exit_code());
@@ -727,6 +804,7 @@ pub fn spawn() -> ShellHandle {
                                         duration_ms: started.elapsed().as_millis() as u64,
                                         // Plan 054 M2: child exit code (0 = success).
                                         exit_code,
+                                        script_engine: engine_label.clone(),
                                     },
                                 ));
                                 let _ = append_history(&cmd);
@@ -789,6 +867,7 @@ pub fn spawn() -> ShellHandle {
         cancel,
         event_rx: event_tx,
         boot,
+        default_engine,
     }
 }
 
@@ -800,11 +879,12 @@ pub fn spawn() -> ShellHandle {
 fn spawn_completion_worker(
     rx: mpsc::UnboundedReceiver<CompleteReq>,
     session: SharedSession,
+    default_engine: auto_shell::script_engine::ScriptEngine,
 ) {
     std::thread::Builder::new()
         .name("ash-server-complete".into())
         .spawn(move || {
-            let mut shell = auto_shell::Shell::new();
+            let mut shell = auto_shell::Shell::with_script_engine(default_engine);
             init_shell(&mut shell);
             // M7 (completion engine inputs) — same setup the main loop used.
             let completion_sigs: Vec<auto_shell::completions::CompletionSignature> =
@@ -913,7 +993,9 @@ fn spawn_chat_worker(
     rx: mpsc::UnboundedReceiver<ChatReq>,
     session: SharedSession,
     event_tx: broadcast::Sender<ShellEvent>,
+    default_engine: auto_shell::script_engine::ScriptEngine,
 ) {
+    let chat_engine_label = default_engine.as_str().to_string();
     std::thread::Builder::new()
         .name("ash-server-chat".into())
         .spawn(move || {
@@ -980,6 +1062,7 @@ fn spawn_chat_worker(
                         output: RenderedOutput::Text("AI 会话已清空。".into()),
                         duration_ms: started.elapsed().as_millis() as u64,
                         exit_code: 0,
+                        script_engine: chat_engine_label.clone(),
                     }));
                     continue;
                 }
@@ -997,6 +1080,7 @@ fn spawn_chat_worker(
                                     output: RenderedOutput::Empty,
                                     duration_ms: 0,
                                     exit_code: -1,
+                                    script_engine: chat_engine_label.clone(),
                                 },
                             ));
                             continue;
@@ -1121,6 +1205,7 @@ fn spawn_chat_worker(
                         output: RenderedOutput::Text(streamed),
                         duration_ms,
                         exit_code: 130,
+                        script_engine: chat_engine_label.clone(),
                     }));
                     continue;
                 }
@@ -1137,6 +1222,7 @@ fn spawn_chat_worker(
                             output: RenderedOutput::Text(streamed),
                             duration_ms,
                             exit_code: 0,
+                            script_engine: chat_engine_label.clone(),
                         }));
                     }
                     Err(msg) => {
@@ -1151,6 +1237,7 @@ fn spawn_chat_worker(
                             output: RenderedOutput::Text(streamed),
                             duration_ms,
                             exit_code: -1,
+                            script_engine: chat_engine_label.clone(),
                         }));
                     }
                 }
@@ -1325,6 +1412,7 @@ fn harvest_boot(shell: &auto_shell::Shell) -> BootSnapshot {
         cwd: shell.pwd().to_string_lossy().to_string(),
         home,
         commands,
+        script_engine: shell.script_engine().as_str().to_string(),
     }
 }
 
@@ -1874,6 +1962,7 @@ fn wait_console_child(
     cwd: std::path::PathBuf,
     cancel: Arc<AtomicBool>,
     event_tx: broadcast::Sender<ShellEvent>,
+    script_engine: String,
 ) {
     let started = Instant::now();
     let mut killed = false;
@@ -1899,6 +1988,7 @@ fn wait_console_child(
                     )),
                     duration_ms: started.elapsed().as_millis() as u64,
                     exit_code,
+                    script_engine,
                 }));
                 return;
             }

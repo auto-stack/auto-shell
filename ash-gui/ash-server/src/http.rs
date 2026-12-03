@@ -116,15 +116,32 @@ async fn prompt_context(State(state): State<AppState>) -> impl IntoResponse {
 struct RunCommandBody {
     block_id: usize,
     cmd: String,
+    #[serde(default)]
+    script_engine: Option<String>,
 }
 
 async fn run_command(
     State(state): State<AppState>,
     Json(body): Json<RunCommandBody>,
 ) -> impl IntoResponse {
+    let parsed_engine = match body.script_engine.as_deref() {
+        Some(raw) => match auto_shell::script_engine::ScriptEngine::parse(raw) {
+            Some(eng) => Some(eng),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid script_engine '{raw}'; expected 'autovm' or 'av'"),
+                )
+                    .into_response();
+            }
+        },
+        None => None,
+    };
     // Non-blocking — result arrives via the SSE stream.
-    state.shell.run_command(body.block_id, body.cmd);
-    StatusCode::OK
+    state
+        .shell
+        .run_command_with_engine(body.block_id, body.cmd, parsed_engine);
+    StatusCode::OK.into_response()
 }
 
 async fn cancel(State(state): State<AppState>) -> impl IntoResponse {

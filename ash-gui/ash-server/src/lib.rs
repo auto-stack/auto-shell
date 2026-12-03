@@ -38,4 +38,7 @@ pub mod types;
 pub mod worker;
 
 pub use types::*;
-pub use worker::{spawn, ShellHandle};
+pub use worker::{
+    parse_script_engine_opt, resolve_script_engine_from_env, spawn, spawn_with_script_engine,
+    ShellHandle, SCRIPT_ENGINE_ENV,
+};

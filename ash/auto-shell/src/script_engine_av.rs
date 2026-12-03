@@ -88,10 +88,10 @@ pub(crate) fn run_with<'a>(
         }
     };
 
-    // Console bytes are the script's own output: write them exactly as
-    // captured, stdout before stderr, before any diagnostic.
+    // Console bytes are the script's own output: route them through OutputHook
+    // when attached, or write stdout before stderr directly before any diagnostic.
     if let Some(console) = &report.console {
-        write_console(&console.stdout, &console.stderr);
+        shell.emit_av_console(&console.stdout, &console.stderr);
     }
 
     match &report.outcome {
@@ -356,7 +356,7 @@ fn capture_error(
     }
 }
 
-fn write_console(stdout: &[u8], stderr: &[u8]) {
+pub(crate) fn write_console(stdout: &[u8], stderr: &[u8]) {
     use std::io::Write;
     if !stdout.is_empty() {
         let mut out = std::io::stdout().lock();

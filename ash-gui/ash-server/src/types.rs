@@ -20,6 +20,8 @@ pub struct BootSnapshot {
     /// Home directory, for the frontend to abbreviate paths with `~`.
     pub home: String,
     pub commands: Vec<ToolEntry>,
+    /// Active default script engine (`"autovm"` or `"av"`).
+    pub script_engine: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -76,6 +78,8 @@ pub struct CommandResult {
     /// non-zero = failure). Mirrors CLI `$?`. The frontend can show it next
     /// to the status glyph.
     pub exit_code: i32,
+    /// Script engine used for this command (`"autovm"` or `"av"`).
+    pub script_engine: String,
 }
 
 #[derive(Serialize, Clone)]

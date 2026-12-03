@@ -1703,6 +1703,22 @@ impl Shell {
         }
     }
 
+    /// Route captured AV console bytes to the injected `OutputHook` when set
+    /// (so GUI frontends receive `CommandOutput` / `Text` instead of losing it
+    /// to process stdout/stderr), otherwise write directly to stdout/stderr.
+    pub(crate) fn emit_av_console(&self, stdout: &[u8], stderr: &[u8]) {
+        if let Some(hook) = &self.output_hook {
+            if !stdout.is_empty() {
+                hook.emit(&String::from_utf8_lossy(stdout));
+            }
+            if !stderr.is_empty() {
+                hook.emit(&String::from_utf8_lossy(stderr));
+            }
+        } else {
+            crate::script_engine_av::write_console(stdout, stderr);
+        }
+    }
+
     /// Whether the currently-executing command is the final (or only) one in
     /// its pipeline. Commands like `show` use this to decide between streaming
     /// directly to stdout vs returning data through the pipeline.
@@ -3263,6 +3279,36 @@ impl Shell {
                 }
                 Ok(())
             }
+        }
+    }
+
+    /// Execute script content on the selected engine and return an `Err`
+    /// whenever the script fails, exits non-zero, or is cancelled.
+    pub fn execute_script_content_checked(
+        &mut self,
+        content: &str,
+        entry: ScriptEntry,
+    ) -> Result<()> {
+        match self.script_engine {
+            ScriptEngine::AutoVm => {
+                self.script_entry = entry;
+                self.execute_script_content_autovm(content)?;
+                if self.script_had_error {
+                    let code = if self.last_exit_code != 0 {
+                        self.last_exit_code
+                    } else {
+                        1
+                    };
+                    return Err(miette::miette!("script exited with status {code}"));
+                }
+                Ok(())
+            }
+            ScriptEngine::Av => match self.run_av_submission(content, entry, false).0 {
+                RunOutcome::Success | RunOutcome::Exit(0) => Ok(()),
+                RunOutcome::Exit(code) => Err(miette::miette!("script exited with status {code}")),
+                RunOutcome::Cancelled => Err(miette::miette!("script cancelled")),
+                RunOutcome::Failed(message) => Err(miette::miette!("{message}")),
+            },
         }
     }
 
