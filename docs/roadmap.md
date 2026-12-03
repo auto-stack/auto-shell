@@ -58,11 +58,11 @@ AV 是 AutoShell 的长期默认脚本执行层。PLAN-085 已交 Windows 显式
 
 | 优先级 | 计划 | 首个可验结果 |
 |---|---|---|
-| 1 | [PLAN-086 · Linux 和 macOS 的 AV Shell 宿主](plans/086-ace-av-unix-shell-host.md) | Linux 上从真实安装目录运行 AV 脚本和终端会话，再验 macOS。平台证据交 PLAN-986 |
+| 1 | [PLAN-086 · Linux 的 AV Shell 宿主](plans/086-ace-av-unix-shell-host.md) | Linux 上从真实安装目录运行 AV 脚本和终端会话，复验 Windows。平台证据交 PLAN-986 |
 | 2 | [PLAN-087 · 结构化命令结果](plans/087-structured-command-result.md) | Windows CLI 和 AV 脚本读取同一条外部命令的 stdout、stderr 与退出码，命令只执行一次 |
 | 3 | [PLAN-088 · AV 交互编译复用](plans/088-ace-av-interactive-reuse.md) | 先量化重复编译，再用真实终端验证复用、失效、权限与会话关闭 |
 
-PLAN-087 的 Windows 合同可独立实施。PLAN-088 可在 Windows 显式 AV 上先做接口探针，Unix 复验在 PLAN-086 接通后开展。AJ 和 AC 热点执行沿设计 041 消费这些基准。
+PLAN-087 的 Windows 合同可独立实施。PLAN-088 可在 Windows 显式 AV 上先做接口探针，Linux 复验在 PLAN-086 接通后开展。macOS 待有真实设备后沿 PLAN-986 的发布路线验收。AJ 和 AC 热点执行沿设计 041 消费这些基准。
 
 ---
 
