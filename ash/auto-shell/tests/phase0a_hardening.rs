@@ -57,6 +57,11 @@ fn fallback_command_builders_quote_metacharacters() {
 
     let ps_head = build_powershell_command("my;evil cmd", &["x".to_string()]);
     assert_eq!(ps_head, "& 'my;evil cmd' 'x'");
+    assert_eq!(build_powershell_command(".", &[]), "& '.'");
+    assert_eq!(
+        build_powershell_command("Write-Output", &["safe\u{2019}; Write-Output PWNED #".to_string()]),
+        "Write-Output 'safe\u{2019}\u{2019}; Write-Output PWNED #'"
+    );
 
     let sh = build_posix_command(
         "printf",
@@ -81,7 +86,7 @@ fn powershell_fallback_does_not_execute_injected_payload() {
     let dir = std::env::temp_dir();
     // Write-Output is not a standalone executable, so it enters the PowerShell fallback.
     let out = execute_external(
-        "Write-Output \"safe_prefix; Write-Output INJECTED_PAYLOAD\" \"$env:PATH\"",
+        "Write-Output \"safe_prefix; Write-Output INJECTED_PAYLOAD\" \"$env:PATH\" \"safe\u{2019}; Write-Output PWNED #\"",
         &dir,
         true,
     )
@@ -96,9 +101,13 @@ fn powershell_fallback_does_not_execute_injected_payload() {
         out.contains("$env:PATH"),
         "env var must not be expanded inside single-quoted fallback arg, got: {out:?}"
     );
+    assert!(
+        out.contains("safe\u{2019}; Write-Output PWNED #"),
+        "Unicode curly single quote must not break out of literal, got: {out:?}"
+    );
     assert_eq!(
         out.lines().count(),
-        2,
-        "expected exactly 2 literal output lines (no injected command), got: {out:?}"
+        3,
+        "expected exactly 3 literal output lines (no injected command), got: {out:?}"
     );
 }

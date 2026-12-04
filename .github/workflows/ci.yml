@@ -60,21 +60,25 @@ jobs:
         run: cargo build --manifest-path ash-core/Cargo.toml
 
       - name: Test ash-core
-        run: cargo test --manifest-path ash-core/Cargo.toml --lib
+        run: cargo test --manifest-path ash-core/Cargo.toml
 
       - name: Build auto-shell (default features)
         run: cargo build --manifest-path ash/Cargo.toml -p auto-shell
 
       - name: Test auto-shell (default features)
-        run: cargo test --manifest-path ash/Cargo.toml -p auto-shell --lib
+        run: cargo test --manifest-path ash/Cargo.toml -p auto-shell
 
       - name: Test auto-shell phase integration suites
         run: cargo test --manifest-path ash/Cargo.toml -p auto-shell --test phase0a_hardening --test phase3a_engine --test phase3b_shell
 
-      - name: Test ash binary & ACE/CLI integration suites
+      - name: Test ash binary & command_result
         run: |
           cargo test --manifest-path ash/Cargo.toml -p ash --lib
-          cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script --test command_result --test ace_reuse --test ace_repl
+          cargo test --manifest-path ash/Cargo.toml -p ash --test command_result
+
+      - name: Test ACE/AV integration suites (Linux/Windows)
+        if: runner.os != 'macOS'
+        run: cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script --test ace_reuse --test ace_repl
 
       # Plan 036 P4: parity tests as a CI gate. Strict mode turns parity
       # divergences into test failures (default is warning-only). Skipped on

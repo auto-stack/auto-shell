@@ -55,9 +55,9 @@ ash 的独特定位：唯一同时具备 **跨平台 + 结构化输出 + 沙盒�
 
 AV 是 AutoShell 的长期默认脚本执行层。PLAN-085 已交 Windows 显式 AV 的全入口接管，PLAN-986 的 Windows x64 CLI 默认候选已通过隔离安装验证，当前待合入。PLAN-984 已交 `ash-server` 显式 AV 选路，GUI 安装复验仍属 PLAN-986。各平台的默认切换和 AutoVM 退役分别由 PLAN-986、987 验收。 [设计 041](../designs/041-ace-script-runtime.md) · [PLAN-085](plans/archive/085-ace-av-windows-entrypoints.md) · [PLAN-986](../../auto-lang/docs/plans/986-ace-m2-release.md) · [PLAN-987](../../auto-lang/docs/plans/987-ace-m2-retirement.md)
 
-### 已交付基线（PLAN-086 ~ PLAN-092）与下一阶段路线（设计 042）
+### 已交付基线（PLAN-086 ~ PLAN-093）与下一阶段路线（设计 042）
 
-PLAN-086 ~ PLAN-092 均**已归档交付**（其中 **方向一 · 翼 A 人类日常交互终端追平 Fish/Nushell 的 Phase 2A–3B 已全部完成**）：
+PLAN-086 ~ PLAN-093 均**已归档交付**（其中 **方向一 · 翼 A 人类日常交互终端追平 Fish/Nushell 的 Phase 2A–3B 与工程止血 Phase 0A 已全部完成**）：
 - [PLAN-086 · Linux 的 AV Shell 宿主](plans/archive/086-ace-av-unix-shell-host.md)
 - [PLAN-087 · 结构化命令结果](plans/archive/087-structured-command-result.md)
 - [PLAN-088 · AV 交互编译复用](plans/archive/088-ace-av-interactive-reuse.md)
@@ -65,12 +65,13 @@ PLAN-086 ~ PLAN-092 均**已归档交付**（其中 **方向一 · 翼 A 人类�
 - [PLAN-090 · SQLite 结构化历史、外部补全协议与管道字段补全（Phase 2B）](plans/archive/090-sqlite-history-and-smart-completions.md)
 - [PLAN-091 · Nushell 级结构化数据引擎、全懒流式管道与流分离（Phase 3A）](plans/archive/091-nushell-structured-engine-and-lazy-pipeline.md)
 - [PLAN-092 · 环境覆盖层、通用变量、线程安全环境表与完整作业控制（Phase 3B）](plans/archive/092-overlays-universal-vars-and-job-control.md)
+- [PLAN-093 · 工程止血：Windows CP936 编码自适应、Fallback 引号加固与 CI 全量化（Phase 0A）](plans/archive/093-encoding-fallback-hardening-and-ci.md)
 
 在此基线上，[设计 042](../designs/042-next-stage-shell-and-agent-runtime.md) 确立了**“一核双翼”**战略（人类日常交互终端追平 Fish/Nushell + AI Agent 确定性执行引擎替代 bash/pwsh），各 Phase 进展如下：
 
 | 阶段 | 主题 | 实际/候选 Plan | 核心交付物 |
 |---|---|---|---|
-| **Phase 0** | 基线收口与工程止血 | 🟡 `PLAN-093`（Phase 0A）+ 后续 `094` | ✅ Phase 0A 已交付 Windows CP936/GB18030 自适应解码、平台 Fallback 引号加固、`ash-core` 基线测试修复与 CI 全量化；剩余（根 workspace 合并、`shell.rs` 拆分、统一 tokenizer）待后续收口 |
+| **Phase 0** | 基线收口与工程止血 | ✅ `PLAN-093`（Phase 0A）+ 后续 Phase 0B | ✅ Phase 0A 已交付 Windows CP936/GB18030 自适应解码、平台 Fallback 引号加固、`ash-core` 基线测试修复与 CI 全量化；剩余（根 workspace 合并、`shell.rs` 拆分、统一 tokenizer）待后续 Phase 0B 收口 |
 | **Phase 1** | AI Agent 执行层 MVP | 并行方向二推进中 | `ash agent` CLI + 信封 v2 + Spill-to-File 分页 + 双超时/防卡死/脱敏 + AST `check`；`ash agent serve`（Stdio JSON-RPC / MCP Server）+ 持久化会话 + 后台作业句柄 + 对接 `auto-ai` |
 | **Phase 2** | 交互体验追平 Fish | ✅ `PLAN-089`、`PLAN-090` | 实时 PATH/路径/引号校验高亮、原地 `abbr`、OSC 133、Kitty 键盘、Bracketed Paste；SQLite 结构化历史、`--private`、`Alt+Up`/`Alt+.`、Carapace/Fish 外部补全协议、管道 `AtomType` 字段名补全 |
 | **Phase 3** | 结构化引擎追平 Nushell | ✅ `PLAN-091`、`PLAN-092` | `Filesize`/`Duration` 单位、`where`/`each`/`par-each`/`parse`/`detect columns`/`flatten`/`transpose`/`rename`/`reject`/`compact`/`default`/`upsert`/`join`/`merge`/`complete`、`e\|`/`o+e\|`、全 16 算子纯懒 + 流式；线程安全 `ShellVars`（零 `std::env::set_var`）、`overlay`、`ENV_CONVERSIONS`、Universal 变量、Windows Job Object / Unix 进程组、`disown`/`wait`/`$PIPESTATUS` |

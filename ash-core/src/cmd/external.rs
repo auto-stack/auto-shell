@@ -13,10 +13,14 @@ pub fn quote_powershell_arg(arg: &str) -> String {
     let mut out = String::with_capacity(arg.len() + 2);
     out.push('\'');
     for c in arg.chars() {
-        if c == '\'' {
-            out.push_str("''");
-        } else {
-            out.push(c);
+        // PowerShell treats ASCII ' and Unicode curly single quotes U+2018..U+201B
+        // identically as single-quoted string terminators.
+        match c {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(c);
+                out.push(c);
+            }
+            _ => out.push(c),
         }
     }
     out.push('\'');
@@ -25,7 +29,10 @@ pub fn quote_powershell_arg(arg: &str) -> String {
 
 /// Build a safe PowerShell `-Command` string from `cmd_name` and `args`.
 pub fn build_powershell_command(cmd_name: &str, args: &[String]) -> String {
-    let safe_head = !cmd_name.is_empty()
+    let safe_head = cmd_name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && cmd_name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
@@ -1199,6 +1206,14 @@ mod tests {
         let ps_unsafe_head =
             build_powershell_command("bad; cmd", &["arg with space".into()]);
         assert_eq!(ps_unsafe_head, "& 'bad; cmd' 'arg with space'");
+
+        assert_eq!(build_powershell_command(".", &[]), "& '.'");
+        assert_eq!(build_powershell_command("..", &[]), "& '..'");
+        assert_eq!(build_powershell_command("-flag", &[]), "& '-flag'");
+        assert_eq!(
+            build_powershell_command("Write-Output", &["safe\u{2019}; PWNED".into()]),
+            "Write-Output 'safe\u{2019}\u{2019}; PWNED'"
+        );
 
         let sh = build_posix_command(
             "echo",

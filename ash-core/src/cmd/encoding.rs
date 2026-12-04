@@ -35,7 +35,7 @@ pub fn system_console_codepage() -> Option<u32> {
         // SAFETY: Both Win32 functions take no arguments and return a u32 codepage ID.
         let cp = unsafe {
             let out_cp = GetConsoleOutputCP();
-            if out_cp != 0 {
+            if out_cp != 0 && out_cp != 65001 {
                 out_cp
             } else {
                 GetACP()
@@ -141,5 +141,15 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(lines, vec!["中文", "测试"]);
+    }
+
+    #[test]
+    fn decoded_lines_handles_eof_without_trailing_newline() {
+        let mut data = vec![0xC4, 0xE3, 0xBA, 0xC3, b'\n'];
+        data.extend_from_slice(&[0xCA, 0xC0, 0xBD, 0xE7]); // no trailing \n
+        let lines: Vec<String> = DecodedLines::with_codepage(Cursor::new(data), Some(936))
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(lines, vec!["你好", "世界"]);
     }
 }

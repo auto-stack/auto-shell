@@ -1,6 +1,6 @@
 ---
 plan_id: PLAN-093
-status: in_progress
+status: completed
 feature_name: 工程止血：Windows CP936 编码自适应、Fallback 引号加固与 CI 全量化（设计 042 Phase 0A）
 author: [agent]
 created_at: 2026-12-04T14:47:00+08:00
@@ -33,10 +33,38 @@ design_doc: designs/042-next-stage-shell-and-agent-runtime.md
 
 ## 4. 验证命令
 
-```bash
+```
+
+## 5. 验证与独立复审结果
+
+- **独立复审与修复**：`research` 独立复审提出的 5 项意见已全部修复并复测通过：
+  1. `quote_powershell_arg` 对 Unicode 弯单引号（`\u{2018}`–`\u{201B}`）同样做双写转义，`build_powershell_command` 的 `safe_head` 要求首字符为 ASCII 字母或 `_`（拦截 `.`/`..`/`-flag` 裸执行）。
+  2. `external_stream.rs` 3 个 `Command::new("echo")` 测试补齐 `#[cfg(windows)]` `cmd /C echo` 分支，并修正 `StreamReader::read_to_string` 返回解码后字节数。
+  3. `system_console_codepage` 在 `GetConsoleOutputCP() == 65001` 时回退 `GetACP()`（UTF-8 仍走快速路径），并补齐 `DecodedLines` 无末尾换行符 EOF 单测。
+  4. `.github/workflows/ci.yml` 保留完整 `ash-core`/`auto-shell` 测试并按平台拆分 `ash` `ace_*` 套件（`if: runner.os != 'macOS'`）。
+  5. `phase0a_hardening.rs` 补齐 `\u{2019}` 实机防注入回归用例。
+- **测试结果**：
+  - `ash-core --lib`：**409/409 passed**（零失败、零新增警告）。
+  - `phase0a_hardening`：**3/3 passed**。
+  - `phase3a_engine`：**6/6 passed**；`phase3b_shell`：**4/4 passed**。
+  - `ash --lib`：passed；`ace_repl` 6/6、`ace_reuse` 2/2、`ace_script` 27/27、`command_result` 4/4 全部通过；`auto-shell --lib` 771 passed（仅 1 个 `main` 原有上游失败 `test_auto_expression_execution`）。bash
 cargo test --manifest-path ash-core/Cargo.toml --lib
 cargo test --manifest-path ash/Cargo.toml -p auto-shell --test phase0a_hardening --test phase3a_engine --test phase3b_shell
 cargo test --manifest-path ash/Cargo.toml -p auto-shell --lib
 cargo test --manifest-path ash/Cargo.toml -p ash --lib
 cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script --test command_result --test ace_reuse --test ace_repl
 ```
+
+## 5. 验证与独立复审结果
+
+- **独立复审与修复**：`research` 独立复审提出的 5 项意见已全部修复并复测通过：
+  1. `quote_powershell_arg` 对 Unicode 弯单引号（`\u{2018}`–`\u{201B}`）同样做双写转义，`build_powershell_command` 的 `safe_head` 要求首字符为 ASCII 字母或 `_`（拦截 `.`/`..`/`-flag` 裸执行）。
+  2. `external_stream.rs` 3 个 `Command::new("echo")` 测试补齐 `#[cfg(windows)]` `cmd /C echo` 分支，并修正 `StreamReader::read_to_string` 返回解码后字节数。
+  3. `system_console_codepage` 在 `GetConsoleOutputCP() == 65001` 时回退 `GetACP()`（UTF-8 仍走快速路径），并补齐 `DecodedLines` 无末尾换行符 EOF 单测。
+  4. `.github/workflows/ci.yml` 保留完整 `ash-core`/`auto-shell` 测试并按平台拆分 `ash` `ace_*` 套件（`if: runner.os != 'macOS'`）。
+  5. `phase0a_hardening.rs` 补齐 `\u{2019}` 实机防注入回归用例。
+- **测试结果**：
+  - `ash-core --lib`：**409/409 passed**（零失败、零新增警告）。
+  - `phase0a_hardening`：**3/3 passed**。
+  - `phase3a_engine`：**6/6 passed**；`phase3b_shell`：**4/4 passed**。
+  - `ash --lib`：passed；`ace_repl` 6/6、`ace_reuse` 2/2、`ace_script` 27/27、`command_result` 4/4 全部通过；`auto-shell --lib` 771 passed（仅 1 个 `main` 原有上游失败 `test_auto_expression_execution`）。
