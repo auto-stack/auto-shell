@@ -246,6 +246,44 @@ impl Command for WcCommand {
         input: AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
+        let input = match input {
+            AtomPipeline::ExternalStream(es) if args.positionals.is_empty() => {
+                let count_lines = args.has_flag("lines");
+                let count_words = args.has_flag("words");
+                let count_bytes = args.has_flag("bytes");
+                let count_chars = args.has_flag("chars");
+                let count_all = !count_lines && !count_words && !count_bytes && !count_chars;
+
+                let mut lines = 0i32;
+                let mut words = 0i32;
+                let mut bytes = 0i32;
+                let mut chars = 0i32;
+                for line in es.lines().filter_map(|r| r.ok()) {
+                    lines += 1;
+                    words += line.split_whitespace().count() as i32;
+                    bytes += line.len() as i32 + 1;
+                    chars += line.chars().count() as i32 + 1;
+                }
+                let mut obj = Obj::new();
+                if count_lines || count_all {
+                    obj.set("lines", Value::Int(lines));
+                }
+                if count_words || count_all {
+                    obj.set("words", Value::Int(words));
+                }
+                if count_bytes || count_all {
+                    obj.set("bytes", Value::Int(bytes));
+                }
+                if count_chars || count_all {
+                    obj.set("chars", Value::Int(chars));
+                }
+                return Ok(AtomPipeline::from_atom(Atom::new(
+                    Value::Obj(Box::new(obj)),
+                    AtomType::CountResult,
+                )));
+            }
+            other => other,
+        };
         let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
         let legacy_out = self.run(args, legacy_in, shell)?;
         let value = match legacy_out {
@@ -280,17 +318,32 @@ fn wc_files(
                 miette::bail!("wc: {}: {}", file_arg, e);
             }
         };
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) => {
                 miette::bail!("wc: {}: {}", file_arg, e);
             }
         };
-
-        let lines = count_lines_in_text(&content) as i32;
-        let words = count_words_in_text(&content) as i32;
-        let bytes = content.len() as i32;
-        let chars = content.chars().count() as i32;
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = String::new();
+        let mut lines = 0i32;
+        let mut words = 0i32;
+        let mut bytes = 0i32;
+        let mut chars = 0i32;
+        loop {
+            line.clear();
+            let n = match std::io::BufRead::read_line(&mut reader, &mut line) {
+                Ok(n) => n,
+                Err(e) => miette::bail!("wc: {}: {}", file_arg, e),
+            };
+            if n == 0 {
+                break;
+            }
+            lines += 1;
+            words += line.split_whitespace().count() as i32;
+            bytes += n as i32;
+            chars += line.chars().count() as i32;
+        }
 
         total_lines += lines;
         total_words += words;

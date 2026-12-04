@@ -219,6 +219,8 @@ impl AbbrTable {
             if let Some(ref op) = seg.op {
                 match op {
                     ChainOp::Pipe => result.push_str(" | "),
+                    ChainOp::ErrPipe => result.push_str(" e| "),
+                    ChainOp::OutErrPipe => result.push_str(" o+e| "),
                     ChainOp::And => result.push_str(" && "),
                     ChainOp::Or => result.push_str(" || "),
                 }

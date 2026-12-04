@@ -11,6 +11,9 @@ use ash_core::pipeline::{Atom, AtomPipeline};
 use auto_val::Value;
 use miette::{IntoDiagnostic, Result};
 
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+
 pub struct CatCommand;
 
 impl Command for CatCommand {
@@ -36,29 +39,49 @@ impl Command for CatCommand {
         let number_nonblank = args.has_flag("number-nonblank");
         let squeeze = args.has_flag("squeeze-blank");
 
-        let content = if !args.positionals.is_empty() {
-            // Read from files
-            let mut combined = String::new();
+        if !args.positionals.is_empty() {
+            let mut out = String::new();
+            let mut line_num = 1usize;
+            let mut prev_blank = false;
             for arg in &args.positionals {
-                // Plan 009: resolve via shell (honors --sandbox).
                 let path = shell.resolve_path(arg, false)?;
-                let text = std::fs::read_to_string(&path)
+                let file = File::open(&path)
                     .into_diagnostic()
                     .map_err(|e| miette::miette!("cat: {}: {}", arg, e))?;
-                combined.push_str(&text);
-                if !text.ends_with('\n') && args.positionals.len() > 1 {
-                    combined.push('\n');
+                let mut reader = BufReader::new(file);
+                let mut line = String::new();
+                while reader.read_line(&mut line).into_diagnostic()? > 0 {
+                    let has_nl = line.ends_with('\n');
+                    let trimmed_line = line.trim_end_matches(['\r', '\n']);
+                    if !number && !number_nonblank && !squeeze {
+                        out.push_str(trimmed_line);
+                        if has_nl || args.positionals.len() > 1 {
+                            out.push('\n');
+                        }
+                    } else {
+                        append_cat_line(
+                            &mut out,
+                            trimmed_line,
+                            has_nl,
+                            number,
+                            number_nonblank,
+                            squeeze,
+                            &mut line_num,
+                            &mut prev_blank,
+                        );
+                    }
+                    line.clear();
                 }
             }
-            combined
-        } else {
-            // Read from pipeline input
-            match input {
-                PipelineData::Text(s) => s,
-                PipelineData::Value(Value::Str(s)) => s.as_str().to_string(),
-                PipelineData::Value(_) => {
-                    miette::bail!("cat: no files given and pipeline input is not text");
-                }
+            return Ok(PipelineData::from_text(out));
+        }
+
+        let content = match input {
+            PipelineData::Text(s) => s,
+            PipelineData::Value(Value::Str(s)) => s.to_string(),
+            PipelineData::Value(Value::String(s)) => s.to_string(),
+            PipelineData::Value(_) => {
+                miette::bail!("cat: no files given and pipeline input is not text");
             }
         };
 
@@ -72,10 +95,80 @@ impl Command for CatCommand {
         input: AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::text(text)))
+        let number = args.has_flag("number");
+        let number_nonblank = args.has_flag("number-nonblank");
+        let squeeze = args.has_flag("squeeze-blank");
+
+        if !args.positionals.is_empty() {
+            let pd = self.run(args, PipelineData::empty(), shell)?;
+            return Ok(AtomPipeline::from_atom(Atom::text(pd.into_text())));
+        }
+
+        match input {
+            AtomPipeline::ExternalStream(es) => {
+                let mut out = String::new();
+                let mut line_num = 1usize;
+                let mut prev_blank = false;
+                for line in es.lines().filter_map(|r| r.ok()) {
+                    if !number && !number_nonblank && !squeeze {
+                        out.push_str(&line);
+                        out.push('\n');
+                    } else {
+                        append_cat_line(
+                            &mut out,
+                            &line,
+                            true,
+                            number,
+                            number_nonblank,
+                            squeeze,
+                            &mut line_num,
+                            &mut prev_blank,
+                        );
+                    }
+                }
+                Ok(AtomPipeline::text(out))
+            }
+            other => {
+                let content = other.into_text();
+                let result = apply_cat_options(&content, number, number_nonblank, squeeze);
+                Ok(AtomPipeline::text(result))
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_cat_line(
+    out: &mut String,
+    line: &str,
+    has_nl: bool,
+    number: bool,
+    number_nonblank: bool,
+    squeeze: bool,
+    line_num: &mut usize,
+    prev_blank: &mut bool,
+) {
+    let is_blank = line.trim().is_empty();
+    if squeeze && is_blank && *prev_blank {
+        return;
+    }
+    *prev_blank = is_blank;
+
+    if number_nonblank {
+        if is_blank {
+            out.push('\n');
+        } else {
+            out.push_str(&format!("{:6}\t{}\n", *line_num, line));
+            *line_num += 1;
+        }
+    } else if number {
+        out.push_str(&format!("{:6}\t{}\n", *line_num, line));
+        *line_num += 1;
+    } else {
+        out.push_str(line);
+        if has_nl {
+            out.push('\n');
+        }
     }
 }
 

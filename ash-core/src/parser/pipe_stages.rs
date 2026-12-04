@@ -217,19 +217,21 @@ fn parse_take(rest: &str, is_last: bool) -> Option<PipelineOp> {
 /// Split a predicate into `(operator, value_string)`.
 /// Tries multi-char operators first (>=, <=, ==, !=), then single (>, <).
 fn split_operator(text: &str) -> Option<(&str, &str)> {
-    // Word operators: contains, starts-with, ends-with.
-    for word_op in &["contains", "starts-with", "ends-with"] {
+    // Word operators: not-in, contains, starts-with, ends-with, in.
+    for word_op in &["not-in", "contains", "starts-with", "ends-with", "in"] {
         if let Some(pos) = text.find(word_op) {
             let before = &text[..pos];
             let after = &text[pos + word_op.len()..];
-            // Ensure there's whitespace or boundary before the word op.
-            if before.is_empty() || before.ends_with(' ') {
+            // Ensure word boundaries on both sides so field/value substrings never match.
+            let before_ok = before.is_empty() || before.ends_with(' ');
+            let after_ok = after.is_empty() || after.starts_with(' ');
+            if before_ok && after_ok {
                 return Some((word_op, after.trim_start()));
             }
         }
     }
-    // Multi-char symbols: >=, <=, ==, !=
-    for sym_op in &["<=", ">=", "==", "!="] {
+    // Multi-char symbols: <=, >=, ==, !=, =~, !~
+    for sym_op in &["<=", ">=", "==", "!=", "=~", "!~"] {
         if let Some(pos) = text.find(sym_op) {
             return Some((sym_op, text[pos + sym_op.len()..].trim_start()));
         }
@@ -238,8 +240,11 @@ fn split_operator(text: &str) -> Option<(&str, &str)> {
     // Must not be preceded by another symbol (avoid matching >>= etc).
     for sym_op in &["<", ">"] {
         if let Some(pos) = text.find(sym_op) {
-            // Check it's not part of a two-char op (already handled above).
-            let before_ok = pos == 0 || !text.as_bytes().get(pos - 1).is_some_and(|&b| b == b'<' || b == b'>' || b == b'=' || b == b'!');
+            let before_ok = pos == 0
+                || !text
+                    .as_bytes()
+                    .get(pos - 1)
+                    .is_some_and(|&b| b == b'<' || b == b'>' || b == b'=' || b == b'!');
             if before_ok {
                 return Some((sym_op, text[pos + 1..].trim_start()));
             }
@@ -248,63 +253,62 @@ fn split_operator(text: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Parse a value token: string, number (with optional unit), or bool.
-fn parse_value(s: &str) -> Option<Value> {
+/// Parse a value token: list literal `[a, b]`, string, number (with optional unit), or bool.
+pub fn parse_value_literal(s: &str) -> Value {
     let s = s.trim();
+
+    // List literal `[a, b, c]`
+    if s.starts_with('[') && s.ends_with(']') && s.len() >= 2 {
+        let inner = s[1..s.len() - 1].trim();
+        let items: Vec<Value> = if inner.is_empty() {
+            Vec::new()
+        } else {
+            inner.split(',').map(parse_value_literal).collect()
+        };
+        return Value::Array(auto_val::Array::from_vec(items));
+    }
 
     // Quoted string.
     if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        return Some(Value::str(&s[1..s.len() - 1]));
+        return Value::str(&s[1..s.len() - 1]);
     }
     if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
-        return Some(Value::str(&s[1..s.len() - 1]));
+        return Value::str(&s[1..s.len() - 1]);
     }
 
     // Boolean.
     if s == "true" {
-        return Some(Value::Bool(true));
+        return Value::Bool(true);
     }
     if s == "false" {
-        return Some(Value::Bool(false));
+        return Value::Bool(false);
     }
 
-    // Number with unit: 10.mb, 5.kb, 1.gb, 2.tb
+    // Number with unit: 10mb, 10.mb, 500ms, 5sec, 1.5gb, etc.
     if let Some(v) = parse_number_with_unit(s) {
-        return Some(v);
+        return v;
     }
 
     // Plain integer.
     if let Ok(n) = s.parse::<i64>() {
-        return Some(Value::I64(n));
+        return Value::I64(n);
     }
     // Plain float.
     if let Ok(f) = s.parse::<f64>() {
-        return Some(Value::Float(f));
+        return Value::Float(f);
     }
 
     // Bare string (no quotes) — treat as string literal.
-    Some(Value::str(s))
+    Value::str(s)
 }
 
-/// Parse `10.mb` → 10 * 1024 * 1024. Returns None if no unit suffix.
+fn parse_value(s: &str) -> Option<Value> {
+    Some(parse_value_literal(s))
+}
+
+/// Parse `10.mb` / `10mb` / `500ms` / `5sec` → byte count or ms. Returns None if no unit suffix.
 fn parse_number_with_unit(s: &str) -> Option<Value> {
-    let lower = s.to_ascii_lowercase();
-    for (suffix, multiplier) in [
-        (".tb", 1024u64 * 1024 * 1024 * 1024),
-        (".gb", 1024u64 * 1024 * 1024),
-        (".mb", 1024u64 * 1024),
-        (".kb", 1024u64),
-    ] {
-        if let Some(num_str) = lower.strip_suffix(suffix) {
-            if let Ok(n) = num_str.parse::<u64>() {
-                return Some(Value::I64((n * multiplier) as i64));
-            }
-            if let Ok(f) = num_str.parse::<f64>() {
-                return Some(Value::I64((f * multiplier as f64) as i64));
-            }
-        }
-    }
-    None
+    crate::pipeline::units::parse_unit_value(s)
 }
 
 /// Whether a character may appear in a field name.

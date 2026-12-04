@@ -253,10 +253,24 @@ fn detect_field_target<'a>(parts: &[&'a str], ends_with_space: bool) -> Option<(
         return None;
     }
 
-    // Dual-style commands (`where`, `select`, `get`, `each`, `update`, `insert`, `sort`)
+    // Dual-style commands (`where`, `select`, `get`, `each`, `update`, `insert`, `sort`, etc.)
     if matches!(
         cmd,
-        "where" | "select" | "get" | "each" | "update" | "insert" | "sort"
+        "where"
+            | "select"
+            | "get"
+            | "each"
+            | "par-each"
+            | "update"
+            | "insert"
+            | "sort"
+            | "reject"
+            | "rename"
+            | "compact"
+            | "default"
+            | "upsert"
+            | "flatten"
+            | "join"
     ) {
         if !ends_with_space && current.starts_with('.') {
             return Some((true, &current[1..]));

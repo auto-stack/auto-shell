@@ -17,6 +17,7 @@ pub mod convert;
 pub mod batom;
 pub mod operators;
 pub mod lazy;
+pub mod units;
 
 pub use atom::{Atom, AtomType};
 pub use atom_stream::AtomStream;

@@ -73,6 +73,8 @@ pub struct Signature {
     pub arguments: Vec<Argument>,
     /// Extra text shown after the argument list in --help
     pub extra_help: Option<String>,
+    /// PLAN-091: pass all non-help tokens verbatim as positionals (for `where`, `complete`, etc.)
+    pub passthrough_flags: bool,
 }
 
 impl Signature {
@@ -82,7 +84,14 @@ impl Signature {
             description: description.to_string(),
             arguments: Vec::new(),
             extra_help: None,
+            passthrough_flags: false,
         }
+    }
+
+    /// Pass all non-help arguments verbatim as positionals without flag validation.
+    pub fn passthrough_flags(mut self) -> Self {
+        self.passthrough_flags = true;
+        self
     }
 
     /// Add a required positional argument.

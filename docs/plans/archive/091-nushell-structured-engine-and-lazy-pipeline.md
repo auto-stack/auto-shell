@@ -1,10 +1,10 @@
 ---
 plan_id: PLAN-091
-status: in_progress
+status: completed
 feature_name: Nushell 级结构化数据引擎、全懒流式管道与流分离（设计 042 Phase 3A）
 author: [agent]
 created_at: 2026-12-04T13:54:00+08:00
-updated_at: 2026-12-04T13:54:00+08:00
+updated_at: 2026-12-04T14:18:00+08:00
 design_doc: designs/042-next-stage-shell-and-agent-runtime.md
 ---
 
@@ -20,11 +20,11 @@ design_doc: designs/042-next-stage-shell-and-agent-runtime.md
 
 ## 2. 任务清单
 
-- [ ] **T-01**：一等单位（`units.rs`）、升级 `operators.rs`/`pipe_stages.rs` 与全 16 算子纯懒 `LazyNode`
-- [ ] **T-02**：参数解析增强、升级 `where`/`each` 与新增结构化命令（`par-each`/`parse`/`detect`/`table_ops`/`complete`）
-- [ ] **T-03**：`e|` 与 `o+e|` 流分离操作符（`pipeline.rs`/`external_stream.rs`/`external.rs`/`shell.rs`）
-- [ ] **T-04**：`head`/`tail`/`cat`/`wc`/`grep` 大文件流式读取与原生 `run_atom`
-- [ ] **T-05**：全量测试验证、独立复审与归档合并
+- [x] **T-01**：一等单位（`units.rs`）、升级 `operators.rs`/`pipe_stages.rs` 与全 16 算子纯懒 `LazyNode`
+- [x] **T-02**：参数解析增强、升级 `where`/`each` 与新增结构化命令（`par-each`/`parse`/`detect`/`table_ops`/`complete`）
+- [x] **T-03**：`e|` 与 `o+e|` 流分离操作符（`pipeline.rs`/`external_stream.rs`/`external.rs`/`shell.rs`）
+- [x] **T-04**：`head`/`tail`/`cat`/`wc`/`grep` 大文件流式读取与原生 `run_atom`
+- [x] **T-05**：全量测试验证、独立复审与归档合并
 
 ## 3. 验收标准
 
@@ -42,3 +42,12 @@ cargo test --manifest-path ash/Cargo.toml -p auto-shell --lib
 cargo test --manifest-path ash/Cargo.toml -p ash --lib
 cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script --test command_result --test ace_reuse --test ace_repl
 ```
+
+## 5. 验证与独立复审结果
+
+- **测试结果**：
+  - `phase3a_engine`：6/6 passed（单位解析、`=~`/`!~`/`in`/`not-in`、全 16 算子纯懒等价性 + `predicate_pushdown`、`where`/`each`/`par-each`/`parse`/`detect columns`/`flatten`/`transpose`/`rename`/`reject`/`compact`/`default`/`upsert`/`join`/`merge`/`complete`、`e|`/`o+e|`、流式 `head`/`tail`/`wc`/`grep`/`cat`）。
+  - `ash --lib`：146/146 passed。
+  - `auto-shell --lib`：771 passed, 1 pre-existing failed（`shell::tests::test_auto_expression_execution`，`main` 基线同现）。
+  - `ace_repl` 6/6、`ace_reuse` 2/2、`ace_script` 27/27、`command_result` 4/4 全部通过。
+- **独立复审**：`research` 独立复审提出的 3 处卫生问题（`lazy.rs` 测试导入、移除 `par_each.rs` 未使用导入与 `shell.rs` 死代码）已全部修复并复跑 `phase3a_engine`（6/6）通过，零新增警告。

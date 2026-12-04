@@ -345,6 +345,185 @@ fn try_spawn_background(cmd_name: &str, args: &[String], current_dir: &Path) -> 
     cmd.spawn().map_err(not_started)
 }
 
+/// Which output stream(s) to capture when spawning an external pipeline stage (PLAN-091 T-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamCapture {
+    Stdout,
+    Stderr,
+    Both,
+}
+
+/// Spawn an external command capturing `mode` (`Stdout`, `Stderr`, or `Both`).
+pub fn spawn_external_stream_with_mode(
+    input: &str,
+    current_dir: &Path,
+    stdin_data: Option<&str>,
+    mode: StreamCapture,
+) -> Result<ExternalStream> {
+    if mode == StreamCapture::Stdout {
+        return spawn_external_stream_impl(input, current_dir, stdin_data);
+    }
+
+    let parts = parse_command(input);
+    if parts.is_empty() {
+        return Err(miette!("empty command"));
+    }
+    let cmd_name = &parts[0];
+    let args = &parts[1..];
+
+    let direct = spawn_with_mode_direct(cmd_name, args, current_dir, stdin_data, mode);
+    if direct.is_ok() {
+        return direct;
+    }
+
+    #[cfg(windows)]
+    {
+        let ps_cmd = format!(
+            "{}{}",
+            cmd_name,
+            args.iter()
+                .map(|arg| format!(" \"{arg}\""))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        if let Ok(es) = spawn_with_mode_direct(
+            "powershell",
+            &["-NoProfile".into(), "-Command".into(), ps_cmd],
+            current_dir,
+            stdin_data,
+            mode,
+        ) {
+            return Ok(es);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        let shell_cmd = format!(
+            "{} {}",
+            cmd_name,
+            args.iter()
+                .map(|arg| format!("\"{}\"", arg.replace('"', "\\\"")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        for shell in &["sh", "bash", "zsh"] {
+            if let Ok(es) = spawn_with_mode_direct(
+                shell,
+                &["-c".into(), shell_cmd.clone()],
+                current_dir,
+                stdin_data,
+                mode,
+            ) {
+                return Ok(es);
+            }
+        }
+    }
+
+    direct
+}
+
+fn spawn_with_mode_direct(
+    cmd_name: &str,
+    args: &[String],
+    current_dir: &Path,
+    stdin_data: Option<&str>,
+    mode: StreamCapture,
+) -> Result<ExternalStream> {
+    let mut cmd = Command::new(cmd_name);
+    cmd.args(args).current_dir(current_dir);
+    match mode {
+        StreamCapture::Stdout => {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+        }
+        StreamCapture::Stderr => {
+            cmd.stdout(Stdio::inherit()).stderr(Stdio::piped());
+        }
+        StreamCapture::Both => {
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+    }
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    restore_sigint_in_child(&mut cmd);
+    let child = cmd.spawn().map_err(not_started)?;
+    let stdin_owned = stdin_data.map(str::to_string);
+    Ok(match mode {
+        StreamCapture::Stdout => match stdin_owned {
+            Some(d) => ExternalStream::new_with_stdin(child, d),
+            None => ExternalStream::new(child),
+        },
+        StreamCapture::Stderr => ExternalStream::from_stderr(child, stdin_owned),
+        StreamCapture::Both => ExternalStream::from_stdout_and_stderr(child, stdin_owned),
+    })
+}
+
+/// Execute an external command and return `(stdout, stderr, exit_code)` (for `complete` & `par-each --exec`).
+pub fn execute_external_complete(input: &str, current_dir: &Path) -> Result<(String, String, i32)> {
+    let parts = parse_command(input);
+    if parts.is_empty() {
+        return Err(miette!("empty command"));
+    }
+    let cmd_name = &parts[0];
+    let args = &parts[1..];
+
+    let mut cmd = Command::new(cmd_name);
+    cmd.args(args)
+        .current_dir(current_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    restore_sigint_in_child(&mut cmd);
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            {
+                let ps_cmd = format!(
+                    "{}{}",
+                    cmd_name,
+                    args.iter()
+                        .map(|arg| format!(" \"{arg}\""))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                let mut fb = Command::new("powershell");
+                fb.args(["-NoProfile", "-Command", &ps_cmd])
+                    .current_dir(current_dir)
+                    .stdin(Stdio::null());
+                restore_sigint_in_child(&mut fb);
+                fb.output().map_err(not_started)?
+            }
+            #[cfg(unix)]
+            {
+                let shell_cmd = format!(
+                    "{} {}",
+                    cmd_name,
+                    args.iter()
+                        .map(|arg| format!("\"{}\"", arg.replace('"', "\\\"")))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+                let mut fb = Command::new("sh");
+                fb.args(["-c", &shell_cmd])
+                    .current_dir(current_dir)
+                    .stdin(Stdio::null());
+                restore_sigint_in_child(&mut fb);
+                fb.output().map_err(not_started)?
+            }
+        }
+        Err(e) => return Err(not_started(e)),
+    };
+
+    Ok((
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+        output.status.code().unwrap_or(1),
+    ))
+}
+
 /// Internal: shared implementation for both spawn variants.
 fn spawn_external_stream_impl(
     input: &str,

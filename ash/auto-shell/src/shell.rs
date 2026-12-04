@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::{atomic::AtomicBool, Arc};
 
 use ash_core::parser::{
-    parse_chain, parse_env_prefixes, group_pipe_segments, parse_redirect, ChainOp, Redirect,
+    parse_chain, parse_env_prefixes, parse_redirect, ChainOp, Redirect,
     StderrRedirect,
 };
 use auto_lang::autovm_persistent::AutovmReplSession;
@@ -510,6 +510,20 @@ impl Shell {
             reg.register(Box::new(commands::update::UpdateCommand));
             reg.register(Box::new(commands::insert::InsertCommand));
             reg.register(Box::new(commands::each::EachCommand));
+            reg.register(Box::new(commands::par_each::ParEachCommand));
+            reg.register(Box::new(commands::parse::ParseCommand));
+            reg.register(Box::new(commands::detect_columns::DetectCommand::detect()));
+            reg.register(Box::new(commands::detect_columns::DetectCommand::detect_columns()));
+            reg.register(Box::new(commands::table_ops::FlattenCommand));
+            reg.register(Box::new(commands::table_ops::TransposeCommand));
+            reg.register(Box::new(commands::table_ops::RenameCommand));
+            reg.register(Box::new(commands::table_ops::RejectCommand));
+            reg.register(Box::new(commands::table_ops::CompactCommand));
+            reg.register(Box::new(commands::table_ops::DefaultCommand));
+            reg.register(Box::new(commands::table_ops::UpsertCommand));
+            reg.register(Box::new(commands::table_ops::JoinCommand));
+            reg.register(Box::new(commands::table_ops::MergeCommand));
+            reg.register(Box::new(commands::complete::CompleteCommand));
             // Batch 5: HTTP, datetime, utilities
             reg.register(Box::new(commands::http_get::HttpGetCommand));
             reg.register(Box::new(commands::http_post::HttpPostCommand));
@@ -1017,14 +1031,17 @@ impl Shell {
 
         if has_logic_ops {
             // Execute as a chain with short-circuit evaluation
-            let groups = group_pipe_segments(segments);
-            return self.execute_chain(&groups);
+            let groups = ash_core::parser::pipeline::group_pipe_stages(segments);
+            return self.execute_chain_stages(&groups);
         }
 
         // Simple pipeline (no &&/||)
-        let commands: Vec<String> = segments.into_iter().map(|s| s.command).collect();
-        if commands.len() > 1 {
-            return self.execute_pipeline_with_auto(&commands);
+        let has_multi = segments.len() > 1;
+        if has_multi {
+            let mut groups = ash_core::parser::pipeline::group_pipe_stages(segments);
+            if let Some((stages, _)) = groups.pop() {
+                return self.execute_pipeline_stages_with_auto(&stages);
+            }
         }
 
         // Create cmd parts
@@ -1946,26 +1963,15 @@ impl Shell {
     }
 
     /// Execute a command chain with short-circuit `&&` / `||` evaluation.
-    ///
-    /// Each element is a `(pipe_commands, next_operator)` pair:
-    /// - `pipe_commands` are executed as a pipeline (connected by `|`)
-    /// - `next_operator` determines whether the *next* group runs based on exit code
-    fn execute_chain(
+    fn execute_chain_stages(
         &mut self,
-        groups: &[(Vec<String>, Option<ChainOp>)],
+        groups: &[(Vec<ash_core::parser::pipeline::PipeStage>, Option<ChainOp>)],
     ) -> Result<Option<String>> {
         let mut last_success = true;
         let mut final_output: Option<String> = None;
-        // `prev_op` is the chain operator that PRECEDES the current group
-        // (i.e. the separator between the previous group and this one).
-        // groups[i].1 (next_op) is the operator AFTER group i, so for group i
-        // the preceding operator is groups[i-1].1.
         let mut prev_op: Option<ChainOp> = None;
 
-        for (pipe_cmds, next_op) in groups {
-            // Short-circuit based on the operator BEFORE this group:
-            // - && preceding: skip if previous failed
-            // - || preceding: skip if previous succeeded
+        for (pipe_stages, next_op) in groups {
             let skip = match prev_op {
                 Some(ChainOp::And) if !last_success => true,
                 Some(ChainOp::Or) if last_success => true,
@@ -1976,15 +1982,11 @@ impl Shell {
                 continue;
             }
 
-            // Execute this pipe group
-            let output = if pipe_cmds.len() == 1 {
-                self.execute_single_command(&pipe_cmds[0])?
+            let output = if pipe_stages.len() == 1 {
+                self.execute_single_command(&pipe_stages[0].command)?
             } else {
-                self.execute_pipeline_with_auto(pipe_cmds)?
+                self.execute_pipeline_stages_with_auto(pipe_stages)?
             };
-            // Print each segment's output immediately, like bash does
-            // (each command in a &&/|| chain outputs to stdout in real
-            // time, not just the last one).
             if let Some(ref s) = output {
                 print_command_output(s);
             }
@@ -1993,41 +1995,48 @@ impl Shell {
             prev_op = next_op.clone();
         }
 
-        // In capture mode (system()/execute_capture), the caller (host bridge)
-        // collects the output from the return value — it does NOT read what
-        // print_command_output wrote to stdout. Returning None here (the
-        // historical behavior to avoid double-printing in interactive mode)
-        // made `system("cmd || true")` return an empty string. So when
-        // bash_compat is set, return the last segment's output instead.
         if self.bash_compat {
             Ok(final_output)
         } else {
-            // Interactive: each segment already printed its output above.
-            // Returning final_output would cause the caller to print it again.
             Ok(None)
         }
     }
 
-    /// Execute a pipeline with Auto function support
-    fn execute_pipeline_with_auto(&mut self, commands: &[String]) -> Result<Option<String>> {
+    fn execute_pipeline_stages_with_auto(
+        &mut self,
+        stages: &[ash_core::parser::pipeline::PipeStage],
+    ) -> Result<Option<String>> {
         Ok(self
-            .execute_pipeline_to_atom(commands)?
+            .execute_pipeline_stages_to_atom(stages)?
             .map(|p| self.format_output(p)))
     }
 
     /// PLAN-082: the pipeline core of [`execute_pipeline_with_auto`], returning
     /// the final-stage [`AtomPipeline`] instead of formatted text.
-    /// `execute_query` reads the structured value off this; the rendering
-    /// wrapper keeps the legacy behavior.
     fn execute_pipeline_to_atom(
         &mut self,
         commands: &[String],
     ) -> Result<Option<AtomPipeline>> {
+        let stages: Vec<ash_core::parser::pipeline::PipeStage> = commands
+            .iter()
+            .map(|c| ash_core::parser::pipeline::PipeStage {
+                command: c.clone(),
+                out_stream: ash_core::parser::pipeline::PipeKind::Stdout,
+            })
+            .collect();
+        self.execute_pipeline_stages_to_atom(&stages)
+    }
+
+    fn execute_pipeline_stages_to_atom(
+        &mut self,
+        stages: &[ash_core::parser::pipeline::PipeStage],
+    ) -> Result<Option<AtomPipeline>> {
         use crate::cmd::{auto, builtin, external};
-
         use crate::parser::quote::parse_args;
+        use ash_core::cmd::external::StreamCapture;
+        use ash_core::parser::pipeline::PipeKind;
 
-        if commands.is_empty() {
+        if stages.is_empty() {
             return Ok(None);
         }
 
@@ -2090,8 +2099,10 @@ impl Shell {
             }};
         }
 
-        for (i, cmd) in commands.iter().enumerate() {
-            let is_last = i == commands.len() - 1;
+        for (i, stage) in stages.iter().enumerate() {
+            let cmd = &stage.command;
+            let out_stream = stage.out_stream;
+            let is_last = i == stages.len() - 1;
 
             // Parse command into parts
             let parts = parse_args(cmd);
@@ -2160,8 +2171,24 @@ impl Shell {
                         if parsed_args.help_requested {
                             return Ok(Some(AtomPipeline::text(signature.format_help())));
                         }
-                        let output = registered_cmd.run_atom(&parsed_args, input, self)?;
-                        input_pipeline = Some(output);
+                        match registered_cmd.run_atom(&parsed_args, input, self) {
+                            Ok(output) => {
+                                input_pipeline = Some(match out_stream {
+                                    PipeKind::Stderr => AtomPipeline::Empty,
+                                    PipeKind::Stdout | PipeKind::StdoutAndStderr => output,
+                                });
+                            }
+                            Err(e) => {
+                                if matches!(out_stream, PipeKind::Stderr | PipeKind::StdoutAndStderr)
+                                    && !is_last
+                                {
+                                    self.last_exit_code = 1;
+                                    input_pipeline = Some(AtomPipeline::text(format!("{e}")));
+                                } else {
+                                    return Err(e);
+                                }
+                            }
+                        }
                     }
                     Err(e) => return Err(e),
                 }
@@ -2178,9 +2205,13 @@ impl Shell {
             // connect them with a real OS pipe — no in-memory buffering needed.
             let prev_is_stream = input_pipeline
                 .as_ref()
-                .map_or(false, |p| p.is_external_stream());
+                .map_or(false, |p| match p {
+                    AtomPipeline::ExternalStream(es) => es.can_chain_raw_stdout(),
+                    _ => false,
+                });
 
             if prev_is_stream
+                && out_stream == PipeKind::Stdout
                 && !builtin::is_legacy_builtin(cmd_name)
                 && !self.has_auto_function(cmd_name)
             {
@@ -2219,10 +2250,16 @@ impl Shell {
                     output.map(|s| AtomPipeline::text(s))
                 } else {
                     // Spawn external command, piping upstream output to stdin
-                    let stream = external::spawn_external_stream_with_input(
+                    let capture = match out_stream {
+                        PipeKind::Stdout => StreamCapture::Stdout,
+                        PipeKind::Stderr => StreamCapture::Stderr,
+                        PipeKind::StdoutAndStderr => StreamCapture::Both,
+                    };
+                    let stream = external::spawn_external_stream_with_mode(
                         cmd,
                         &self.current_dir,
-                        input,
+                        Some(input),
+                        capture,
                     )?;
                     Some(AtomPipeline::ExternalStream(stream))
                 }
@@ -2235,7 +2272,17 @@ impl Shell {
                     output.map(|s| AtomPipeline::text(s))
                 } else {
                     // Spawn external command with streaming output
-                    let stream = external::spawn_external_stream(cmd, &self.current_dir)?;
+                    let capture = match out_stream {
+                        PipeKind::Stdout => StreamCapture::Stdout,
+                        PipeKind::Stderr => StreamCapture::Stderr,
+                        PipeKind::StdoutAndStderr => StreamCapture::Both,
+                    };
+                    let stream = external::spawn_external_stream_with_mode(
+                        cmd,
+                        &self.current_dir,
+                        None,
+                        capture,
+                    )?;
                     Some(AtomPipeline::ExternalStream(stream))
                 }
             };
@@ -2883,6 +2930,8 @@ impl Shell {
             if let Some(ref op) = seg.op {
                 match op {
                     ChainOp::Pipe => result.push_str(" | "),
+                    ChainOp::ErrPipe => result.push_str(" e| "),
+                    ChainOp::OutErrPipe => result.push_str(" o+e| "),
                     ChainOp::And => result.push_str(" && "),
                     ChainOp::Or => result.push_str(" || "),
                 }

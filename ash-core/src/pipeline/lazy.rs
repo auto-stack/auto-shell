@@ -12,7 +12,7 @@
 
 use auto_val::{Array, Obj, Value};
 
-use super::operators::{self, as_f64, compare, compare_order, get_field, AggOp, CmpOp, PipelineOp};
+use super::operators::{as_f64, compare, compare_order, get_field, AggOp, CmpOp, PipelineOp};
 
 /// Internal iteration state for a pipeline-breaking operator.
 ///
@@ -53,6 +53,16 @@ pub enum LazyNode {
         op: CmpOp,
         value: Value,
     },
+    /// Streaming: keep rows where all `(field, op, value)` conditions hold.
+    FilterAll {
+        input: Box<LazyNode>,
+        conditions: Vec<(String, CmpOp, Value)>,
+    },
+    /// Streaming: keep rows where any `(field, op, value)` condition holds.
+    FilterAny {
+        input: Box<LazyNode>,
+        conditions: Vec<(String, CmpOp, Value)>,
+    },
     /// Streaming: pass through at most `n` rows.
     Take {
         input: Box<LazyNode>,
@@ -63,11 +73,25 @@ pub enum LazyNode {
         input: Box<LazyNode>,
         fields: Vec<String>,
     },
+    /// Streaming: project each row to a single field value.
+    Map {
+        input: Box<LazyNode>,
+        field: String,
+    },
     /// Pipeline-breaking: sort all rows by `field` (descending if set).
     SortBy {
         state: Box<BreakState>,
         field: String,
         descending: bool,
+    },
+    /// Pipeline-breaking: keep only the last `n` rows via bounded ring buffer.
+    SkipBack {
+        state: Box<BreakState>,
+        n: usize,
+    },
+    /// Pipeline-breaking: reverse row order.
+    Reverse {
+        state: Box<BreakState>,
     },
     /// Pipeline-breaking: reduce all rows via `op`.
     Aggregate {
@@ -114,12 +138,9 @@ impl LazyNode {
 /// `build_lazy(ops, source).collect()` is equivalent to folding the eager
 /// [`operators::apply`] over the same ops on the same source.
 ///
-/// The 11 ops with a direct lazy representation (`Filter`, `Take`, `Select`,
-/// `SortBy`, and the aggregates `Count`/`Uniq`/`GroupBy`/`Sum`/`Avg`/`Min`/
-/// `Max`) build a true lazy chain. The remaining 5 (`FilterAll`/`FilterAny`/
-/// `Map`/`SkipBack`/`Reverse`) have no lazy node yet — they fall back to eager
-/// `apply`: the lazy chain built so far is collected, the unsupported op is
-/// applied eagerly, and the remaining ops continue lazily from that point.
+/// All 16 ops (`Filter`, `FilterAll`, `FilterAny`, `Take`, `SkipBack`, `Select`,
+/// `Map`, `SortBy`, `Reverse`, and the aggregates `Count`/`Uniq`/`GroupBy`/`Sum`/
+/// `Avg`/`Min`/`Max`) build a true lazy chain with zero eager fallback.
 /// Wrap a chain of [`PipelineOp`]s around an existing [`LazyNode`], building
 /// a pull-based iterator tree. Shared by [`build_lazy`] (materialized source)
 /// and [`build_lazy_from_iter`] (streaming source).
@@ -132,13 +153,32 @@ fn wrap_ops(mut node: LazyNode, ops: &[PipelineOp]) -> LazyNode {
                 op: *op,
                 value: value.clone(),
             },
+            PipelineOp::FilterAll { conditions } => LazyNode::FilterAll {
+                input: Box::new(node),
+                conditions: conditions.clone(),
+            },
+            PipelineOp::FilterAny { conditions } => LazyNode::FilterAny {
+                input: Box::new(node),
+                conditions: conditions.clone(),
+            },
             PipelineOp::Take(n) => LazyNode::Take {
                 input: Box::new(node),
                 n: *n,
             },
+            PipelineOp::SkipBack(n) => LazyNode::SkipBack {
+                state: Box::new(BreakState::pending(node)),
+                n: *n,
+            },
+            PipelineOp::Reverse => LazyNode::Reverse {
+                state: Box::new(BreakState::pending(node)),
+            },
             PipelineOp::Select { fields } => LazyNode::Select {
                 input: Box::new(node),
                 fields: fields.clone(),
+            },
+            PipelineOp::Map { field } => LazyNode::Map {
+                input: Box::new(node),
+                field: field.clone(),
             },
             PipelineOp::SortBy { field, descending } => LazyNode::SortBy {
                 state: Box::new(BreakState::pending(node)),
@@ -173,12 +213,6 @@ fn wrap_ops(mut node: LazyNode, ops: &[PipelineOp]) -> LazyNode {
                 state: Box::new(BreakState::pending(node)),
                 op: AggOp::Max(field.clone()),
             },
-            // Unsupported yet: fall back to eager apply on the materialized
-            // chain, then continue. (FilterAll/FilterAny/Map/SkipBack/Reverse)
-            other => {
-                let collected = node.collect();
-                LazyNode::from_vec(source_to_rows(operators::apply(other, &collected)))
-            }
         };
     }
     // Plan 031 M2.1: apply the predicate-pushdown optimization pass. Result of
@@ -285,6 +319,62 @@ pub fn predicate_pushdown(node: LazyNode) -> LazyNode {
         // pushdown value comes from moving filters below/around selects.
 
         // Recurse into streaming children of other nodes; do NOT cross sort/agg.
+        LazyNode::FilterAll { input, conditions } => {
+            let input = predicate_pushdown(*input);
+            if let LazyNode::Select { input: sel_input, fields } = input {
+                if conditions
+                    .iter()
+                    .all(|(f, _, _)| fields.iter().any(|sf| sf == f))
+                {
+                    return LazyNode::Select {
+                        input: Box::new(LazyNode::FilterAll {
+                            input: sel_input,
+                            conditions,
+                        }),
+                        fields,
+                    };
+                }
+                return LazyNode::FilterAll {
+                    input: Box::new(LazyNode::Select {
+                        input: sel_input,
+                        fields,
+                    }),
+                    conditions,
+                };
+            }
+            LazyNode::FilterAll {
+                input: Box::new(input),
+                conditions,
+            }
+        }
+        LazyNode::FilterAny { input, conditions } => {
+            let input = predicate_pushdown(*input);
+            if let LazyNode::Select { input: sel_input, fields } = input {
+                if conditions
+                    .iter()
+                    .all(|(f, _, _)| fields.iter().any(|sf| sf == f))
+                {
+                    return LazyNode::Select {
+                        input: Box::new(LazyNode::FilterAny {
+                            input: sel_input,
+                            conditions,
+                        }),
+                        fields,
+                    };
+                }
+                return LazyNode::FilterAny {
+                    input: Box::new(LazyNode::Select {
+                        input: sel_input,
+                        fields,
+                    }),
+                    conditions,
+                };
+            }
+            LazyNode::FilterAny {
+                input: Box::new(input),
+                conditions,
+            }
+        }
         LazyNode::Take { input, n } => LazyNode::Take {
             input: Box::new(predicate_pushdown(*input)),
             n,
@@ -293,7 +383,11 @@ pub fn predicate_pushdown(node: LazyNode) -> LazyNode {
             input: Box::new(predicate_pushdown(*input)),
             fields,
         },
-        // SortBy/Aggregate are pipeline-breaking: stop, do not recurse.
+        LazyNode::Map { input, field } => LazyNode::Map {
+            input: Box::new(predicate_pushdown(*input)),
+            field,
+        },
+        // SortBy/Aggregate/SkipBack/Reverse are pipeline-breaking: stop, do not recurse.
         other => other,
     }
 }
@@ -315,6 +409,30 @@ impl Iterator for LazyNode {
                 None
             }
 
+            LazyNode::FilterAll { input, conditions } => {
+                while let Some(item) = input.next() {
+                    if conditions
+                        .iter()
+                        .all(|(f, op, v)| compare(&get_field(&item, f), *op, v))
+                    {
+                        return Some(item);
+                    }
+                }
+                None
+            }
+
+            LazyNode::FilterAny { input, conditions } => {
+                while let Some(item) = input.next() {
+                    if conditions
+                        .iter()
+                        .any(|(f, op, v)| compare(&get_field(&item, f), *op, v))
+                    {
+                        return Some(item);
+                    }
+                }
+                None
+            }
+
             LazyNode::Take { input, n } => {
                 if *n == 0 {
                     return None;
@@ -325,6 +443,56 @@ impl Iterator for LazyNode {
 
             LazyNode::Select { input, fields } => {
                 input.next().map(|item| project(&item, fields))
+            }
+
+            LazyNode::Map { input, field } => {
+                input.next().map(|item| get_field(&item, field))
+            }
+
+            LazyNode::SkipBack { state, n } => {
+                let n = *n;
+                let iter = match state.as_mut() {
+                    BreakState::Pending(upstream) => {
+                        let mut ring = std::collections::VecDeque::with_capacity(n);
+                        while let Some(v) = upstream.next() {
+                            if n == 0 {
+                                continue;
+                            }
+                            if ring.len() == n {
+                                ring.pop_front();
+                            }
+                            ring.push_back(v);
+                        }
+                        Vec::from(ring).into_iter()
+                    }
+                    BreakState::Done(iter) => return iter.next(),
+                };
+                *state = Box::new(BreakState::Done(iter));
+                if let BreakState::Done(iter) = state.as_mut() {
+                    iter.next()
+                } else {
+                    None
+                }
+            }
+
+            LazyNode::Reverse { state } => {
+                let iter = match state.as_mut() {
+                    BreakState::Pending(upstream) => {
+                        let mut rows: Vec<Value> = Vec::new();
+                        while let Some(v) = upstream.next() {
+                            rows.push(v);
+                        }
+                        rows.reverse();
+                        rows.into_iter()
+                    }
+                    BreakState::Done(iter) => return iter.next(),
+                };
+                *state = Box::new(BreakState::Done(iter));
+                if let BreakState::Done(iter) = state.as_mut() {
+                    iter.next()
+                } else {
+                    None
+                }
             }
 
             LazyNode::SortBy { state, field, descending } => {
@@ -450,6 +618,7 @@ fn run_aggregate(op: &AggOp, rows: &[Value]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::operators;
     use super::*;
     use auto_val::Obj;
 

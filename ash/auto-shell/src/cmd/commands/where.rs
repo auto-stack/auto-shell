@@ -1,8 +1,19 @@
-use crate::cmd::{Command, PipelineData, Signature};
-use crate::shell::Shell;
-use crate::cmd::ShellContext;
-use ash_core::pipeline::AtomPipeline;
-use auto_val::{Value, Array};
+//! `where` command — Nushell-grade structured predicate filter (PLAN-091 T-02).
+//!
+//! Supports:
+//! - Leading-dot or bare nested field paths (`size`, `.size`, `meta.size`, `.meta.size`)
+//! - Numeric (`Int`, `I64`, `Float`, `Double`, `Uint`, `USize`), `Bool`, `Str`,
+//!   first-class `Filesize`/`Duration` units (`10kb`, `10mb`, `5sec`), list `[a, b]`
+//! - Operators: `==`, `!=`, `<`, `>`, `<=`, `>=`, `=~`, `!~`, `in`, `not-in`,
+//!   `contains`, `starts-with`, `ends-with`
+//! - Compound `and` / `or` conditions
+
+use crate::cmd::parser::ParsedArgs;
+use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use ash_core::parser::pipe_stages::parse_value_literal;
+use ash_core::pipeline::operators::{compare, get_field, CmpOp};
+use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
+use auto_val::{Array, Value};
 use miette::Result;
 
 pub struct WhereCommand;
@@ -14,40 +25,26 @@ impl Command for WhereCommand {
 
     fn signature(&self) -> Signature {
         Signature::new("where", "Filter objects in pipeline based on condition")
-            .required("field", "Field name to compare")
-            .required("operator", "Comparison operator (==, !=, <, >, <=, >=)")
-            .required("value", "Value to compare against")
+            .required("field", "Field name or path to compare (e.g. .size or meta.size)")
+            .required(
+                "operator",
+                "Operator (==, !=, <, >, <=, >=, =~, !~, in, not-in, contains, starts-with, ends-with)",
+            )
+            .required("value", "Value, unit literal, regex, or [list] to compare against")
+            .passthrough_flags()
     }
 
     fn run(
         &self,
-        args: &crate::cmd::parser::ParsedArgs,
+        args: &ParsedArgs,
         input: PipelineData,
         _shell: &mut dyn ShellContext,
     ) -> Result<PipelineData> {
-        if args.positionals.len() < 3 {
-            miette::bail!("where: requires field, operator, and value arguments");
-        }
-
-        let field = args.positionals[0].clone();
-        let operator = args.positionals[1].clone();
-        let value_str = args.positionals[2].clone();
-
+        let pred = parse_where_predicate(&args.positionals)?;
         match input {
             PipelineData::Value(Value::Array(arr)) => {
-                let mut result = Array::new();
-
-                for item in arr.iter() {
-                    if let Value::Obj(obj) = item {
-                        if let Some(ref field_value) = obj.get(field.as_str()) {
-                            if compare_values(field_value, operator.as_str(), value_str.as_str()) {
-                                result.push(item.clone());
-                            }
-                        }
-                    }
-                }
-
-                Ok(PipelineData::from_value(Value::Array(result)))
+                let filtered = filter_array(&arr, &pred);
+                Ok(PipelineData::from_value(Value::Array(filtered)))
             }
             PipelineData::Value(_) => {
                 miette::bail!("where: input must be an array of objects");
@@ -60,55 +57,122 @@ impl Command for WhereCommand {
 
     fn run_atom(
         &self,
-        args: &crate::cmd::parser::ParsedArgs,
+        args: &ParsedArgs,
         input: AtomPipeline,
-        shell: &mut dyn ShellContext,
+        _shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy_out))
-    }
-}
-
-/// Compare a field value with a string value using the specified operator
-fn compare_values(field_value: &Value, operator: &str, value_str: &str) -> bool {
-    match operator {
-        "==" => field_matches(field_value, value_str),
-        "!=" => !field_matches(field_value, value_str),
-        _ => {
-            // For numeric comparisons, try to parse as numbers
-            match (field_value, value_str.parse::<i64>()) {
-                (Value::Int(fv), Ok(rv)) => match operator {
-                    "<" => *fv < rv as i32,
-                    ">" => *fv > rv as i32,
-                    "<=" => *fv <= rv as i32,
-                    ">=" => *fv >= rv as i32,
-                    _ => false,
-                },
-                _ => false,
+        let pred = parse_where_predicate(&args.positionals)?;
+        match input {
+            AtomPipeline::Atom(atom) => {
+                let atom_type = atom.atom_type;
+                match atom.value {
+                    Value::Array(arr) => {
+                        let filtered = filter_array(&arr, &pred);
+                        Ok(AtomPipeline::from_atom(Atom::new(
+                            Value::Array(filtered),
+                            atom_type,
+                        )))
+                    }
+                    _ => miette::bail!("where: input must be an array of objects"),
+                }
             }
+            AtomPipeline::Stream(mut stream) => {
+                let items: Vec<Value> = stream
+                    .collect_remaining()
+                    .into_iter()
+                    .map(|a| a.value)
+                    .collect();
+                let arr = Array::from_vec(items);
+                let filtered = filter_array(&arr, &pred);
+                Ok(AtomPipeline::from_atom(Atom::new(
+                    Value::Array(filtered),
+                    AtomType::Table,
+                )))
+            }
+            AtomPipeline::Text(_) | AtomPipeline::ExternalStream(_) | AtomPipeline::Code { .. } => {
+                miette::bail!("where: cannot filter text input")
+            }
+            AtomPipeline::Empty => Ok(AtomPipeline::Empty),
         }
     }
 }
 
-/// Check if a field value matches a string value
-fn field_matches(field_value: &Value, value_str: &str) -> bool {
-    match field_value {
-        Value::Str(s) => s.as_str() == value_str,
-        Value::Int(i) => {
-            if let Ok(num) = value_str.parse::<i32>() {
-                *i == num
-            } else {
-                false
-            }
+enum WherePred {
+    Single(String, CmpOp, Value),
+    And(Vec<(String, CmpOp, Value)>),
+    Or(Vec<(String, CmpOp, Value)>),
+}
+
+impl WherePred {
+    fn matches(&self, item: &Value) -> bool {
+        match self {
+            WherePred::Single(f, op, v) => compare(&get_field(item, f), *op, v),
+            WherePred::And(conds) => conds
+                .iter()
+                .all(|(f, op, v)| compare(&get_field(item, f), *op, v)),
+            WherePred::Or(conds) => conds
+                .iter()
+                .any(|(f, op, v)| compare(&get_field(item, f), *op, v)),
         }
-        Value::Bool(b) => {
-            if let Ok(bool_val) = value_str.parse::<bool>() {
-                *b == bool_val
-            } else {
-                false
+    }
+}
+
+fn filter_array(arr: &Array, pred: &WherePred) -> Array {
+    let items: Vec<Value> = arr.iter().filter(|item| pred.matches(item)).cloned().collect();
+    Array::from_vec(items)
+}
+
+fn parse_where_predicate(tokens: &[String]) -> Result<WherePred> {
+    if tokens.len() < 3 {
+        miette::bail!("where: requires field, operator, and value arguments");
+    }
+
+    // Split on top-level `and` / `or` keywords
+    let mut clauses: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut is_and = false;
+    let mut is_or = false;
+
+    for tok in tokens {
+        if tok == "and" && current.len() >= 3 {
+            if is_or {
+                miette::bail!("where: cannot mix `and` and `or` in a single expression");
             }
+            is_and = true;
+            clauses.push(std::mem::take(&mut current));
+        } else if tok == "or" && current.len() >= 3 {
+            if is_and {
+                miette::bail!("where: cannot mix `and` and `or` in a single expression");
+            }
+            is_or = true;
+            clauses.push(std::mem::take(&mut current));
+        } else {
+            current.push(tok.clone());
         }
-        _ => false,
+    }
+    if !current.is_empty() {
+        clauses.push(current);
+    }
+
+    let mut parsed = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        if clause.len() < 3 {
+            miette::bail!("where: incomplete condition `{}`", clause.join(" "));
+        }
+        let field = clause[0].strip_prefix('.').unwrap_or(&clause[0]).to_string();
+        let op = CmpOp::from_str(&clause[1])
+            .ok_or_else(|| miette::miette!("where: unsupported operator `{}`", clause[1]))?;
+        let raw_val = clause[2..].join(" ");
+        let val = parse_value_literal(&raw_val);
+        parsed.push((field, op, val));
+    }
+
+    if parsed.len() == 1 {
+        let (f, o, v) = parsed.pop().unwrap();
+        Ok(WherePred::Single(f, o, v))
+    } else if is_or {
+        Ok(WherePred::Or(parsed))
+    } else {
+        Ok(WherePred::And(parsed))
     }
 }

@@ -1,16 +1,13 @@
-//! tail command - Display last lines of files
-//!
-//! Shows the last N lines (default 10) or N bytes of a file or pipeline input.
-//! Follow mode (-f) is stubbed as a future feature.
+//! tail command - Display last lines or bytes of files (streaming ring buffer / Seek, PLAN-091 T-04)
 
-use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
-use crate::cmd::ShellContext;
+use crate::cmd::{Command, PipelineData, ShellContext, Signature};
 use ash_core::pipeline::{Atom, AtomPipeline};
-use auto_val::Value;
+use auto_val::{Array, Value};
 use miette::{IntoDiagnostic, Result};
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
 pub struct TailCommand;
 
@@ -20,10 +17,10 @@ impl Command for TailCommand {
     }
 
     fn signature(&self) -> Signature {
-        Signature::new("tail", "Display the last lines of a file")
+        Signature::new("tail", "Display the last lines of a file or pipeline")
             .optional("file", "File to read (default: pipeline input)")
-            .flag_with_short("lines", 'n', "Number of lines to show (default: 10)")
-            .flag_with_short("bytes", 'c', "Number of bytes to show")
+            .option_with_short("lines", 'n', "Number of lines to show (default: 10)")
+            .option_with_short("bytes", 'c', "Number of bytes to show")
             .flag_with_short("follow", 'f', "Follow file changes (stub)")
     }
 
@@ -34,28 +31,39 @@ impl Command for TailCommand {
         shell: &mut dyn ShellContext,
     ) -> Result<PipelineData> {
         let _follow = args.has_flag("follow");
-        let num_lines: usize = 10; // default
+        let num_lines = resolve_count(args, "lines", 10);
+        let num_bytes = args.get_option("bytes").and_then(|s| s.parse::<usize>().ok());
 
-        let num_bytes: Option<usize> = args.named.get("bytes")
-            .and_then(|s| s.parse().ok());
+        if let Some(path_str) = find_file_arg(args) {
+            let path = shell.resolve_path(path_str, false)?;
+            let file = File::open(&path)
+                .into_diagnostic()
+                .map_err(|e| miette::miette!("tail: {}: {}", path_str, e))?;
+            let result = if let Some(bytes) = num_bytes {
+                read_last_bytes(file, bytes)?
+            } else {
+                read_last_lines(BufReader::new(file).lines().filter_map(|r| r.ok()), num_lines)
+            };
+            return Ok(PipelineData::from_text(result));
+        }
 
-        let content = read_tail_content(args, &input, shell)?;
+        let content = match input {
+            PipelineData::Text(s) => s,
+            PipelineData::Value(Value::Str(s)) => s.to_string(),
+            PipelineData::Value(Value::String(s)) => s.to_string(),
+            _ => miette::bail!("tail: no file argument and no pipeline input"),
+        };
 
         let result = if let Some(bytes) = num_bytes {
-            // -c: byte mode — take last N bytes
             let total = content.len();
             if bytes >= total {
                 content
             } else {
-                content[total - bytes..].to_string()
+                String::from_utf8_lossy(&content.as_bytes()[total - bytes..]).into_owned()
             }
         } else {
-            // -n: line mode
-            let all_lines: Vec<&str> = content.lines().collect();
-            let skip = all_lines.len().saturating_sub(num_lines);
-            all_lines[skip..].join("\n")
+            read_last_lines(content.lines().map(String::from), num_lines)
         };
-
         Ok(PipelineData::from_text(result))
     }
 
@@ -65,39 +73,109 @@ impl Command for TailCommand {
         input: AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::text(text)))
+        let num_lines = resolve_count(args, "lines", 10);
+        let num_bytes = args.get_option("bytes").and_then(|s| s.parse::<usize>().ok());
+
+        if let Some(path_str) = find_file_arg(args) {
+            let path = shell.resolve_path(path_str, false)?;
+            let file = File::open(&path)
+                .into_diagnostic()
+                .map_err(|e| miette::miette!("tail: {}: {}", path_str, e))?;
+            let result = if let Some(bytes) = num_bytes {
+                read_last_bytes(file, bytes)?
+            } else {
+                read_last_lines(BufReader::new(file).lines().filter_map(|r| r.ok()), num_lines)
+            };
+            return Ok(AtomPipeline::text(result));
+        }
+
+        match input {
+            AtomPipeline::ExternalStream(es) if num_bytes.is_none() => {
+                let result = read_last_lines(es.lines().filter_map(|r| r.ok()), num_lines);
+                Ok(AtomPipeline::text(result))
+            }
+            AtomPipeline::Atom(atom) if num_bytes.is_none() => match atom.value {
+                Value::Array(arr) => {
+                    let skip = arr.len().saturating_sub(num_lines);
+                    let items: Vec<Value> = arr.iter().skip(skip).cloned().collect();
+                    Ok(AtomPipeline::from_atom(Atom::new(
+                        Value::Array(Array::from_vec(items)),
+                        atom.atom_type,
+                    )))
+                }
+                Value::Str(s) => Ok(AtomPipeline::text(read_last_lines(
+                    s.lines().map(String::from),
+                    num_lines,
+                ))),
+                Value::String(s) => Ok(AtomPipeline::text(read_last_lines(
+                    s.as_str().lines().map(String::from),
+                    num_lines,
+                ))),
+                other => miette::bail!("tail: cannot take lines from {:?}", other),
+            },
+            other => {
+                let text = other.into_text();
+                if text.is_empty() {
+                    miette::bail!("tail: no file argument and no pipeline input");
+                }
+                let result = if let Some(bytes) = num_bytes {
+                    let total = text.len();
+                    if bytes >= total {
+                        text
+                    } else {
+                        String::from_utf8_lossy(&text.as_bytes()[total - bytes..]).into_owned()
+                    }
+                } else {
+                    read_last_lines(text.lines().map(String::from), num_lines)
+                };
+                Ok(AtomPipeline::text(result))
+            }
+        }
     }
 }
 
-/// Read content from file argument or pipeline input.
-fn read_tail_content(
-    args: &ParsedArgs,
-    input: &PipelineData,
-    shell: &mut dyn ShellContext,
-) -> Result<String> {
-    let file_arg = args.positionals.iter().find(|p| {
-        !p.parse::<usize>().is_ok()
-    });
+fn resolve_count(args: &ParsedArgs, key: &str, default: usize) -> usize {
+    args.get_option(key)
+        .and_then(|s| s.parse().ok())
+        .or_else(|| {
+            args.positionals
+                .iter()
+                .find_map(|p| p.parse::<usize>().ok())
+        })
+        .unwrap_or(default)
+}
 
-    if let Some(path_str) = file_arg {
-        let path = if std::path::Path::new(path_str).is_absolute() {
-            PathBuf::from(path_str)
-        } else {
-            shell.pwd().join(path_str)
-        };
-        std::fs::read_to_string(&path)
-            .into_diagnostic()
-            .map_err(|e| miette::miette!("tail: {}: {}", path_str, e))
-    } else {
-        match input {
-            PipelineData::Text(s) => Ok(s.clone()),
-            PipelineData::Value(Value::Str(s)) => Ok(s.as_str().to_string()),
-            _ => miette::bail!("tail: no file argument and no pipeline input"),
-        }
+fn find_file_arg(args: &ParsedArgs) -> Option<&str> {
+    args.positionals
+        .iter()
+        .find(|p| p.parse::<usize>().is_err())
+        .map(|s| s.as_str())
+}
+
+fn read_last_lines(lines: impl Iterator<Item = String>, n: usize) -> String {
+    if n == 0 {
+        return String::new();
     }
+    let mut ring = VecDeque::with_capacity(n);
+    for line in lines {
+        if ring.len() == n {
+            ring.pop_front();
+        }
+        ring.push_back(line);
+    }
+    Vec::from(ring).join("\n")
+}
+
+fn read_last_bytes(mut file: File, n: usize) -> Result<String> {
+    if n == 0 {
+        return Ok(String::new());
+    }
+    let len = file.metadata().into_diagnostic()?.len();
+    let offset = len.saturating_sub(n as u64);
+    file.seek(SeekFrom::Start(offset)).into_diagnostic()?;
+    let mut buf = Vec::with_capacity((len - offset).min(64 * 1024) as usize);
+    file.read_to_end(&mut buf).into_diagnostic()?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(test)]
@@ -113,31 +191,7 @@ mod tests {
     #[test]
     fn test_tail_lines() {
         let content = "line1\nline2\nline3\nline4\nline5";
-        let all_lines: Vec<&str> = content.lines().collect();
-        let skip = all_lines.len().saturating_sub(3);
-        let result: Vec<&&str> = all_lines[skip..].iter().collect();
-        assert_eq!(result.len(), 3);
-    }
-
-    #[test]
-    fn test_tail_default() {
-        let content = "line1\nline2\nline3\nline4\nline5";
-        let all_lines: Vec<&str> = content.lines().collect();
-        let skip = all_lines.len().saturating_sub(10);
-        assert_eq!(skip, 0); // fewer than 10 lines, show all
-        assert_eq!(all_lines.len(), 5);
-    }
-
-    #[test]
-    fn test_tail_bytes() {
-        let content = "hello world";
-        let total = content.len();
-        let bytes = 5;
-        let result = if bytes >= total {
-            content.to_string()
-        } else {
-            content[total - bytes..].to_string()
-        };
-        assert_eq!(result, "world");
+        let result = read_last_lines(content.lines().map(String::from), 3);
+        assert_eq!(result, "line3\nline4\nline5");
     }
 }
