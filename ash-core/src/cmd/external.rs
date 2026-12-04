@@ -5,6 +5,38 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 
 use crate::pipeline::ExternalStream;
 
+/// Session-scoped environment deltas injected into child processes (PLAN-092 T-01).
+#[derive(Debug, Clone, Default)]
+pub struct ProcessEnv {
+    pub set: Vec<(String, String)>,
+    pub remove: Vec<String>,
+}
+
+impl ProcessEnv {
+    pub fn apply_to(&self, cmd: &mut Command) {
+        for key in &self.remove {
+            cmd.env_remove(key);
+        }
+        for (k, v) in &self.set {
+            cmd.env(k, v);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn set_new_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            setpgid(0, 0);
+            Ok(())
+        });
+    }
+}
+
 /// A process that could not be started: the program, or the path to it, does
 /// not exist. The io error's text is kept as it was, so nothing visible
 /// changes; the type is what lets a caller tell this from a program that ran
@@ -53,6 +85,15 @@ pub fn execute_external_tailed(
     current_dir: &Path,
     tx: &std::sync::mpsc::Sender<String>,
 ) -> Result<Option<String>> {
+    execute_external_tailed_with_env(input, current_dir, tx, &ProcessEnv::default())
+}
+
+pub fn execute_external_tailed_with_env(
+    input: &str,
+    current_dir: &Path,
+    tx: &std::sync::mpsc::Sender<String>,
+    env: &ProcessEnv,
+) -> Result<Option<String>> {
     let parts = parse_command(input);
     if parts.is_empty() {
         return Ok(None);
@@ -65,6 +106,7 @@ pub fn execute_external_tailed(
         .current_dir(current_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    env.apply_to(&mut cmd);
     restore_sigint_in_child(&mut cmd);
 
     let mut child = match cmd.spawn() {
@@ -75,7 +117,7 @@ pub fn execute_external_tailed(
             #[cfg(windows)]
             {
                 if let Ok(ps_result) =
-                    try_execute_powershell(cmd_name, args, current_dir, false)
+                    try_execute_powershell(cmd_name, args, current_dir, false, env)
                 {
                     return Ok(ps_result);
                 }
@@ -84,7 +126,7 @@ pub fn execute_external_tailed(
             {
                 for shell in &["sh", "bash", "zsh"] {
                     if let Ok(shell_result) =
-                        try_execute_with_shell(cmd_name, args, current_dir, shell, false)
+                        try_execute_with_shell(cmd_name, args, current_dir, shell, false, env)
                     {
                         return Ok(shell_result);
                     }
@@ -147,19 +189,32 @@ pub fn execute_external_tailed(
 /// On Windows: Tries command directly → PowerShell → CMD
 /// On Unix: Tries command directly → sh (or bash/zsh if available)
 pub fn execute_external(input: &str, current_dir: &Path, capture_output: bool) -> Result<Option<String>> {
-    execute_external_if(input, current_dir, capture_output, &|_| true)
+    execute_external_if_with_env(input, current_dir, capture_output, &ProcessEnv::default(), &|_| true)
 }
 
-/// [`execute_external`], asking `retry` before a platform fallback replaces
-/// a direct attempt that failed. `retry` sees the direct attempt's error and
-/// answers whether the command may run again through PowerShell or CMD; a
-/// caller that interrupts the command (a cancelled run) or that must not let
-/// its effects happen twice answers false, and the direct attempt's error
-/// comes back.
+pub fn execute_external_with_env(
+    input: &str,
+    current_dir: &Path,
+    capture_output: bool,
+    env: &ProcessEnv,
+) -> Result<Option<String>> {
+    execute_external_if_with_env(input, current_dir, capture_output, env, &|_| true)
+}
+
 pub fn execute_external_if(
     input: &str,
     current_dir: &Path,
     capture_output: bool,
+    retry: &dyn Fn(&miette::Report) -> bool,
+) -> Result<Option<String>> {
+    execute_external_if_with_env(input, current_dir, capture_output, &ProcessEnv::default(), retry)
+}
+
+pub fn execute_external_if_with_env(
+    input: &str,
+    current_dir: &Path,
+    capture_output: bool,
+    env: &ProcessEnv,
     retry: &dyn Fn(&miette::Report) -> bool,
 ) -> Result<Option<String>> {
     // Parse command and arguments
@@ -173,14 +228,16 @@ pub fn execute_external_if(
     let args = &parts[1..];
 
     // Try to execute the command directly first
-    let direct_result = try_execute_command(cmd_name, args, current_dir, capture_output);
+    let direct_result = try_execute_command(cmd_name, args, current_dir, capture_output, env);
 
     // If direct execution failed, try platform-specific fallbacks
     if direct_result.as_ref().is_err_and(retry) {
         #[cfg(windows)]
         {
             // Windows: Try PowerShell, then CMD
-            if let Ok(ps_result) = try_execute_powershell(cmd_name, args, current_dir, capture_output) {
+            if let Ok(ps_result) =
+                try_execute_powershell(cmd_name, args, current_dir, capture_output, env)
+            {
                 return Ok(ps_result);
             }
             // Note: We could try CMD here, but most things that work in CMD also work in PowerShell
@@ -190,7 +247,8 @@ pub fn execute_external_if(
         {
             // Unix: Try sh, then bash, then zsh
             for shell in &["sh", "bash", "zsh"] {
-                if let Ok(shell_result) = try_execute_with_shell(cmd_name, args, current_dir, shell, capture_output)
+                if let Ok(shell_result) =
+                    try_execute_with_shell(cmd_name, args, current_dir, shell, capture_output, env)
                 {
                     return Ok(shell_result);
                 }
@@ -210,7 +268,7 @@ pub fn execute_external_if(
 /// Stderr is inherited (goes to terminal) so the user can see error
 /// messages in real time.
 pub fn spawn_external_stream(input: &str, current_dir: &Path) -> Result<ExternalStream> {
-    spawn_external_stream_impl(input, current_dir, None)
+    spawn_external_stream_impl(input, current_dir, None, &ProcessEnv::default())
 }
 
 /// Spawn an external command with stdin data, returning a streaming ExternalStream.
@@ -223,7 +281,7 @@ pub fn spawn_external_stream_with_input(
     current_dir: &Path,
     stdin_data: &str,
 ) -> Result<ExternalStream> {
-    spawn_external_stream_impl(input, current_dir, Some(stdin_data))
+    spawn_external_stream_impl(input, current_dir, Some(stdin_data), &ProcessEnv::default())
 }
 
 /// Spawn an external command with its stdin connected directly to a previous
@@ -237,6 +295,15 @@ pub fn spawn_external_chained(
     input: &str,
     current_dir: &Path,
     stdin_source: ChildStdout,
+) -> Result<ExternalStream> {
+    spawn_external_chained_with_env(input, current_dir, stdin_source, &ProcessEnv::default())
+}
+
+pub fn spawn_external_chained_with_env(
+    input: &str,
+    current_dir: &Path,
+    stdin_source: ChildStdout,
+    env: &ProcessEnv,
 ) -> Result<ExternalStream> {
     let parts = parse_command(input);
 
@@ -255,6 +322,7 @@ pub fn spawn_external_chained(
         .stdin(Stdio::from(stdin_source)) // OS pipe: prev stdout → this stdin
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    env.apply_to(&mut cmd);
 
     restore_sigint_in_child(&mut cmd);
     let child = cmd.spawn().map_err(not_started)?;
@@ -262,11 +330,15 @@ pub fn spawn_external_chained(
 }
 
 /// Spawn an external command in the background (for `cmd &` syntax).
-///
-/// The child process inherits stdout/stderr (so output still goes to the
-/// terminal) but has stdin set to null (no input). The caller receives the
-/// raw `Child` handle for job-control tracking — we do **not** wait for it.
 pub fn spawn_external_background(input: &str, current_dir: &Path) -> Result<Child> {
+    spawn_external_background_with_env(input, current_dir, &ProcessEnv::default())
+}
+
+pub fn spawn_external_background_with_env(
+    input: &str,
+    current_dir: &Path,
+    env: &ProcessEnv,
+) -> Result<Child> {
     let parts = parse_command(input);
 
     if parts.is_empty() {
@@ -277,7 +349,7 @@ pub fn spawn_external_background(input: &str, current_dir: &Path) -> Result<Chil
     let args = &parts[1..];
 
     // Try direct spawn first
-    let direct = try_spawn_background(cmd_name, args, current_dir);
+    let direct = try_spawn_background(cmd_name, args, current_dir, env);
     if direct.is_ok() {
         return direct;
     }
@@ -299,6 +371,7 @@ pub fn spawn_external_background(input: &str, current_dir: &Path) -> Result<Chil
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        env.apply_to(&mut cmd);
         restore_sigint_in_child(&mut cmd);
         if let Ok(child) = cmd.spawn().map_err(not_started) {
             return Ok(child);
@@ -323,6 +396,8 @@ pub fn spawn_external_background(input: &str, current_dir: &Path) -> Result<Chil
                 .stdin(Stdio::null())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit());
+            env.apply_to(&mut cmd);
+            set_new_process_group(&mut cmd);
             restore_sigint_in_child(&mut cmd);
             if let Ok(child) = cmd.spawn().map_err(not_started) {
                 return Ok(child);
@@ -334,13 +409,21 @@ pub fn spawn_external_background(input: &str, current_dir: &Path) -> Result<Chil
 }
 
 /// Try to spawn a background command directly.
-fn try_spawn_background(cmd_name: &str, args: &[String], current_dir: &Path) -> Result<Child> {
+fn try_spawn_background(
+    cmd_name: &str,
+    args: &[String],
+    current_dir: &Path,
+    env: &ProcessEnv,
+) -> Result<Child> {
     let mut cmd = Command::new(cmd_name);
     cmd.args(args)
         .current_dir(current_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    env.apply_to(&mut cmd);
+    #[cfg(unix)]
+    set_new_process_group(&mut cmd);
     restore_sigint_in_child(&mut cmd);
     cmd.spawn().map_err(not_started)
 }
@@ -360,8 +443,18 @@ pub fn spawn_external_stream_with_mode(
     stdin_data: Option<&str>,
     mode: StreamCapture,
 ) -> Result<ExternalStream> {
+    spawn_external_stream_with_mode_env(input, current_dir, stdin_data, mode, &ProcessEnv::default())
+}
+
+pub fn spawn_external_stream_with_mode_env(
+    input: &str,
+    current_dir: &Path,
+    stdin_data: Option<&str>,
+    mode: StreamCapture,
+    env: &ProcessEnv,
+) -> Result<ExternalStream> {
     if mode == StreamCapture::Stdout {
-        return spawn_external_stream_impl(input, current_dir, stdin_data);
+        return spawn_external_stream_impl(input, current_dir, stdin_data, env);
     }
 
     let parts = parse_command(input);
@@ -371,7 +464,7 @@ pub fn spawn_external_stream_with_mode(
     let cmd_name = &parts[0];
     let args = &parts[1..];
 
-    let direct = spawn_with_mode_direct(cmd_name, args, current_dir, stdin_data, mode);
+    let direct = spawn_with_mode_direct(cmd_name, args, current_dir, stdin_data, mode, env);
     if direct.is_ok() {
         return direct;
     }
@@ -392,6 +485,7 @@ pub fn spawn_external_stream_with_mode(
             current_dir,
             stdin_data,
             mode,
+            env,
         ) {
             return Ok(es);
         }
@@ -414,6 +508,7 @@ pub fn spawn_external_stream_with_mode(
                 current_dir,
                 stdin_data,
                 mode,
+                env,
             ) {
                 return Ok(es);
             }
@@ -429,9 +524,11 @@ fn spawn_with_mode_direct(
     current_dir: &Path,
     stdin_data: Option<&str>,
     mode: StreamCapture,
+    env: &ProcessEnv,
 ) -> Result<ExternalStream> {
     let mut cmd = Command::new(cmd_name);
     cmd.args(args).current_dir(current_dir);
+    env.apply_to(&mut cmd);
     match mode {
         StreamCapture::Stdout => {
             cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
@@ -461,6 +558,14 @@ fn spawn_with_mode_direct(
 
 /// Execute an external command and return `(stdout, stderr, exit_code)` (for `complete` & `par-each --exec`).
 pub fn execute_external_complete(input: &str, current_dir: &Path) -> Result<(String, String, i32)> {
+    execute_external_complete_with_env(input, current_dir, &ProcessEnv::default())
+}
+
+pub fn execute_external_complete_with_env(
+    input: &str,
+    current_dir: &Path,
+    env: &ProcessEnv,
+) -> Result<(String, String, i32)> {
     let parts = parse_command(input);
     if parts.is_empty() {
         return Err(miette!("empty command"));
@@ -474,6 +579,7 @@ pub fn execute_external_complete(input: &str, current_dir: &Path) -> Result<(Str
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    env.apply_to(&mut cmd);
     restore_sigint_in_child(&mut cmd);
 
     let output = match cmd.output() {
@@ -493,6 +599,7 @@ pub fn execute_external_complete(input: &str, current_dir: &Path) -> Result<(Str
                 fb.args(["-NoProfile", "-Command", &ps_cmd])
                     .current_dir(current_dir)
                     .stdin(Stdio::null());
+                env.apply_to(&mut fb);
                 restore_sigint_in_child(&mut fb);
                 fb.output().map_err(not_started)?
             }
@@ -510,6 +617,7 @@ pub fn execute_external_complete(input: &str, current_dir: &Path) -> Result<(Str
                 fb.args(["-c", &shell_cmd])
                     .current_dir(current_dir)
                     .stdin(Stdio::null());
+                env.apply_to(&mut fb);
                 restore_sigint_in_child(&mut fb);
                 fb.output().map_err(not_started)?
             }
@@ -529,6 +637,7 @@ fn spawn_external_stream_impl(
     input: &str,
     current_dir: &Path,
     stdin_data: Option<&str>,
+    env: &ProcessEnv,
 ) -> Result<ExternalStream> {
     let parts = parse_command(input);
 
@@ -540,13 +649,13 @@ fn spawn_external_stream_impl(
     let args = &parts[1..];
 
     // Try direct spawn first
-    let direct_result = try_spawn_command_impl(cmd_name, args, current_dir, stdin_data);
+    let direct_result = try_spawn_command_impl(cmd_name, args, current_dir, stdin_data, env);
 
     if direct_result.is_err() {
         #[cfg(windows)]
         {
             if let Ok(ps_result) =
-                try_spawn_powershell_impl(cmd_name, args, current_dir, stdin_data)
+                try_spawn_powershell_impl(cmd_name, args, current_dir, stdin_data, env)
             {
                 return Ok(ps_result);
             }
@@ -556,7 +665,7 @@ fn spawn_external_stream_impl(
         {
             for shell in &["sh", "bash", "zsh"] {
                 if let Ok(shell_result) =
-                    try_spawn_with_shell_impl(cmd_name, args, current_dir, shell, stdin_data)
+                    try_spawn_with_shell_impl(cmd_name, args, current_dir, shell, stdin_data, env)
                 {
                     return Ok(shell_result);
                 }
@@ -573,12 +682,14 @@ fn try_spawn_command_impl(
     args: &[String],
     current_dir: &Path,
     stdin_data: Option<&str>,
+    env: &ProcessEnv,
 ) -> Result<ExternalStream> {
     let mut cmd = Command::new(cmd_name);
     cmd.args(args)
         .current_dir(current_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    env.apply_to(&mut cmd);
 
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
@@ -600,6 +711,7 @@ fn try_spawn_powershell_impl(
     args: &[String],
     current_dir: &Path,
     stdin_data: Option<&str>,
+    env: &ProcessEnv,
 ) -> Result<ExternalStream> {
     let ps_cmd = format!(
         "{}{}",
@@ -615,6 +727,7 @@ fn try_spawn_powershell_impl(
         .current_dir(current_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    env.apply_to(&mut cmd);
 
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
@@ -637,6 +750,7 @@ fn try_spawn_with_shell_impl(
     current_dir: &Path,
     shell: &str,
     stdin_data: Option<&str>,
+    env: &ProcessEnv,
 ) -> Result<ExternalStream> {
     let shell_cmd = format!(
         "{} {}",
@@ -653,6 +767,7 @@ fn try_spawn_with_shell_impl(
         .current_dir(current_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    env.apply_to(&mut cmd);
 
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
@@ -679,6 +794,7 @@ fn try_execute_command(
     args: &[String],
     current_dir: &Path,
     capture_output: bool,
+    env: &ProcessEnv,
 ) -> Result<Option<String>> {
     if capture_output {
         let mut cmd = Command::new(cmd_name);
@@ -686,6 +802,7 @@ fn try_execute_command(
             .current_dir(current_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        env.apply_to(&mut cmd);
         restore_sigint_in_child(&mut cmd);
         let output = cmd.output().map_err(not_started)?;
 
@@ -704,6 +821,7 @@ fn try_execute_command(
     } else {
         let mut cmd = Command::new(cmd_name);
         cmd.args(args).current_dir(current_dir);
+        env.apply_to(&mut cmd);
         restore_sigint_in_child(&mut cmd);
         let status = cmd.status().map_err(not_started)?;
 
@@ -726,6 +844,7 @@ fn try_execute_with_shell(
     current_dir: &Path,
     shell: &str,
     capture_output: bool,
+    env: &ProcessEnv,
 ) -> Result<Option<String>> {
     // Build shell command: sh -c "cmd arg1 arg2..."
     let shell_cmd = format!(
@@ -744,6 +863,7 @@ fn try_execute_with_shell(
             .current_dir(current_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        env.apply_to(&mut cmd);
         restore_sigint_in_child(&mut cmd);
         let output = cmd.output().map_err(not_started)?;
 
@@ -764,6 +884,7 @@ fn try_execute_with_shell(
         cmd.arg("-c")
             .arg(&shell_cmd)
             .current_dir(current_dir);
+        env.apply_to(&mut cmd);
         restore_sigint_in_child(&mut cmd);
         let status = cmd.status().map_err(not_started)?;
 
@@ -786,6 +907,7 @@ fn try_execute_powershell(
     args: &[String],
     current_dir: &Path,
     capture_output: bool,
+    env: &ProcessEnv,
 ) -> Result<Option<String>> {
     // Build PowerShell command
     // Use -Command with encoded arguments
@@ -804,6 +926,7 @@ fn try_execute_powershell(
             .current_dir(current_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        env.apply_to(&mut cmd);
         restore_sigint_in_child(&mut cmd);
         let output = cmd.output().map_err(not_started)?;
 
@@ -823,6 +946,7 @@ fn try_execute_powershell(
         let mut cmd = Command::new("powershell");
         cmd.args(["-NoProfile", "-Command", &ps_cmd])
             .current_dir(current_dir);
+        env.apply_to(&mut cmd);
         restore_sigint_in_child(&mut cmd);
         let status = cmd.status().map_err(not_started)?;
 

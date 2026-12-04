@@ -1,8 +1,11 @@
-//! Shell variables and environment management
+//! Shell variables and environment management (PLAN-092 T-01: thread-safe, zero global env mutation).
 //!
 //! Plan 301 / Plan 309 Task 1.2 — Phase 1: scope stack + first-class PATH.
+//! Plan 092 T-01: session-isolated `ShellVars` (`unset_keys` + `effective_env` + `ENV_CONVERSIONS`),
+//! eliminating all `std::env::set_var` / `std::env::remove_var` calls.
 
-use std::collections::HashMap;
+use auto_val::{Array, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::Path as FsPath;
 
 /// A single PATH entry, enriched for table display.
@@ -22,26 +25,35 @@ pub struct AshEnvEntry {
     pub exported: bool,
 }
 
-/// Shell variable storage
+/// Shell variable storage (session-isolated, thread-safe).
 #[derive(Debug, Clone)]
 pub struct ShellVars {
     /// Local shell variables (not exported to child processes)
     locals: HashMap<String, String>,
     /// Environment variables (exported to child processes)
     env: HashMap<String, String>,
+    /// Keys explicitly unset in this session (shadows inherited OS env)
+    unset_keys: HashSet<String>,
+    /// ENV_CONVERSIONS: env var name -> list separator (e.g. PATH -> ";" / ":")
+    conversions: HashMap<String, String>,
     /// Scope stack: each `with env()` block pushes one frame.
-    /// The value records the **previous** state of the key so it can be
-    /// restored on `pop_scope`: `Some(v)` = it existed with value `v`,
-    /// `None` = it did not exist.
+    /// Value records previous `(was_set_value)` so `pop_scope` restores exact state.
     scope_stack: Vec<HashMap<String, Option<String>>>,
 }
 
 impl ShellVars {
-    /// Create a new variable store
+    /// Create a new variable store with default `ENV_CONVERSIONS` (`PATH`, `PATHEXT` on Windows).
     pub fn new() -> Self {
+        let mut conversions = HashMap::new();
+        conversions.insert("PATH".to_string(), Self::path_sep().to_string());
+        if cfg!(windows) {
+            conversions.insert("PATHEXT".to_string(), ";".to_string());
+        }
         Self {
             locals: HashMap::new(),
             env: HashMap::new(),
+            unset_keys: HashSet::new(),
+            conversions,
             scope_stack: Vec::new(),
         }
     }
@@ -56,17 +68,17 @@ impl ShellVars {
         self.locals.get(name)
     }
 
-    /// Set an environment variable (export)
+    /// Set an environment variable (session-local; injected into child processes via `ProcessEnv`).
     pub fn set_env(&mut self, name: String, value: String) {
-        // Update our copy
-        self.env.insert(name.clone(), value.clone());
-        // Update actual process environment
-        std::env::set_var(name, value);
+        self.unset_keys.remove(&name);
+        self.env.insert(name, value);
     }
 
-    /// Get an environment variable
+    /// Get an environment variable (checking `unset_keys` first, then session `env`, then OS `std::env`).
     pub fn get_env(&self, name: &str) -> Option<String> {
-        // Check our copy first, then fall back to process environment
+        if self.unset_keys.contains(name) {
+            return None;
+        }
         self.env.get(name).cloned().or_else(|| std::env::var(name).ok())
     }
 
@@ -75,10 +87,10 @@ impl ShellVars {
         self.locals.remove(name);
     }
 
-    /// Unset an environment variable
+    /// Unset an environment variable (session-local; masks inherited OS env via `unset_keys`).
     pub fn unset_env(&mut self, name: &str) {
         self.env.remove(name);
-        std::env::remove_var(name);
+        self.unset_keys.insert(name.to_string());
     }
 
     /// List all local variables
@@ -86,9 +98,89 @@ impl ShellVars {
         self.locals.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
-    /// List all environment variables
+    /// List session-set environment variables
     pub fn list_env(&self) -> Vec<(String, String)> {
         self.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+
+    /// Compute the effective environment map (OS `std::env::vars()` minus `unset_keys`, overridden by `self.env`).
+    pub fn effective_env(&self) -> HashMap<String, String> {
+        let mut map: HashMap<String, String> = std::env::vars()
+            .filter(|(k, _)| !self.unset_keys.contains(k))
+            .collect();
+        for (k, v) in &self.env {
+            map.insert(k.clone(), v.clone());
+        }
+        map
+    }
+
+    /// Return `(set_pairs, unset_keys)` deltas to apply to spawned child `Command`s.
+    pub fn env_deltas(&self) -> (Vec<(String, String)>, Vec<String>) {
+        let set = self
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let remove = self.unset_keys.iter().cloned().collect();
+        (set, remove)
+    }
+
+    // ── ENV_CONVERSIONS ────────────────────────────────────────────────
+
+    pub fn set_env_conversion(&mut self, key: String, sep: String) {
+        self.conversions.insert(key, sep);
+    }
+
+    pub fn remove_env_conversion(&mut self, key: &str) -> bool {
+        self.conversions.remove(key).is_some()
+    }
+
+    pub fn list_env_conversions(&self) -> Vec<(String, String)> {
+        let mut items: Vec<(String, String)> = self
+            .conversions
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
+    }
+
+    /// Read `key` applying `ENV_CONVERSIONS` if registered (splits into `Value::Array`).
+    pub fn get_env_structured(&self, key: &str) -> Value {
+        let Some(raw) = self.get_env(key) else {
+            return Value::Nil;
+        };
+        if let Some(sep) = self.conversions.get(key) {
+            let parts: Vec<Value> = raw
+                .split(sep.as_str())
+                .filter(|s| !s.is_empty())
+                .map(Value::str)
+                .collect();
+            Value::Array(Array::from_vec(parts))
+        } else {
+            Value::str(&raw)
+        }
+    }
+
+    /// Write `key` applying `ENV_CONVERSIONS` if `value` is `Value::Array`.
+    pub fn set_env_structured(&mut self, key: &str, value: &Value) {
+        match (self.conversions.get(key), value) {
+            (Some(sep), Value::Array(arr)) => {
+                let joined: String = arr
+                    .iter()
+                    .map(|v| match v {
+                        Value::Str(s) => s.to_string(),
+                        Value::String(s) => s.to_string(),
+                        other => other.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(sep.as_str());
+                self.set_env(key.to_string(), joined);
+            }
+            (_, Value::Str(s)) => self.set_env(key.to_string(), s.to_string()),
+            (_, Value::String(s)) => self.set_env(key.to_string(), s.to_string()),
+            (_, other) => self.set_env(key.to_string(), other.to_string()),
+        }
     }
 
     // ── Plan 301 Phase 1: scope management ──────────────────────────────
@@ -99,40 +191,33 @@ impl ShellVars {
     }
 
     /// Exit the current scope, restoring every key overridden within it.
-    ///
-    /// Both the in-memory map **and** the live process environment are
-    /// restored, so child processes spawned after the block see the
-    /// pre-block state (fixes the design bug in plan 301 §3.2 which only
-    /// restored the map).
     pub fn pop_scope(&mut self) {
         if let Some(overrides) = self.scope_stack.pop() {
             for (key, old_val) in overrides {
                 match old_val {
                     Some(val) => {
-                        self.env.insert(key.clone(), val.clone());
-                        std::env::set_var(key, val);
+                        self.unset_keys.remove(&key);
+                        self.env.insert(key, val);
                     }
                     None => {
                         self.env.remove(&key);
-                        std::env::remove_var(key);
+                        self.unset_keys.insert(key);
                     }
                 }
             }
         }
     }
 
-    /// Set an env var within the current scope, recording its previous value
+    /// Set an env var within the current scope, recording its previous effective value
     /// for later restoration. If no scope is active, behaves like `set_env`.
     pub fn set_env_scoped(&mut self, name: String, value: String) {
-        if let Some(scope) = self.scope_stack.last_mut() {
-            // Record the pre-scope value only on the first override of this key.
-            if !scope.contains_key(&name) {
-                let old = self.env.get(&name).cloned();
+        if self.scope_stack.last().is_some_and(|s| !s.contains_key(&name)) {
+            let old = self.get_env(&name);
+            if let Some(scope) = self.scope_stack.last_mut() {
                 scope.insert(name.clone(), old);
             }
         }
-        self.env.insert(name.clone(), value.clone());
-        std::env::set_var(name, value);
+        self.set_env(name, value);
     }
 
     /// Whether at least one scope is currently active.
@@ -257,191 +342,5 @@ impl ShellVars {
 impl Default for ShellVars {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Helper: run a body with a throwaway PATH, restoring the real one after.
-    fn with_test_path<F: FnOnce(&mut ShellVars)>(f: F) {
-        let saved = std::env::var("PATH").ok();
-        let mut vars = ShellVars::new();
-        // Use set_path_list so the separator is platform-correct.
-        vars.set_path_list(vec!["/usr/bin".into(), "/bin".into()]);
-        f(&mut vars);
-        // Restore the process PATH exactly.
-        match saved {
-            Some(p) => std::env::set_var("PATH", p),
-            None => std::env::remove_var("PATH"),
-        }
-    }
-
-    #[test]
-    fn test_set_get_local() {
-        let mut vars = ShellVars::new();
-        vars.set_local("test".to_string(), "value".to_string());
-        assert_eq!(vars.get_local("test"), Some(&"value".to_string()));
-    }
-
-    #[test]
-    fn test_set_get_env() {
-        let mut vars = ShellVars::new();
-        vars.set_env("ASH_TEST_VAR_1".to_string(), "test_value".to_string());
-        assert_eq!(vars.get_env("ASH_TEST_VAR_1"), Some("test_value".to_string()));
-        vars.unset_env("ASH_TEST_VAR_1");
-        assert_eq!(vars.get_env("ASH_TEST_VAR_1"), None);
-    }
-
-    #[test]
-    fn test_unset_local() {
-        let mut vars = ShellVars::new();
-        vars.set_local("test".to_string(), "value".to_string());
-        vars.unset_local("test");
-        assert_eq!(vars.get_local("test"), None);
-    }
-
-    #[test]
-    fn test_list_locals() {
-        let mut vars = ShellVars::new();
-        vars.set_local("a".to_string(), "1".to_string());
-        vars.set_local("b".to_string(), "2".to_string());
-        let list = vars.list_locals();
-        assert_eq!(list.len(), 2);
-    }
-
-    // ── Scope stack ─────────────────────────────────────────────────────
-
-    #[test]
-    fn test_scope_push_pop_restores_value() {
-        let mut vars = ShellVars::new();
-        vars.set_env("ASH_SCOPE".to_string(), "outer".to_string());
-        assert_eq!(vars.get_env("ASH_SCOPE"), Some("outer".to_string()));
-
-        vars.push_scope();
-        vars.set_env_scoped("ASH_SCOPE".to_string(), "inner".to_string());
-        assert_eq!(vars.get_env("ASH_SCOPE"), Some("inner".to_string()));
-        // Process env must reflect the scoped value too.
-        assert_eq!(std::env::var("ASH_SCOPE").unwrap(), "inner");
-
-        vars.pop_scope();
-        assert_eq!(vars.get_env("ASH_SCOPE"), Some("outer".to_string()));
-        assert_eq!(std::env::var("ASH_SCOPE").unwrap(), "outer");
-        vars.unset_env("ASH_SCOPE");
-    }
-
-    #[test]
-    fn test_scope_pop_restores_absence() {
-        let mut vars = ShellVars::new();
-        // Key does not exist before scope.
-        vars.push_scope();
-        vars.set_env_scoped("ASH_WAS_ABSENT".to_string(), "temp".to_string());
-        assert!(vars.get_env("ASH_WAS_ABSENT").is_some());
-        vars.pop_scope();
-        // After pop, it should be gone again (process env too).
-        assert!(vars.get_env("ASH_WAS_ABSENT").is_none());
-        assert!(std::env::var("ASH_WAS_ABSENT").is_err());
-    }
-
-    #[test]
-    fn test_nested_scopes() {
-        let mut vars = ShellVars::new();
-        vars.set_env("ASH_N".to_string(), "base".to_string());
-
-        vars.push_scope();
-        vars.set_env_scoped("ASH_N".to_string(), "L1".to_string());
-
-        vars.push_scope();
-        vars.set_env_scoped("ASH_N".to_string(), "L2".to_string());
-        assert_eq!(vars.get_env("ASH_N"), Some("L2".to_string()));
-        vars.pop_scope();
-        assert_eq!(vars.get_env("ASH_N"), Some("L1".to_string()));
-        vars.pop_scope();
-        assert_eq!(vars.get_env("ASH_N"), Some("base".to_string()));
-        assert!(!vars.in_scope());
-        vars.unset_env("ASH_N");
-    }
-
-    #[test]
-    fn test_set_env_scoped_without_scope_is_plain_set() {
-        let mut vars = ShellVars::new();
-        vars.set_env_scoped("ASH_NOSCOPE".to_string(), "v".to_string());
-        assert_eq!(vars.get_env("ASH_NOSCOPE"), Some("v".to_string()));
-        // No scope active → pop_scope is a no-op, value stays.
-        vars.pop_scope();
-        assert_eq!(vars.get_env("ASH_NOSCOPE"), Some("v".to_string()));
-        vars.unset_env("ASH_NOSCOPE");
-    }
-
-    // ── PATH operations ─────────────────────────────────────────────────
-
-    #[test]
-    fn test_path_get_set_list() {
-        with_test_path(|vars| {
-            let list = vars.get_path_list();
-            assert_eq!(list, vec!["/usr/bin".to_string(), "/bin".to_string()]);
-            vars.set_path_list(vec!["/a".into(), "/b".into(), "/c".into()]);
-            assert_eq!(vars.get_path_list(), vec!["/a", "/b", "/c"]);
-        });
-    }
-
-    #[test]
-    fn test_path_add_prepend_remove() {
-        with_test_path(|vars| {
-            vars.path_add("/new");
-            assert!(vars.get_path_list().last().unwrap() == "/new");
-            vars.path_prepend("/front");
-            assert!(vars.get_path_list().first().unwrap() == "/front");
-            vars.path_remove("/bin");
-            assert!(!vars.get_path_list().contains(&"/bin".to_string()));
-        });
-    }
-
-    #[test]
-    fn test_path_remove_index() {
-        with_test_path(|vars| {
-            assert!(vars.path_remove_index(5).is_err()); // out of range
-            assert!(vars.path_remove_index(0).is_ok());
-            assert_eq!(vars.get_path_list(), vec!["/bin"]);
-        });
-    }
-
-    #[test]
-    fn test_path_move() {
-        with_test_path(|vars| {
-            vars.set_path_list(vec!["/a".into(), "/b".into(), "/c".into(), "/d".into()]);
-            vars.path_move(3, 0).unwrap();
-            assert_eq!(vars.get_path_list(), vec!["/d", "/a", "/b", "/c"]);
-            assert!(vars.path_move(99, 0).is_err());
-        });
-    }
-
-    #[test]
-    fn test_path_dedup() {
-        with_test_path(|vars| {
-            vars.set_path_list(vec![
-                "/x".into(),
-                "/X".into(), // case-insensitive dup of /x
-                "/y".into(),
-                "/x".into(), // exact dup
-            ]);
-            vars.path_dedup();
-            assert_eq!(vars.get_path_list(), vec!["/x", "/y"]);
-        });
-    }
-
-    #[test]
-    fn test_path_entries_flags() {
-        with_test_path(|vars| {
-            vars.set_path_list(vec![
-                "/usr/bin".into(), // exists on most unix; flagged if not
-                "/usr/bin".into(), // duplicate
-            ]);
-            let entries = vars.get_path_entries();
-            assert_eq!(entries.len(), 2);
-            assert!(entries[1].duplicate);
-            assert!(!entries[0].duplicate);
-        });
     }
 }

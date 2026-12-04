@@ -26,6 +26,8 @@ pub struct Job {
     pub command: String,
     pub child: Child,
     pub state: JobState,
+    #[cfg(windows)]
+    job_object: Option<platform::WindowsJobObject>,
 }
 
 /// Manages all background and stopped jobs.
@@ -46,6 +48,8 @@ impl JobManager {
     pub fn add(&mut self, command: String, child: Child) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
+        #[cfg(windows)]
+        let job_object = platform::WindowsJobObject::attach(&child);
         self.jobs.insert(
             id,
             Job {
@@ -53,6 +57,8 @@ impl JobManager {
                 command,
                 child,
                 state: JobState::Running,
+                #[cfg(windows)]
+                job_object,
             },
         );
         id
@@ -162,6 +168,62 @@ impl JobManager {
         Ok(())
     }
 
+    /// Disown a job: detach it from shell tracking (and Windows Job Object `KILL_ON_JOB_CLOSE`).
+    pub fn disown(&mut self, id: u32) -> Result<String> {
+        let mut job = self
+            .jobs
+            .remove(&id)
+            .ok_or_else(|| miette!("disown: job {} not found", id))?;
+        #[cfg(windows)]
+        if let Some(ref mut jo) = job.job_object {
+            jo.detach();
+        }
+        Ok(job.command)
+    }
+
+    /// Wait for a specific job (or all active jobs if `id` is `None`), returning the last exit code.
+    pub fn wait_job(&mut self, id: Option<u32>) -> Result<i32> {
+        if let Some(target) = id {
+            let mut job = self
+                .jobs
+                .remove(&target)
+                .ok_or_else(|| miette!("wait: job {} not found", target))?;
+            let status = job
+                .child
+                .wait()
+                .map_err(|e| miette!("wait: failed waiting on job {}: {}", target, e))?;
+            return Ok(status.code().unwrap_or(1));
+        }
+        let mut ids: Vec<u32> = self.jobs.keys().copied().collect();
+        ids.sort();
+        let mut last_code = 0i32;
+        for jid in ids {
+            if let Some(mut job) = self.jobs.remove(&jid) {
+                let status = job
+                    .child
+                    .wait()
+                    .map_err(|e| miette!("wait: failed waiting on job {}: {}", jid, e))?;
+                last_code = status.code().unwrap_or(1);
+            }
+        }
+        Ok(last_code)
+    }
+
+    /// Terminate a background job and remove it.
+    pub fn kill_job(&mut self, id: u32) -> Result<String> {
+        let mut job = self
+            .jobs
+            .remove(&id)
+            .ok_or_else(|| miette!("kill: job {} not found", id))?;
+        #[cfg(windows)]
+        if let Some(ref jo) = job.job_object {
+            jo.terminate();
+        }
+        let _ = job.child.kill();
+        let _ = job.child.wait();
+        Ok(job.command)
+    }
+
     /// Check if there are any active jobs.
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
@@ -176,8 +238,151 @@ impl JobManager {
 // ── Platform-specific suspend/resume ────────────────────────
 
 mod platform {
-    use miette::{miette, Result};
+    #[cfg(unix)]
+    use miette::miette;
+    use miette::Result;
     use std::process::Child;
+
+    /// Windows Job Object wrapper ensuring background job trees are cleaned up
+    /// on drop unless explicitly `detach()`ed via `disown`.
+    #[cfg(windows)]
+    pub struct WindowsJobObject {
+        handle: *mut std::ffi::c_void,
+        disowned: bool,
+    }
+
+    #[cfg(windows)]
+    unsafe impl Send for WindowsJobObject {}
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[cfg(windows)]
+    impl WindowsJobObject {
+        const JOB_OBJECT_EXTENDED_LIMIT_INFO: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+        pub fn attach(child: &Child) -> Option<Self> {
+            use std::os::windows::io::AsRawHandle;
+            extern "system" {
+                fn CreateJobObjectW(
+                    lpJobAttributes: *mut std::ffi::c_void,
+                    lpName: *const u16,
+                ) -> *mut std::ffi::c_void;
+                fn SetInformationJobObject(
+                    hJob: *mut std::ffi::c_void,
+                    JobObjectInformationClass: u32,
+                    lpJobObjectInformation: *const std::ffi::c_void,
+                    cbJobObjectInformationLength: u32,
+                ) -> i32;
+                fn AssignProcessToJobObject(
+                    hJob: *mut std::ffi::c_void,
+                    hProcess: *mut std::ffi::c_void,
+                ) -> i32;
+                fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+            }
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = Self::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_info = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    Self::JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            let ok_assign =
+                unsafe { AssignProcessToJobObject(handle, child.as_raw_handle() as *mut _) };
+            if ok_info == 0 || ok_assign == 0 {
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            Some(Self {
+                handle,
+                disowned: false,
+            })
+        }
+
+        pub fn detach(&mut self) {
+            extern "system" {
+                fn SetInformationJobObject(
+                    hJob: *mut std::ffi::c_void,
+                    JobObjectInformationClass: u32,
+                    lpJobObjectInformation: *const std::ffi::c_void,
+                    cbJobObjectInformationLength: u32,
+                ) -> i32;
+            }
+            let info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+            unsafe {
+                SetInformationJobObject(
+                    self.handle,
+                    Self::JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+            }
+            self.disowned = true;
+        }
+
+        pub fn terminate(&self) {
+            extern "system" {
+                fn TerminateJobObject(hJob: *mut std::ffi::c_void, uExitCode: u32) -> i32;
+            }
+            if !self.handle.is_null() {
+                unsafe { TerminateJobObject(self.handle, 1) };
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for WindowsJobObject {
+        fn drop(&mut self) {
+            extern "system" {
+                fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+            }
+            if !self.handle.is_null() {
+                unsafe { CloseHandle(self.handle) };
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
 
     /// Suspend all threads of a child process.
     #[cfg(windows)]
@@ -337,28 +542,40 @@ mod platform {
         Ok(())
     }
 
-    /// Suspend a child process (Unix: send SIGSTOP).
+    /// Suspend a child process group (Unix: send SIGSTOP to -pgid, fallback to pid).
     #[cfg(unix)]
     pub fn suspend_child(child: &mut Child) -> Result<()> {
         const SIGSTOP: i32 = 19;
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        let ret = unsafe { kill(child.id() as i32, SIGSTOP) };
+        let pid = child.id() as i32;
+        let ret = unsafe { kill(-pid, SIGSTOP) };
+        let ret = if ret != 0 {
+            unsafe { kill(pid, SIGSTOP) }
+        } else {
+            ret
+        };
         if ret != 0 {
             miette::bail!("failed to suspend process {}", child.id());
         }
         Ok(())
     }
 
-    /// Resume a child process (Unix: send SIGCONT).
+    /// Resume a child process group (Unix: send SIGCONT to -pgid, fallback to pid).
     #[cfg(unix)]
     pub fn resume_child(child: &mut Child) -> Result<()> {
         const SIGCONT: i32 = 18;
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
         }
-        let ret = unsafe { kill(child.id() as i32, SIGCONT) };
+        let pid = child.id() as i32;
+        let ret = unsafe { kill(-pid, SIGCONT) };
+        let ret = if ret != 0 {
+            unsafe { kill(pid, SIGCONT) }
+        } else {
+            ret
+        };
         if ret != 0 {
             miette::bail!("failed to resume process {}", child.id());
         }

@@ -41,6 +41,7 @@ pub mod script_engine;
 pub mod shell;
 pub mod signal;
 pub mod smart_command;
+pub mod universal_vars;
 pub mod ash_command_tool;
 // PLAN-084: the `av` candidate's script runner (reached through `Shell`).
 mod script_engine_av;

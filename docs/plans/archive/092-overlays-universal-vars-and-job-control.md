@@ -1,10 +1,10 @@
 ---
 plan_id: PLAN-092
-status: in_progress
+status: completed
 feature_name: 环境覆盖层、通用变量、线程安全环境表与完整作业控制（设计 042 Phase 3B）
 author: [agent]
 created_at: 2026-12-04T14:22:00+08:00
-updated_at: 2026-12-04T14:22:00+08:00
+updated_at: 2026-12-04T14:37:00+08:00
 design_doc: designs/042-next-stage-shell-and-agent-runtime.md
 ---
 
@@ -20,11 +20,11 @@ design_doc: designs/042-next-stage-shell-and-agent-runtime.md
 
 ## 2. 任务清单
 
-- [ ] **T-01**：线程安全 `ShellVars`（零 `std::env::set_var`）、`ENV_CONVERSIONS` 与 `ProcessEnv` 子进程注入
-- [ ] **T-02**：可逆 `overlay use / hide / list` 与 `env-conv` 命令
-- [ ] **T-03**：Fish 风格跨会话 Universal 变量（`set -U` / `unset -U`）
-- [ ] **T-04**：Windows Job Object / Unix 进程组、`disown`、`wait` 与 `$PIPESTATUS`
-- [ ] **T-05**：全量测试验证、独立复审、路线图收口与归档合并
+- [x] **T-01**：线程安全 `ShellVars`（零 `std::env::set_var`）、`ENV_CONVERSIONS` 与 `ProcessEnv` 子进程注入
+- [x] **T-02**：可逆 `overlay use / hide / list` 与 `env-conv` 命令
+- [x] **T-03**：Fish 风格跨会话 Universal 变量（`set -U` / `unset -U`）
+- [x] **T-04**：Windows Job Object / Unix 进程组、`disown`、`wait` 与 `$PIPESTATUS`
+- [x] **T-05**：全量测试验证、独立复审、路线图收口与归档合并
 
 ## 3. 验收标准
 
@@ -43,3 +43,13 @@ cargo test --manifest-path ash/Cargo.toml -p auto-shell --lib
 cargo test --manifest-path ash/Cargo.toml -p ash --lib
 cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script --test command_result --test ace_reuse --test ace_repl
 ```
+
+## 5. 验证与独立复审结果
+
+- **测试结果**：
+  - `phase3b_shell`：4/4 passed（线程安全 `ShellVars` + `ENV_CONVERSIONS`、可逆 `overlay use/hide/list`、跨会话 `set -U`/`set -Ux`/`unset -U`、`wait`/`disown`/`$PIPESTATUS`）。
+  - `phase3a_engine`：6/6 passed。
+  - `ash --lib`：146/146 passed。
+  - `auto-shell --lib`：771 passed, 1 pre-existing failed（`shell::tests::test_auto_expression_execution`，`main` 基线同现）。
+  - `ace_repl` 6/6、`ace_reuse` 2/2、`ace_script` 27/27、`command_result` 4/4 全部通过。
+- **独立复审**：`research` 独立复审提出的 3 处细节（重定向/heredoc 子进程注入 `ProcessEnv`、`job.rs` `#[cfg(unix)]` 门控 `miette` 导入、`set -x KEY VAL` 索引）已全部修复并复跑验证通过，零新增编译警告。
