@@ -585,6 +585,7 @@ dependencies = [
  "auto-val",
  "chrono",
  "dirs 5.0.1",
+ "encoding_rs",
  "indexmap",
  "miette",
  "regex",

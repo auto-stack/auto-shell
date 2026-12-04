@@ -3,7 +3,7 @@
 //! Wraps a spawned child process's stdout pipe, providing line-by-line
 //! iteration. This is ASH's equivalent of nushell's `ByteStream::child()`.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::process::{ChildStdout, ExitStatus};
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -14,16 +14,21 @@ enum StreamReader {
 
 impl StreamReader {
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize, std::io::Error> {
+        let mut raw = Vec::new();
         match self {
-            StreamReader::Stdout(r) => r.read_to_string(buf),
-            StreamReader::Dyn(r) => r.read_to_string(buf),
-        }
+            StreamReader::Stdout(r) => r.read_to_end(&mut raw)?,
+            StreamReader::Dyn(r) => r.read_to_end(&mut raw)?,
+        };
+        let decoded = crate::cmd::encoding::decode_external_bytes(&raw);
+        let n = decoded.len();
+        buf.push_str(&decoded);
+        Ok(n)
     }
 
     fn into_lines(self) -> Box<dyn Iterator<Item = Result<String, std::io::Error>> + Send> {
         match self {
-            StreamReader::Stdout(r) => Box::new(r.lines()),
-            StreamReader::Dyn(r) => Box::new(r.lines()),
+            StreamReader::Stdout(r) => Box::new(crate::cmd::encoding::DecodedLines::new(r)),
+            StreamReader::Dyn(r) => Box::new(crate::cmd::encoding::DecodedLines::new(r)),
         }
     }
 }
@@ -346,14 +351,30 @@ mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
+    fn spawn_echo(arg: &str) -> std::process::Child {
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", &format!("echo {arg}")])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("cmd echo should spawn")
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("echo")
+                .arg(arg)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("echo should spawn")
+        }
+    }
+
     #[test]
     fn test_external_stream_read_all() {
-        let child = Command::new("echo")
-            .arg("hello world")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("echo should spawn");
+        let child = spawn_echo("hello world");
 
         let stream = ExternalStream::new(child);
         let output = stream.read_all().expect("should read all");
@@ -362,12 +383,15 @@ mod tests {
 
     #[test]
     fn test_external_stream_lines() {
-        let child = Command::new("echo")
-            .arg("line1\nline2")
+        #[cfg(windows)]
+        let child = Command::new("cmd")
+            .args(["/C", "echo line1&echo line2"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("echo should spawn");
+            .expect("cmd echo should spawn");
+        #[cfg(not(windows))]
+        let child = spawn_echo("line1\nline2");
 
         let stream = ExternalStream::new(child);
         let lines: Vec<String> = stream
@@ -396,12 +420,7 @@ mod tests {
 
     #[test]
     fn test_external_stream_exit_status() {
-        let child = Command::new("echo")
-            .arg("test")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("echo should spawn");
+        let child = spawn_echo("test");
 
         let stream = ExternalStream::new(child);
         // Give the process time to finish
