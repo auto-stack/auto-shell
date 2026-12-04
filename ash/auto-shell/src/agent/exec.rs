@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use ash_core::cmd::encoding::decode_external_bytes;
 use ash_core::cmd::external::ProcessEnv;
 
-use super::envelope::AgentOutcome;
+use super::envelope::{AgentOutcome, BinarySummary};
+use super::spill::{is_binary_bytes, summarize_binary};
 
 /// Maximum raw bytes buffered per external invocation before stopping growth (16 MiB).
 const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
@@ -77,6 +78,7 @@ pub struct ExternalExecOutput {
     pub outcome: AgentOutcome,
     pub exit_code: Option<i32>,
     pub stdout: String,
+    pub stdout_binary: Option<BinarySummary>,
     pub stderr: String,
     pub diagnostic: Option<String>,
 }
@@ -84,7 +86,7 @@ pub struct ExternalExecOutput {
 // ── Cross-platform process-tree termination guard ───────────────────────────
 
 #[cfg(windows)]
-struct ProcessTreeGuard {
+pub(crate) struct ProcessTreeGuard {
     handle: *mut std::ffi::c_void,
 }
 
@@ -93,7 +95,7 @@ unsafe impl Send for ProcessTreeGuard {}
 
 #[cfg(windows)]
 impl ProcessTreeGuard {
-    fn attach(child: &Child) -> Self {
+    pub(crate) fn attach(child: &Child) -> Self {
         use std::os::windows::io::AsRawHandle;
         const JOB_OBJECT_EXTENDED_LIMIT_INFO: u32 = 9;
         const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
@@ -173,7 +175,7 @@ impl ProcessTreeGuard {
         Self { handle }
     }
 
-    fn terminate(&self, _pid: u32) {
+    pub(crate) fn terminate(&self, _pid: u32) {
         extern "system" {
             fn TerminateJobObject(hJob: *mut std::ffi::c_void, uExitCode: u32) -> i32;
         }
@@ -197,15 +199,15 @@ impl Drop for ProcessTreeGuard {
 }
 
 #[cfg(unix)]
-struct ProcessTreeGuard;
+pub(crate) struct ProcessTreeGuard;
 
 #[cfg(unix)]
 impl ProcessTreeGuard {
-    fn attach(_child: &Child) -> Self {
+    pub(crate) fn attach(_child: &Child) -> Self {
         Self
     }
 
-    fn terminate(&self, pid: u32) {
+    pub(crate) fn terminate(&self, pid: u32) {
         const SIGKILL: i32 = 9;
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
@@ -248,32 +250,24 @@ fn spawn_chunk_reader(
     })
 }
 
-/// Execute a single external command directly with anti-hang, env hygiene, and dual timeouts.
-pub fn run_external_agent_command(
+/// Build a direct external `Command` with non-interactive env, secret isolation,
+/// and Unix process-group setup.
+pub(crate) fn configure_agent_command(
     program: &str,
     args: &[String],
     cwd: &Path,
     proc_env: &ProcessEnv,
-    opts: &ExternalExecOptions,
-    cancel: Option<&AtomicBool>,
-) -> ExternalExecOutput {
+    isolate_env: bool,
+    pass_env: &[String],
+) -> Command {
     let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args).current_dir(cwd);
 
-    if opts.stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-
-    if opts.isolate_env {
+    if isolate_env {
         cmd.env_clear();
         for (k, v) in std::env::vars() {
             let allowed = !is_sensitive_env_key(&k)
-                || opts.pass_env.iter().any(|p| p.eq_ignore_ascii_case(&k));
+                || pass_env.iter().any(|p| p.eq_ignore_ascii_case(&k));
             if allowed {
                 cmd.env(&k, &v);
             }
@@ -298,6 +292,34 @@ pub fn run_external_agent_command(
         }
     }
 
+    cmd
+}
+
+/// Execute a single external command directly with anti-hang, env hygiene, and dual timeouts.
+pub fn run_external_agent_command(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    proc_env: &ProcessEnv,
+    opts: &ExternalExecOptions,
+    cancel: Option<&AtomicBool>,
+) -> ExternalExecOutput {
+    let mut cmd = configure_agent_command(
+        program,
+        args,
+        cwd,
+        proc_env,
+        opts.isolate_env,
+        &opts.pass_env,
+    );
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    if opts.stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -305,6 +327,7 @@ pub fn run_external_agent_command(
                 outcome: AgentOutcome::NotFound,
                 exit_code: Some(127),
                 stdout: String::new(),
+                stdout_binary: None,
                 stderr: String::new(),
                 diagnostic: Some(format!("program not found: {program}")),
             };
@@ -314,6 +337,7 @@ pub fn run_external_agent_command(
                 outcome: AgentOutcome::Failed,
                 exit_code: Some(1),
                 stdout: String::new(),
+                stdout_binary: None,
                 stderr: String::new(),
                 diagnostic: Some(format!("failed to start '{program}': {e}")),
             };
@@ -381,7 +405,16 @@ pub fn run_external_agent_command(
 
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
-    let stdout = decode_external_bytes(&stdout_bytes);
+    let (stdout, stdout_binary) = if is_binary_bytes(&stdout_bytes) {
+        let summary = summarize_binary(&stdout_bytes);
+        let msg = format!(
+            "[binary output: {} bytes, sha256={}]",
+            summary.bytes, summary.sha256
+        );
+        (msg, Some(summary))
+    } else {
+        (decode_external_bytes(&stdout_bytes), None)
+    };
     let stderr = decode_external_bytes(&stderr_bytes);
 
     if let Some(outcome) = timed_out_outcome {
@@ -401,6 +434,7 @@ pub fn run_external_agent_command(
             outcome,
             exit_code: Some(124),
             stdout,
+            stdout_binary,
             stderr,
             diagnostic: diag,
         };
@@ -411,6 +445,7 @@ pub fn run_external_agent_command(
         outcome: AgentOutcome::Exited,
         exit_code: Some(code),
         stdout,
+        stdout_binary,
         stderr,
         diagnostic: None,
     }

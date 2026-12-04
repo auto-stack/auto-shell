@@ -132,3 +132,92 @@ fn cli_agent_serve_stdio_mcp_persists_cwd() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+
+#[test]
+fn cli_agent_serve_mcp_background_job_wait_and_kill() {
+    let bin = env!("CARGO_BIN_EXE_ash");
+    let mut child = Command::new(bin)
+        .args(["agent", "serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ash agent serve");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    fn send_and_read(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        msg: &str,
+    ) -> serde_json::Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("valid JSON-RPC response")
+    }
+
+    let bg_cmd = if cfg!(windows) {
+        "powershell -NoProfile -Command \"[Console]::Out.WriteLine('SVC_READY'); [Console]::Out.Flush(); Start-Sleep -Seconds 10\""
+    } else {
+        "sh -c \"printf 'SVC_READY\\n'; sleep 10\""
+    };
+
+    let start_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "ash_job_start",
+            "arguments": { "command": bg_cmd }
+        }
+    })
+    .to_string();
+    let start_resp = send_and_read(&mut stdin, &mut reader, &start_req);
+    assert_eq!(start_resp["result"]["isError"], false);
+    let job_id = start_resp["result"]["structuredContent"]["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let wait_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "ash_job_wait",
+            "arguments": {
+                "job_id": job_id,
+                "until_pattern": "SVC_READY",
+                "timeout_ms": 10000
+            }
+        }
+    })
+    .to_string();
+    let wait_resp = send_and_read(&mut stdin, &mut reader, &wait_req);
+    assert_eq!(wait_resp["result"]["structuredContent"]["matched"], true);
+
+    let kill_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "ash_job_kill",
+            "arguments": { "job_id": job_id }
+        }
+    })
+    .to_string();
+    let kill_resp = send_and_read(&mut stdin, &mut reader, &kill_req);
+    assert_eq!(
+        kill_resp["result"]["structuredContent"]["state"],
+        "killed"
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "ash agent serve should exit 0 on EOF");
+}

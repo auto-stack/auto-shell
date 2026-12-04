@@ -104,6 +104,86 @@ fn mcp_tools_list() -> Value {
                     },
                     "required": ["script"]
                 }
+            },
+            {
+                "name": "ash_job_start",
+                "description": "Start a managed background process in the persistent session, returning job_id and pid.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Single foreground command to run in the background" }
+                    },
+                    "required": ["command"]
+                }
+            },
+            {
+                "name": "ash_job_list",
+                "description": "List all managed background jobs in this session.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "ash_job_status",
+                "description": "Query the current state, exit code, and output counters of a managed job.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "description": "Job handle ID returned by ash_job_start" }
+                    },
+                    "required": ["job_id"]
+                }
+            },
+            {
+                "name": "ash_job_tail",
+                "description": "Incrementally read output lines from a managed background job starting at cursor.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "description": "Job handle ID" },
+                        "cursor": { "type": "integer", "description": "0-based line cursor (default 0)" },
+                        "limit": { "type": "integer", "description": "Maximum lines to return (default 100, max 2000)" }
+                    },
+                    "required": ["job_id"]
+                }
+            },
+            {
+                "name": "ash_job_wait",
+                "description": "Wait until a managed job emits a line matching until_pattern or exits, up to timeout_ms.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "description": "Job handle ID" },
+                        "until_pattern": { "type": "string", "description": "Optional regex pattern to wait for in job output" },
+                        "timeout_ms": { "type": "integer", "description": "Maximum wait duration in ms (default 15000)" },
+                        "from_cursor": { "type": "integer", "description": "Optional starting line cursor for pattern matching" }
+                    },
+                    "required": ["job_id"]
+                }
+            },
+            {
+                "name": "ash_job_send",
+                "description": "Write text to the stdin pipe of a running managed background job.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "description": "Job handle ID" },
+                        "text": { "type": "string", "description": "Text payload to send to stdin" }
+                    },
+                    "required": ["job_id", "text"]
+                }
+            },
+            {
+                "name": "ash_job_kill",
+                "description": "Terminate a managed background job and its entire process tree.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string", "description": "Job handle ID" }
+                    },
+                    "required": ["job_id"]
+                }
             }
         ]
     })
@@ -179,6 +259,103 @@ fn call_tool(session: &mut AgentSession, name: &str, args: &Value) -> std::resul
             let is_err = !matches!(res.status, super::envelope::AgentStatus::Success);
             let val = serde_json::to_value(&res).map_err(|e| (-32603, e.to_string()))?;
             Ok((val, is_err))
+        }
+        "ash_job_start" => {
+            let cmd = args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'command'".to_string()))?;
+            match session.job_start(cmd) {
+                Ok(info) => {
+                    let val = serde_json::to_value(&info).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_job_list" => {
+            let jobs = session.job_list();
+            Ok((json!({ "jobs": jobs }), false))
+        }
+        "ash_job_status" => {
+            let job_id = args
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'job_id'".to_string()))?;
+            match session.job_status(job_id) {
+                Ok(info) => {
+                    let val = serde_json::to_value(&info).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_job_tail" => {
+            let job_id = args
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'job_id'".to_string()))?;
+            let cursor = args.get("cursor").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+            match session.job_tail(job_id, cursor, limit) {
+                Ok(res) => {
+                    let val = serde_json::to_value(&res).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_job_wait" => {
+            let job_id = args
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'job_id'".to_string()))?;
+            let until_pattern = args.get("until_pattern").and_then(|v| v.as_str());
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15_000);
+            let from_cursor = args
+                .get("from_cursor")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            match session.job_wait(job_id, until_pattern, timeout_ms, from_cursor) {
+                Ok(res) => {
+                    let val = serde_json::to_value(&res).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_job_send" => {
+            let job_id = args
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'job_id'".to_string()))?;
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'text'".to_string()))?;
+            match session.job_send(job_id, text) {
+                Ok(info) => {
+                    let val = serde_json::to_value(&info).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_job_kill" => {
+            let job_id = args
+                .get("job_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'job_id'".to_string()))?;
+            match session.job_kill(job_id) {
+                Ok(info) => {
+                    let val = serde_json::to_value(&info).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
         }
         other => Err((-32602, format!("unknown tool: {other}"))),
     }
@@ -272,6 +449,34 @@ pub fn handle_jsonrpc_message(session: &mut AgentSession, line: &str) -> Option<
             Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
         },
         "ash/eval_script" => match call_tool(session, "ash_eval_script", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/job_start" => match call_tool(session, "ash_job_start", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/job_list" => match call_tool(session, "ash_job_list", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/job_status" => match call_tool(session, "ash_job_status", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/job_tail" => match call_tool(session, "ash_job_tail", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/job_wait" => match call_tool(session, "ash_job_wait", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/job_send" => match call_tool(session, "ash_job_send", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/job_kill" => match call_tool(session, "ash_job_kill", &params) {
             Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
             Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
         },
