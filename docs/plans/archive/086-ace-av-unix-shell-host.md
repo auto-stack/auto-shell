@@ -1,12 +1,13 @@
 ---
 plan_id: PLAN-086
-status: drafting
+status: archived
+completion_kind: delivered
 feature_name: Linux 的 ACE AV Shell 宿主
 author: [agent]
 created_at: 2026-12-04T03:57:46+08:00
-updated_at: 2026-12-04T04:01:04+08:00
+updated_at: 2026-12-04T11:32:00+08:00
 plan_revision: 2
-current_step: 0
+current_step: 5
 total_steps: 5
 depends_on: [PLAN-085]
 supersedes_spec_components:
@@ -78,15 +79,15 @@ AutoShell 复用 `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_sc
 
 实施前在当前工具的原生 TODO 中登记任务 ID。建议工作树 `D:/autostack/.wt/shell-086/auto-shell`、分支 `codex/shell-086-portable-av`，AutoLang/AutoAI 采用同组依赖树。
 
-- [ ] T-01 确认宿主与平台依赖
+- [x] T-01 确认宿主与平台依赖
   - owner_stage: work。核两个 Cargo 面、Linux 拆桥探针和候选安装身份。冻结 Linux 目标、待上游改动、验证命令及 V-01～03。
-- [ ] T-02 接通 Linux Shell 桥
+- [x] T-02 接通 Linux Shell 桥
   - owner_stage: work。需 T-01。复用 Shell 的状态和权限适配，将独立安装的 Linux CLI 跑过 V-01/02。
-- [ ] T-03 回归 Windows 并核交付身份
+- [x] T-03 回归 Windows 并核交付身份
   - owner_stage: work。需 T-01、T-02 的共享桥实现。执行 V-03，绑定 Linux 安装与 Windows 测试产物的来源。
-- [ ] T-04 复审平台证据
+- [x] T-04 复审平台证据
   - owner_stage: review。绑定源和产物验 AC-04。
-- [ ] T-05 合入归档并交接
+- [x] T-05 合入归档并交接
   - owner_stage: merge。AC-05。将安装与默认切换接收条件写入 PLAN-986，退役消费约束交 PLAN-987。
 
 ## 9. 复审记录
@@ -94,6 +95,14 @@ AutoShell 复用 `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_sc
 2026-12-04，`stage: new | plan_id: PLAN-086 | plan_revision: 1 | outcome: pass | next: work/T-01`。历史草案静态核对了编译门、运行时规范和发行边界，当时拟在 Linux 后验收 macOS。
 
 2026-12-04，`stage: new | plan_id: PLAN-086 | plan_revision: 2 | outcome: pass | next: work/T-01`。按用户确认的设备条件修订交付范围。更新 T-01、T-03、V-01～04 与 AC-01～05 的平台适用范围，保留任务 ID 和原 0/5 进度。以 Linux 安装、Windows 回归和发布交接作为本计划的完成条件。
+
+2026-12-04，`stage: work | plan_id: PLAN-086 | plan_revision: 2 | outcome: pass | worktree: D:/autostack/.wt/shell-086 | commits: auto-lang bf9512fb7e, auto-shell d86b27a | next: review/T-04`。
+- **Linux x64（WSL2 Ubuntu 22.04 `x86_64-unknown-linux-gnu`）**：独立安装 `/home/visus/ash-install-086/bin/ash`（SHA-256 `e1896530f41731e3efad9c4947a04623872ded568cf322d5be0668bfeb743473`）。`ASH_TEST_BIN=/home/visus/ash-install-086/bin/ash` 下 `ace_repl_linux` 3/3（V-01/V-02/V-03，3.51s）、`ace_script` 25/25（3.32s）；`auto-lang-ace-host --lib` 1/1、`ace-av-core --lib shell_host` 18/18。
+- **Windows x64**：`ace_script` 27/27（6.50s）、`ace_repl` 6/6（26.88s）、`auto-lang-ace-host --lib` 1/1、`ace-av-core --lib shell_host` 18/18；`auto-shell --lib` 760/761（`test_auto_expression_execution` 为既有 AutoVM 基线 `<obj#4000000>` 差异，与本次改动无关）。
+
+2026-12-04，`stage: review | plan_id: PLAN-086 | plan_revision: 2 | reviewed_commits: auto-lang bf9512fb7e, auto-shell d86b27a | outcome: pass | next: merge/T-05`。独立复审 subagent 核对 `bf9512fb7e` 与 `d86b27a` 全部代码、Spec（SD-01 `docs/specs/script-runtime.md`、SD-02 `auto-lang/docs/specs/ace-migration/replacement-scope-and-evidence.md`）、V-01～V-04 覆盖与 `cfg` 门控，确认 0 workaround、0 新增告警、macOS 保持待实机验证。
+
+2026-12-04，`stage: merge | plan_id: PLAN-086 | plan_revision: 2 | outcome: pass | merged: auto-lang master c3c2c9f3e7, auto-shell main d86b27a | handoff: PLAN-986, PLAN-987 | next: done`。已合入双仓主线、写入 PLAN-986/987 交接条目、归档至 `docs/plans/archive/086-ace-av-unix-shell-host.md` 并清理工作树与临时产物。
 
 ## 10. 待澄清事项
 
