@@ -13,6 +13,7 @@ pub mod atom;
 pub mod atom_stream;
 pub mod external_stream;
 pub mod atom_pipeline;
+pub mod closure;
 pub mod convert;
 pub mod batom;
 pub mod operators;

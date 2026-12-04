@@ -2,8 +2,9 @@ use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::shell::Shell;
 use crate::cmd::ShellContext;
-use ash_core::pipeline::AtomPipeline;
-use auto_val::{Value, Array};
+use ash_core::pipeline::closure::{parse_closure, Closure};
+use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
+use auto_val::{Array, Value};
 use miette::Result;
 
 pub struct InsertCommand;
@@ -33,17 +34,27 @@ impl Command for InsertCommand {
         }
 
         let new_value = parse_value(raw_value);
+        let closure = parse_closure(raw_value);
 
         match &input {
             PipelineData::Value(Value::Array(arr)) => {
-                let result = insert_array(arr, field, &new_value);
+                let result = if let Some(ref cl) = closure {
+                    insert_array_closure(arr, field, cl)?
+                } else {
+                    insert_array(arr, field, &new_value)
+                };
                 Ok(PipelineData::from_value(Value::Array(result)))
             }
             PipelineData::Value(Value::Obj(obj)) => {
                 let mut updated = obj.clone();
                 // Only insert if field doesn't exist
                 if updated.get(field).is_none() {
-                    updated.set(field, new_value);
+                    let val = if let Some(ref cl) = closure {
+                        cl.eval_one(&Value::Obj(obj.clone()))?
+                    } else {
+                        new_value
+                    };
+                    updated.set(field, val);
                 }
                 Ok(PipelineData::from_value(Value::Obj(updated)))
             }
@@ -55,12 +66,64 @@ impl Command for InsertCommand {
         &self,
         args: &ParsedArgs,
         input: AtomPipeline,
-        shell: &mut dyn ShellContext,
+        _shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy_out))
+        let field = args.first().unwrap_or("");
+        let raw_value = args.second().unwrap_or("");
+        if field.is_empty() {
+            miette::bail!("insert: field name is required");
+        }
+        let closure = parse_closure(raw_value);
+        let literal = parse_value(raw_value);
+        let (val, atom_type) = match input {
+            AtomPipeline::Atom(atom) => (atom.value, atom.atom_type),
+            AtomPipeline::Stream(mut stream) => {
+                let items: Vec<Value> = stream.collect_remaining().into_iter().map(|a| a.value).collect();
+                (Value::Array(Array::from_vec(items)), AtomType::Table)
+            }
+            AtomPipeline::Empty => return Ok(AtomPipeline::Empty),
+            _ => miette::bail!("insert: input must be a record or table"),
+        };
+        match val {
+            Value::Array(arr) => {
+                let result = if let Some(ref cl) = closure {
+                    insert_array_closure(&arr, field, cl)?
+                } else {
+                    insert_array(&arr, field, &literal)
+                };
+                Ok(AtomPipeline::from_atom(Atom::new(Value::Array(result), atom_type)))
+            }
+            Value::Obj(obj) => {
+                let mut updated = obj.clone();
+                if updated.get(field).is_none() {
+                    let v = if let Some(ref cl) = closure {
+                        cl.eval_one(&Value::Obj(obj))?
+                    } else {
+                        literal
+                    };
+                    updated.set(field, v);
+                }
+                Ok(AtomPipeline::from_atom(Atom::new(Value::Obj(updated), AtomType::Record)))
+            }
+            _ => miette::bail!("insert: input must be an object or array of objects"),
+        }
     }
+}
+
+fn insert_array_closure(arr: &Array, field: &str, cl: &Closure) -> Result<Array> {
+    let mut result = Array::new();
+    for val in arr.iter() {
+        if let Value::Obj(obj) = val {
+            let mut updated = obj.clone();
+            if updated.get(field).is_none() {
+                updated.set(field, cl.eval_one(val)?);
+            }
+            result.push(Value::Obj(updated));
+        } else {
+            result.push(val.clone());
+        }
+    }
+    Ok(result)
 }
 
 fn insert_array(arr: &Array, field: &str, new_value: &Value) -> Array {

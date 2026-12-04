@@ -61,11 +61,24 @@ pub fn parse_chain(input: &str) -> Vec<ChainSegment> {
     let mut chars = input.chars().peekable();
     let mut in_single_quote = false;
     let mut in_double_quote = false;
-    let mut paren_depth: i32 = 0;
+    let mut escape_next = false;
+    let mut paren_depth: usize = 0;
+    let mut brace_depth: usize = 0;
 
     while let Some(c) = chars.next() {
-        // Only look at operators when we're outside quotes and parens.
-        let at_top_level = !in_single_quote && !in_double_quote && paren_depth == 0;
+        if escape_next {
+            escape_next = false;
+            current.push(c);
+            continue;
+        }
+        if c == '\\' && in_double_quote {
+            escape_next = true;
+            current.push(c);
+            continue;
+        }
+        // Only look at operators when we're outside quotes, parens, and braces.
+        let at_top_level =
+            !in_single_quote && !in_double_quote && paren_depth == 0 && brace_depth == 0;
 
         match c {
             '\'' if !in_double_quote && paren_depth == 0 => {
@@ -82,6 +95,14 @@ pub fn parse_chain(input: &str) -> Vec<ChainSegment> {
             }
             ')' if !in_single_quote && !in_double_quote => {
                 paren_depth = paren_depth.saturating_sub(1);
+                current.push(c);
+            }
+            '{' if !in_single_quote && !in_double_quote => {
+                brace_depth += 1;
+                current.push(c);
+            }
+            '}' if !in_single_quote && !in_double_quote => {
+                brace_depth = brace_depth.saturating_sub(1);
                 current.push(c);
             }
             '|' if at_top_level => {

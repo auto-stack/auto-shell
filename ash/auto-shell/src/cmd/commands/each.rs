@@ -2,6 +2,7 @@
 
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use ash_core::pipeline::closure::parse_closure;
 use ash_core::pipeline::operators::get_field;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Array, Value};
@@ -35,7 +36,7 @@ impl Command for EachCommand {
 
         match &input {
             PipelineData::Value(Value::Array(arr)) => {
-                let result = apply_each_array(arr, expr);
+                let result = apply_each_array(arr, expr)?;
                 Ok(PipelineData::from_value(Value::Array(result)))
             }
             _ => miette::bail!("each: input must be an array"),
@@ -82,7 +83,7 @@ impl Command for EachCommand {
             AtomPipeline::Code { .. } => miette::bail!("each: cannot iterate code spans"),
         };
 
-        let result = apply_each_array(&arr, expr);
+        let result = apply_each_array(&arr, expr)?;
         Ok(AtomPipeline::from_atom(Atom::new(
             Value::Array(result),
             AtomType::Table,
@@ -90,16 +91,23 @@ impl Command for EachCommand {
     }
 }
 
-pub(crate) fn apply_each_array(arr: &Array, expr: &str) -> Array {
+pub(crate) fn apply_each_array(arr: &Array, expr: &str) -> Result<Array> {
+    if let Some(cl) = parse_closure(expr) {
+        let mut items = Vec::with_capacity(arr.len());
+        for item in arr.iter() {
+            items.push(cl.eval_one(item)?);
+        }
+        return Ok(Array::from_vec(items));
+    }
     if expr.contains('{') && expr.contains('}') {
         let items: Vec<Value> = arr
             .iter()
             .map(|item| Value::str(&render_item_template(expr, item)))
             .collect();
-        Array::from_vec(items)
+        Ok(Array::from_vec(items))
     } else {
         let field = expr.strip_prefix('.').unwrap_or(expr);
-        extract_field(arr, field)
+        Ok(extract_field(arr, field))
     }
 }
 

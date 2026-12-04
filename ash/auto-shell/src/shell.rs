@@ -178,6 +178,8 @@ pub struct Shell {
     pending_pipe_statuses: Vec<(Option<std::sync::Arc<std::sync::Mutex<Option<std::process::ExitStatus>>>>, i32)>,
     overlays: ash_core::shell::overlay::OverlayManager,
     universal_vars: crate::universal_vars::UniversalVars,
+    custom_defs: HashMap<String, crate::custom_def::CustomDef>,
+    def_depth: usize,
     jobs: JobManager,    // Background/suspended job control
     aliases: HashMap<String, String>, // Plan 302 Step 1.4: alias map
     dir_stack: Vec<PathBuf>,           // Plan 302 Step 3.5: directory stack
@@ -531,6 +533,21 @@ impl Shell {
             reg.register(Box::new(commands::table_ops::JoinCommand));
             reg.register(Box::new(commands::table_ops::MergeCommand));
             reg.register(Box::new(commands::complete::CompleteCommand));
+            reg.register(Box::new(commands::higher_order::ReduceCommand));
+            reg.register(Box::new(commands::higher_order::WindowCommand));
+            reg.register(Box::new(commands::higher_order::ChunksCommand));
+            reg.register(Box::new(commands::higher_order::SkipWhileCommand));
+            reg.register(Box::new(commands::higher_order::TakeWhileCommand));
+            reg.register(Box::new(commands::higher_order::AppendCommand));
+            reg.register(Box::new(commands::higher_order::PrependCommand));
+            reg.register(Box::new(commands::higher_order::HeadersCommand));
+            reg.register(Box::new(commands::value_types::BytesCommand));
+            reg.register(Box::new(commands::value_types::RangeCommand));
+            reg.register(Box::new(commands::bridge_ops::UrlCommand));
+            reg.register(Box::new(commands::bridge_ops::PathCommand));
+            reg.register(Box::new(commands::bridge_ops::FromSsvCommand));
+            reg.register(Box::new(commands::bridge_ops::FromIniCommand));
+            reg.register(Box::new(commands::bridge_ops::FromDispatchCommand));
             // Batch 5: HTTP, datetime, utilities
             reg.register(Box::new(commands::http_get::HttpGetCommand));
             reg.register(Box::new(commands::http_post::HttpPostCommand));
@@ -572,6 +589,8 @@ impl Shell {
             pending_pipe_statuses: Vec::new(),
             overlays: ash_core::shell::overlay::OverlayManager::new(),
             universal_vars: crate::universal_vars::UniversalVars::default_store(),
+            custom_defs: HashMap::new(),
+            def_depth: 0,
             jobs: JobManager::new(),
             aliases: HashMap::new(),
             dir_stack: Vec::new(),
@@ -952,7 +971,7 @@ impl Shell {
         if crate::cmd::builtin::is_legacy_builtin(cmd_name) {
             return false;
         }
-        if self.has_auto_function(cmd_name) {
+        if self.has_auto_function(cmd_name) || self.custom_defs.contains_key(cmd_name) {
             return false;
         }
         true
@@ -1004,7 +1023,15 @@ impl Shell {
                 "pushd" => return self.cmd_pushd(&parts),
                 "popd" => return self.cmd_popd(&parts),
                 "dirs" => return self.cmd_dirs(&parts),
-                "path" => return self.cmd_path(&parts),
+                "path"
+                    if !trimmed.contains('|')
+                        && matches!(
+                            parts.get(1).copied(),
+                            None | Some("add" | "prepend" | "append" | "remove" | "rm" | "list" | "ls" | "clear")
+                        ) =>
+                {
+                    return self.cmd_path(&parts)
+                }
                 "env" | "env.path" => return self.cmd_env(&parts),
                 "completions" => return self.cmd_completions(&parts),
                 // Plan 037 M2.2: `color` moved to the ash-tui crate and is
@@ -1252,6 +1279,14 @@ impl Shell {
         }
 
         // No redirects — normal execution path
+        // Check user-defined structured `def` commands first
+        if let Some(def) = self.custom_defs.get(cmd_name).cloned() {
+            self.set_pipeline_last(true);
+            let owned_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let atom_out = self.execute_custom_def(&def, &owned_args, AtomPipeline::empty())?;
+            return Ok(Some(self.format_output(atom_out)));
+        }
+
         // Check registry first
         self.set_pipeline_last(true); // single command = pipeline final
         if let Some(cmd) = self.registry.get(cmd_name) {
@@ -2103,20 +2138,28 @@ impl Shell {
         &mut self,
         stages: &[ash_core::parser::pipeline::PipeStage],
     ) -> Result<Option<AtomPipeline>> {
+        self.execute_pipeline_stages_with_input(stages, None)
+    }
+
+    fn execute_pipeline_stages_with_input(
+        &mut self,
+        stages: &[ash_core::parser::pipeline::PipeStage],
+        initial_input: Option<AtomPipeline>,
+    ) -> Result<Option<AtomPipeline>> {
         use crate::cmd::{auto, builtin, external};
         use crate::parser::quote::parse_args;
         use ash_core::cmd::external::StreamCapture;
         use ash_core::parser::pipeline::PipeKind;
 
         if stages.is_empty() {
-            return Ok(None);
+            return Ok(initial_input);
         }
 
         let proc_env = self.process_env();
         self.pending_pipe_statuses.clear();
 
-        // Start with empty AtomPipeline
-        let mut input_pipeline: Option<AtomPipeline> = None;
+        // Start with initial_input (or empty)
+        let mut input_pipeline: Option<AtomPipeline> = initial_input;
         // Plan 031 M2.2: accumulate consecutive DSL stages and run them as a
         // single lazy pipeline (`build_lazy`) instead of one eager `apply` per
         // stage. Flushed when a non-DSL stage appears or the pipeline ends.
@@ -2231,6 +2274,24 @@ impl Shell {
                     self.last_denial = Some(format!("{e}")); // Plan 072 M2
                     return Ok(None);
                 }
+            }
+
+            // ── Phase 0.5: User-defined structured `def` command ──
+            if let Some(def) = self.custom_defs.get(cmd_name).cloned() {
+                let input = input_pipeline.take().unwrap_or_else(AtomPipeline::empty);
+                self.set_pipeline_last(is_last);
+                let owned_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let out = self.execute_custom_def(&def, &owned_args, input)?;
+                self.pending_pipe_statuses.push((None, 0));
+                input_pipeline = Some(match out_stream {
+                    PipeKind::Stderr => AtomPipeline::Empty,
+                    PipeKind::Stdout | PipeKind::StdoutAndStderr => out,
+                });
+                if is_last {
+                    self.resolve_pipestatus();
+                    return Ok(input_pipeline);
+                }
+                continue;
             }
 
             // ── Phase 1: Registered command (uses AtomPipeline via run_atom) ──
@@ -2733,68 +2794,122 @@ impl Shell {
     }
 
     /// Expand variables in input string
-    /// Supports $name and ${name} syntax
+    /// Supports $name and ${name} syntax, preserving closure parameters inside `{ |...| ... }`.
     fn expand_variables(&self, input: &str) -> String {
         let mut result = String::new();
         let mut chars = input.chars().peekable();
         let mut in_var = false;
         let mut in_braced_var = false;
         let mut var_name = String::new();
+        let mut closure_stack: Vec<Vec<String>> = Vec::new();
+        let mut brace_depth_non_closure: usize = 0;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut esc = false;
+
+        let flush_var = |name: &str, braced: bool, stack: &[Vec<String>], out: &mut String| {
+            let is_closure_param = !stack.is_empty()
+                && (matches!(name, "it" | "acc")
+                    || stack.iter().any(|ps| ps.iter().any(|p| p == name)));
+            if is_closure_param {
+                out.push('$');
+                if braced {
+                    out.push('{');
+                    out.push_str(name);
+                    out.push('}');
+                } else {
+                    out.push_str(name);
+                }
+            } else if let Some(value) = self.get_variable(name) {
+                out.push_str(&value);
+            }
+        };
 
         while let Some(c) = chars.next() {
-            if c == '$' {
-                if in_var {
-                    // We were in a variable, now we see another $
-                    // Finish the previous variable first
-                    if let Some(value) = self.get_variable(&var_name) {
-                        result.push_str(&value);
-                    }
+            if in_braced_var {
+                if c == '}' {
+                    in_braced_var = false;
+                    flush_var(&var_name, true, &closure_stack, &mut result);
                     var_name.clear();
+                } else {
+                    var_name.push(c);
                 }
-
+                continue;
+            }
+            if in_var {
+                if c.is_alphanumeric() || c == '_' {
+                    var_name.push(c);
+                    continue;
+                }
+                in_var = false;
+                flush_var(&var_name, false, &closure_stack, &mut result);
+                var_name.clear();
+                // Fall through so `c` (including `}` closing a closure) is processed normally!
+            }
+            if esc {
+                esc = false;
+                result.push(c);
+                continue;
+            }
+            if c == '\\' && in_dq {
+                esc = true;
+                result.push(c);
+                continue;
+            }
+            if c == '\'' && !in_dq {
+                in_sq = !in_sq;
+                result.push(c);
+                continue;
+            }
+            if c == '"' && !in_sq {
+                in_dq = !in_dq;
+                result.push(c);
+                continue;
+            }
+            if !in_sq && !in_dq && c == '{' {
+                let rest: String = chars.clone().collect();
+                let trimmed = rest.trim_start();
+                if let Some(after_pipe) = trimmed.strip_prefix('|') {
+                    if let Some(end_pipe) = after_pipe.find('|') {
+                        let params: Vec<String> = after_pipe[..end_pipe]
+                            .split(|ch: char| ch == ',' || ch.is_whitespace())
+                            .map(|p| p.trim().trim_start_matches('$').to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        closure_stack.push(params);
+                    } else {
+                        brace_depth_non_closure += 1;
+                    }
+                } else if !closure_stack.is_empty() {
+                    brace_depth_non_closure += 1;
+                }
+                result.push(c);
+                continue;
+            }
+            if !in_sq && !in_dq && c == '}' {
+                if brace_depth_non_closure > 0 {
+                    brace_depth_non_closure -= 1;
+                } else if !closure_stack.is_empty() {
+                    closure_stack.pop();
+                }
+                result.push(c);
+                continue;
+            }
+            if c == '$' {
                 if let Some(&'{') = chars.peek() {
-                    // Start of ${name} syntax
                     chars.next(); // consume '{'
                     in_braced_var = true;
                     in_var = false;
                     var_name.clear();
                 } else if matches!(chars.peek(), Some('?' | '@' | '#' | '!')) {
-                    // POSIX special parameters that are single non-alphanumeric
-                    // chars (routed to get_variable, which already maps them).
-                    // NOTE: `_` is intentionally excluded — it's a valid name char,
-                    // so special-casing it would break names like `$_foo`.
                     let sc = chars.next().unwrap();
                     if let Some(value) = self.get_variable(&sc.to_string()) {
                         result.push_str(&value);
                     }
                 } else {
-                    // Start of $name syntax
                     in_var = true;
                     in_braced_var = false;
                     var_name.clear();
-                }
-            } else if in_braced_var {
-                if c == '}' {
-                    // End of ${name}
-                    in_braced_var = false;
-                    if let Some(value) = self.get_variable(&var_name) {
-                        result.push_str(&value);
-                    }
-                    var_name.clear();
-                } else {
-                    var_name.push(c);
-                }
-            } else if in_var {
-                // $name syntax - variable name ends at non-alphanumeric chars
-                if !c.is_alphanumeric() && c != '_' {
-                    in_var = false;
-                    if let Some(value) = self.get_variable(&var_name) {
-                        result.push_str(&value);
-                    }
-                    var_name.clear();
-                    result.push(c);
-                } else {
-                    var_name.push(c);
                 }
             } else {
                 result.push(c);
@@ -2803,9 +2918,7 @@ impl Shell {
 
         // Handle variable at end of string
         if in_var {
-            if let Some(value) = self.get_variable(&var_name) {
-                result.push_str(&value);
-            }
+            flush_var(&var_name, false, &closure_stack, &mut result);
         }
 
         result
@@ -5192,15 +5305,108 @@ impl Shell {
     // `Shell::register_commands`. It depended on nu-ansi-term helpers that
     // now live in `ash_tui::term::color`.
 
-    /// `def` — define a shell function.
-    ///
-    /// Translates to AutoLang `fn` syntax. Supports two forms:
-    ///
-    ///   `def ll [] { ls -la }`          →  `fn ll() { > ls -la }`
-    ///   `def greet [name] { echo $name }` →  `fn greet(name) { > echo $name }`
-    ///
-    /// The body uses `>` prefix for shell commands (ASH convention).
+    fn execute_custom_def(
+        &mut self,
+        def: &crate::custom_def::CustomDef,
+        args: &[String],
+        input: AtomPipeline,
+    ) -> Result<AtomPipeline> {
+        if args.iter().any(|a| a == "--help" || a == "-h") {
+            return Ok(AtomPipeline::text(def.format_help()));
+        }
+        if self.def_depth >= 32 {
+            miette::bail!("def '{}': recursion depth limit exceeded", def.name);
+        }
+        let body = def.expand_body(args)?;
+        let chain = ash_core::parser::pipeline::parse_chain(&body);
+        let stages: Vec<ash_core::parser::pipeline::PipeStage> = chain
+            .into_iter()
+            .filter(|s| !s.command.trim().is_empty())
+            .map(|s| ash_core::parser::pipeline::PipeStage {
+                command: s.command,
+                out_stream: match s.op {
+                    Some(ash_core::parser::pipeline::ChainOp::ErrPipe) => {
+                        ash_core::parser::pipeline::PipeKind::Stderr
+                    }
+                    Some(ash_core::parser::pipeline::ChainOp::OutErrPipe) => {
+                        ash_core::parser::pipeline::PipeKind::StdoutAndStderr
+                    }
+                    _ => ash_core::parser::pipeline::PipeKind::Stdout,
+                },
+            })
+            .collect();
+        self.def_depth += 1;
+        let res = self.execute_pipeline_stages_with_input(&stages, Some(input));
+        self.def_depth -= 1;
+        Ok(res?.unwrap_or(AtomPipeline::Empty))
+    }
+
+    /// Return names of all user-defined `def` commands (for completion).
+    pub fn custom_def_names(&self) -> Vec<&str> {
+        self.custom_defs.keys().map(String::as_str).collect()
+    }
+
+    /// Return completion signatures for user-defined `def` commands only.
+    pub fn custom_def_signatures(&self) -> Vec<ash_core::completions::CompletionSignature> {
+        self.custom_defs
+            .iter()
+            .map(|(name, def)| ash_core::completions::CompletionSignature {
+                name: name.clone(),
+                description: def
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| "Custom command".to_string()),
+                arguments: def
+                    .params
+                    .iter()
+                    .map(|p| ash_core::completions::CompletionArgument {
+                        name: p.name.clone(),
+                        description: p
+                            .param_type
+                            .clone()
+                            .unwrap_or_else(|| "any".to_string()),
+                        required: p.default.is_none(),
+                        is_flag: false,
+                        short: None,
+                        is_option: false,
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Return completion signatures for all registered commands and user-defined `def` commands.
+    pub fn completion_signatures(&self) -> Vec<ash_core::completions::CompletionSignature> {
+        let mut sigs: Vec<ash_core::completions::CompletionSignature> = self
+            .registry
+            .params()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        sigs.extend(self.custom_def_signatures());
+        sigs
+    }
+
+    /// `def` — define a shell function (structured pipeline `CustomDef` or AutoLang `fn`).
     fn cmd_def(&mut self, input: &str) -> Result<Option<String>> {
+        if let Ok(parsed) = crate::custom_def::parse_def(input) {
+            if !crate::custom_def::body_is_autolang_script(&parsed.body) {
+                let shell_only = parsed.description.is_some()
+                    || parsed.name.contains('-')
+                    || parsed
+                        .params
+                        .iter()
+                        .any(|p| p.param_type.is_some() || p.default.is_some())
+                    || parsed.body.contains('|')
+                    || parsed.body.contains('{');
+                self.custom_defs.insert(parsed.name.clone(), parsed);
+                if shell_only {
+                    return Ok(None);
+                }
+            } else {
+                self.custom_defs.remove(&parsed.name);
+            }
+        }
         // Parse: def name [params] { body }
         // Strip leading "def "
         let rest = input.strip_prefix("def ").unwrap_or(input).trim();
@@ -6002,9 +6208,12 @@ fn suggest_command(shell: &Shell, name: &str) -> Option<String> {
         }
     }
 
-    // Aliases
+    // Aliases & custom defs
     for alias_name in shell.aliases.keys() {
         candidates.push(alias_name.as_str());
+    }
+    for def_name in shell.custom_def_names() {
+        candidates.push(def_name);
     }
 
     // PATH executables (scan dirs for entries with same first char, bounded).
@@ -6153,15 +6362,53 @@ fn expand_braces(input: &str) -> String {
     let n = chars.len();
     let mut result = String::new();
     let mut i = 0;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut esc = false;
 
     while i < n {
-        if chars[i] == '{' {
+        let ch = chars[i];
+        if esc {
+            esc = false;
+            result.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && in_dq {
+            esc = true;
+            result.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_dq {
+            in_sq = !in_sq;
+            result.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_sq {
+            in_dq = !in_dq;
+            result.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '{' && !in_sq && !in_dq {
             // Find the matching close brace on the same level.
             if let Some(close) = find_matching_brace(&chars, i) {
                 let inner: String = chars[i + 1..close].iter().collect();
+                if inner.trim_start().starts_with('|') {
+                    // Closure `{ |...| ... }`: copy verbatim without expanding inner `{a:1,b:2}`.
+                    result.extend(&chars[i..=close]);
+                    i = close + 1;
+                    continue;
+                }
                 // Check it looks like a brace list (has comma, no spaces in items).
                 let options: Vec<&str> = inner.split(',').collect();
-                if options.len() >= 2 && options.iter().all(|o| !o.is_empty()) {
+                if options.len() >= 2
+                    && options
+                        .iter()
+                        .all(|o| !o.is_empty() && !o.chars().any(char::is_whitespace))
+                {
                     // Extract prefix and suffix.
                     let prefix: String = result.drain(..).collect(); // everything before { is prefix
                     let suffix_start = close + 1;
@@ -6181,7 +6428,7 @@ fn expand_braces(input: &str) -> String {
                 }
             }
         }
-        result.push(chars[i]);
+        result.push(ch);
         i += 1;
     }
     input.to_string()

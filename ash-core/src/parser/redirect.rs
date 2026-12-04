@@ -52,8 +52,20 @@ pub fn parse_redirect(input: &str) -> (String, Option<Redirect>) {
     let mut chars = input.chars().peekable();
     let mut in_single_quote = false;
     let mut in_double_quote = false;
+    let mut escape_next = false;
+    let mut brace_depth: usize = 0;
 
     while let Some(c) = chars.next() {
+        if escape_next {
+            escape_next = false;
+            clean.push(c);
+            continue;
+        }
+        if c == '\\' && in_double_quote {
+            escape_next = true;
+            clean.push(c);
+            continue;
+        }
         // Track quote state
         match c {
             '\'' if !in_double_quote => {
@@ -66,11 +78,21 @@ pub fn parse_redirect(input: &str) -> (String, Option<Redirect>) {
                 clean.push(c);
                 continue;
             }
+            '{' if !in_single_quote && !in_double_quote => {
+                brace_depth += 1;
+                clean.push(c);
+                continue;
+            }
+            '}' if !in_single_quote && !in_double_quote => {
+                brace_depth = brace_depth.saturating_sub(1);
+                clean.push(c);
+                continue;
+            }
             _ => {}
         }
 
-        // Only process operators outside quotes
-        if in_single_quote || in_double_quote {
+        // Only process operators outside quotes and braces
+        if in_single_quote || in_double_quote || brace_depth > 0 {
             clean.push(c);
             continue;
         }
