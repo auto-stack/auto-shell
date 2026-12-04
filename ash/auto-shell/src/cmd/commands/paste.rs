@@ -1,11 +1,11 @@
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::Value;
 use miette::{IntoDiagnostic, Result};
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 
 pub struct PasteCommand;
 
@@ -21,50 +21,6 @@ impl Command for PasteCommand {
             .flag_with_short("serial", 's', "Process files one at a time (serial)")
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let delimiter = if args.has_flag("delimiters") {
-            args.positionals.iter().find(|s| !Path::new(s).exists() || s.starts_with('-'))
-                .map(|s| s.as_str())
-                .unwrap_or("\t")
-                .to_string()
-        } else {
-            "\t".to_string()
-        };
-
-        let serial = args.has_flag("serial");
-
-        // Collect file paths from positional args that look like files
-        let file_args: Vec<&str> = args.positionals.iter()
-            .filter(|s| Path::new(s).exists())
-            .map(|s| s.as_str())
-            .collect();
-
-        if file_args.is_empty() {
-            // Merge from pipeline input
-            let text = get_text(input)?;
-            let result = paste_single(&text, &delimiter, serial);
-            Ok(PipelineData::from_text(result))
-        } else {
-            // Read multiple files and merge side-by-side
-            let file_contents: Vec<String> = file_args
-                .iter()
-                .map(|p| std::fs::read_to_string(Path::new(p)).into_diagnostic())
-                .collect::<Result<Vec<String>>>()?;
-
-            let result = if serial {
-                paste_serial(&file_contents, &delimiter)
-            } else {
-                paste_parallel(&file_contents, &delimiter)
-            };
-            Ok(PipelineData::from_text(result))
-        }
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -72,9 +28,75 @@ impl Command for PasteCommand {
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
         let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&text), AtomType::Text)))
+        let has_delim = args.has_flag("delimiters");
+        let mut delimiter = "\t".to_string();
+        let mut file_paths = Vec::new();
+        let mut consumed_delim = !has_delim;
+
+        for arg in &args.positionals {
+            if !consumed_delim {
+                // If `-d` is active, the first non-existing positional (or explicit '-' / single-char delim)
+                // is the delimiter; otherwise treat it as a file path.
+                let is_existing_file = shell
+                    .resolve_path(arg, false)
+                    .map(|p| p.exists())
+                    .unwrap_or(false);
+                if !is_existing_file || arg.starts_with('-') {
+                    delimiter = arg.clone();
+                    consumed_delim = true;
+                    continue;
+                }
+            }
+            file_paths.push(shell.resolve_path(arg, false)?);
+        }
+
+        let serial = args.has_flag("serial");
+
+        let result = if file_paths.is_empty() {
+            let text = get_text(legacy_in)?;
+            paste_single(&text, &delimiter, serial)
+        } else if serial {
+            let mut out = Vec::with_capacity(file_paths.len());
+            for path in &file_paths {
+                let reader = BufReader::new(File::open(path).into_diagnostic()?);
+                let lines: Vec<String> = reader.lines().collect::<std::io::Result<_>>().into_diagnostic()?;
+                out.push(lines.join(&delimiter));
+            }
+            out.join("\n")
+        } else {
+            // Lockstep streaming across all files: one line per file per row.
+            let mut readers: Vec<BufReader<File>> = file_paths
+                .iter()
+                .map(|p| Ok(BufReader::new(File::open(p).into_diagnostic()?)))
+                .collect::<Result<Vec<_>>>()?;
+            let mut rows = Vec::new();
+            let mut buf = String::new();
+            loop {
+                let mut row = Vec::with_capacity(readers.len());
+                let mut any_read = false;
+                for r in &mut readers {
+                    buf.clear();
+                    let n = r.read_line(&mut buf).into_diagnostic()?;
+                    if n > 0 {
+                        any_read = true;
+                        let line = buf.trim_end_matches(&['\r', '\n'][..]).to_string();
+                        row.push(line);
+                    } else {
+                        row.push(String::new());
+                    }
+                }
+                if !any_read {
+                    break;
+                }
+                rows.push(row.join(&delimiter));
+            }
+            rows.join("\n")
+        };
+
+        Ok(AtomPipeline::from_atom(Atom::new(
+            Value::str(&result),
+            AtomType::Text,
+        )))
     }
 }
 

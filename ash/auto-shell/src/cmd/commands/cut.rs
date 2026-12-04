@@ -1,11 +1,11 @@
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::Value;
 use miette::{IntoDiagnostic, Result};
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 
 pub struct CutCommand;
 
@@ -24,16 +24,21 @@ impl Command for CutCommand {
             .flag_with_short("only-delimited", 's', "Suppress lines without the delimiter")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+        input: AtomPipeline,
+        shell: &mut dyn ShellContext,
+    ) -> Result<AtomPipeline> {
+        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
         let text = if let Some(path) = args.first() {
-            std::fs::read_to_string(Path::new(path)).into_diagnostic()?
+            let resolved = shell.resolve_path(path, false)?;
+            let file = File::open(&resolved).into_diagnostic()?;
+            let reader = BufReader::new(file);
+            let lines: Vec<String> = reader.lines().collect::<std::io::Result<_>>().into_diagnostic()?;
+            lines.join("\n")
         } else {
-            get_text(input)?
+            get_text(legacy_in)?
         };
 
         // Plan 006 P0-3: -c / -b / -f are mutually exclusive (POSIX).
@@ -49,13 +54,13 @@ impl Command for CutCommand {
         // -c : characters (UTF-8 aware)
         if let Some(spec) = args.get_option("characters") {
             let ranges = parse_ranges(spec)?;
-            return Ok(PipelineData::from_text(cut_characters(&text, &ranges, spec)));
+            return Ok(AtomPipeline::text(cut_characters(&text, &ranges, spec)));
         }
 
         // -b : bytes (UTF-8 char-boundary aware)
         if let Some(spec) = args.get_option("bytes") {
             let ranges = parse_ranges(spec)?;
-            return Ok(PipelineData::from_text(cut_bytes(&text, &ranges, spec)));
+            return Ok(AtomPipeline::text(cut_bytes(&text, &ranges, spec)));
         }
 
         // -f : fields (existing path, unchanged). -s only meaningful with -f.
@@ -70,10 +75,8 @@ impl Command for CutCommand {
         let fields_spec = args
             .positionals
             .iter()
-            .skip_while(|s| {
-                // skip the file path (first positional) and any -d value
-                s.as_str() == delim.as_str()
-            })
+            .skip(1) // skip the file path (first positional)
+            .filter(|s| s.as_str() != delim.as_str())
             .find(|s| {
                 s.contains(',') || s.contains('-') || s.chars().all(|c| c.is_ascii_digit())
             })
@@ -82,19 +85,7 @@ impl Command for CutCommand {
         let field_indices = parse_field_list(&spec)?;
 
         let result = cut_fields(&text, &delim, &field_indices, only_delimited);
-        Ok(PipelineData::from_text(result))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&text), AtomType::Text)))
+        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&result), AtomType::Text)))
     }
 }
 

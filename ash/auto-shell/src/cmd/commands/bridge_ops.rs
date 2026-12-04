@@ -1,7 +1,7 @@
 //! Text-to-structured bridge commands: `url`, `path`, `from-ssv`, `from-ini`, `from` (PLAN-094 T-03).
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::pipeline::{AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
 use miette::{IntoDiagnostic, Result};
@@ -35,16 +35,6 @@ impl Command for UrlCommand {
         Signature::new("url", "Parse, join, encode, or decode URLs")
             .required("subcommand", "parse | join | encode | decode")
             .optional("input", "URL or string argument")
-    }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
     fn run_atom(
         &self,
@@ -263,16 +253,6 @@ impl Command for PathCommand {
             .optional("arg1", "Path or base directory")
             .optional("arg2", "Optional second path")
     }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -446,16 +426,6 @@ impl Command for FromSsvCommand {
             .option_with_short("minimum-spaces", 'm', "Minimum spaces between columns (default: 1)")
             .flag_with_short("noheaders", 'n', "Treat first row as data instead of headers")
     }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -521,16 +491,6 @@ impl Command for FromIniCommand {
     fn signature(&self) -> Signature {
         Signature::new("from-ini", "Parse INI configuration text into a nested record")
     }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
     fn run_atom(
         &self,
         _args: &ParsedArgs,
@@ -582,16 +542,6 @@ impl Command for FromDispatchCommand {
         Signature::new("from", "Parse structured text formats (ssv, ini, json, csv, toml, yaml, xml)")
             .required("format", "Format name: ssv | ini | json | csv | toml | yaml | xml")
             .passthrough_flags()
-    }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
     fn run_atom(
         &self,

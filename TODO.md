@@ -8,20 +8,20 @@
 
 ### P1(结构止血,建议紧随 070)
 
-- [ ] **CI 修复与全量化**:ash workspace `cargo test --workspace`(frontend 模块测试与 examples e2e 回归网入 CI;Plan 071 融合后已并入 ash 包);ci.yml:79 parity 选择器指向改名前的包,疑似失效需修;rustfmt/clippy 从 continue-on-error 转硬门槛。(候选下一计划,半天量,可与文档止血合并)
+- [x] **CI 修复与全量化**:ash workspace `cargo test --workspace` + Phase 0A-3D 集成测试全量入 CI(PLAN-093/096 已补齐;clippy 因存量警告仍保留 continue-on-error)。
 - [ ] **文档止血**:README/for-agents/SKILL 删除代码中不存在的 `ash agent` 子命令族与已退役 F3 流程;README 项目结构图修正(auto-shell/ash 角色写反、漏 ash-tui);补一个"文档冒烟"脚本(校验文档中 `ash xxx` 子命令真实存在)。
 - [ ] **合并根 workspace**:统一 Cargo.lock/target,消 axum 0.7+0.8 双版本与 windows 0.58/0.61/0.62 三版本共存(双 target 实测 ~6.9GB)。
-- [ ] **shell.rs 第一刀拆分**:内联 builtins(cmd_* 19 个)迁入既有 registry 抽象 + expansion 抽独立模块,调用点不动。
+- [x] **shell.rs 模块化拆分**:已拆分为 `shell/{mod,pipeline,expand,builtins,jobs,tests}.rs` 内聚子模块(PLAN-096)。
 - [ ] **前后端契约 codegen**:serde 结构体为源生成 TS 类型,删 ash-server/src/types.rs 与 vue 侧 api.ts 两处手工镜像。
-- [ ] **外部命令 fallback 引号注入修复**(external.rs 3+3 处 PS/sh 拼接不转义)+ **中文控制台编码**(全仓 UTF-8 硬编码,cp936 下必乱码)。
-- [ ] **子进程超时与上限**:cmd.output() 无超时、捕获 stdout 无内存上限、每 spawn 泄漏 wait 线程;按 DEBTS 既定务实补丁路线(sleep/http 上限)起步。
+- [x] **外部命令 fallback 引号注入修复**(PLAN-093)+ **中文控制台编码**(PLAN-093 Windows CP936/GB18030 自适应解码)。
+- [ ] **子进程超时与上限**:cmd.output() 无超时、捕获 stdout 无内存上限、每 spawn 泄漏 wait 线程;按 DEBTS 既定务实补丁路线(sleep/http 上限)起步(方向二 Phase 1)。
 
 ### P2(内核偿债,一个月)
 
-- [ ] PipelineData→AtomPipeline 迁移定截止日期,桥接层(pipeline_convert.rs)限期拆除。
+- [x] **Command 主契约倒置为 AtomPipeline**:`Command::run_atom` 已成为主方法,`run` 退化为默认兼容桥接(PLAN-096);彻底拆除 `pipeline_convert.rs` 待 47 个 legacy 命令逐个迁移后收口。
 - [ ] 错误类型分域:thiserror 枚举替代 miette 即时字符串(现全仓仅 1 处 derive),denial 可编程识别;清理 157 处 `let _ =`/`.ok()` 吞错聚集。
 - [ ] 解析器诊断化:未闭合引号报错而非静默吞到 EOF;lexer 与 external.rs parse_command 两套 tokenizer 合一。
-- [ ] lazy operator 全覆盖(FilterAll/Map/Reverse 等中途 collect)与 cat/grep 大文件分块(现 17 命令全量 read_to_string)。
+- [x] **lazy operator 全覆盖与文件命令流式/沙箱加固**:16 算子纯懒下推(PLAN-091)+ `cat`/`head`/`tail`/`wc`/`grep`/`cut`/`diff`/`fmt`/`paste`/`sort`/`split` 全部流式读取并经 `resolve_path` 沙箱校验(PLAN-091/096)。
 - [ ] 安全集成测试套件:REVIEW §二每条发现一个红→绿用例。
 - [ ] host.rs 重入死锁风险:锁外调用 + debug 断言(unsafe Send/Sync 担保机制化)。
 

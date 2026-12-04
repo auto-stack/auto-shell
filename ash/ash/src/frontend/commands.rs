@@ -21,7 +21,7 @@ pub use less::{LessCommand, MoreCommand};
 
 use crate::term::color::{detect_color_depth, resolve_fg, ColorDepth};
 use auto_shell::cmd::parser::ParsedArgs;
-use auto_shell::cmd::{Command, PipelineData, ShellContext, Signature};
+use auto_shell::cmd::{Command, ShellContext, Signature};
 use auto_shell::shell::PagerHook;
 use ash_core::pipeline::AtomPipeline;
 use miette::Result;
@@ -58,17 +58,6 @@ impl Command for ColorCommand {
 
     fn signature(&self) -> Signature {
         Signature::new("color", "24-bit color demo (rainbow) or color-depth report")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let sub = args.get_positional(0).map(|s| s.as_str()).unwrap_or("depth");
-        let out = color_dispatch(sub)?;
-        Ok(PipelineData::from_text(out))
     }
 
     fn run_atom(

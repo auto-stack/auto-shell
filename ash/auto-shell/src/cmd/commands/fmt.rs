@@ -1,11 +1,11 @@
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::Value;
 use miette::{IntoDiagnostic, Result};
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 
 pub struct FmtCommand;
 
@@ -20,34 +20,6 @@ impl Command for FmtCommand {
             .flag_with_short("width", 'w', "Target line width (default: 79)")
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let text = if let Some(path) = args.first() {
-            if Path::new(path).exists() {
-                std::fs::read_to_string(Path::new(path)).into_diagnostic()?
-            } else {
-                get_text(input)?
-            }
-        } else {
-            get_text(input)?
-        };
-
-        let width: usize = if args.has_flag("width") {
-            args.positionals.iter()
-                .find_map(|s| s.parse::<usize>().ok())
-                .unwrap_or(79)
-        } else {
-            79
-        };
-
-        let result = fmt_text(&text, width);
-        Ok(PipelineData::from_text(result))
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -55,9 +27,42 @@ impl Command for FmtCommand {
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
         let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&text), AtomType::Text)))
+        let width_only = args.has_flag("width")
+            && args.positional_count() == 1
+            && args.first().is_some_and(|s| s.parse::<usize>().is_ok());
+        let file_arg = if width_only {
+            None
+        } else {
+            args.positionals
+                .iter()
+                .find(|s| !(args.has_flag("width") && s.parse::<usize>().is_ok()))
+        };
+
+        let text = if let Some(path) = file_arg {
+            let resolved = shell.resolve_path(path, false)?;
+            let lines: Vec<String> = BufReader::new(File::open(&resolved).into_diagnostic()?)
+                .lines()
+                .collect::<std::io::Result<_>>()
+                .into_diagnostic()?;
+            lines.join("\n")
+        } else {
+            get_text(legacy_in)?
+        };
+
+        let width: usize = if args.has_flag("width") {
+            args.positionals
+                .iter()
+                .find_map(|s| s.parse::<usize>().ok())
+                .unwrap_or(79)
+        } else {
+            79
+        };
+
+        let result = fmt_text(&text, width);
+        Ok(AtomPipeline::from_atom(Atom::new(
+            Value::str(&result),
+            AtomType::Text,
+        )))
     }
 }
 
