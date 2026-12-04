@@ -1580,6 +1580,161 @@ impl Shell {
             || !self.policy.writable_roots.is_empty()
     }
 
+    /// PLAN-087: Execute a single validated foreground command and return its
+    /// structured [`crate::command_result::CommandResult`]. Never falls back to
+    /// a platform shell (`cmd.exe` / PowerShell / `/bin/sh`).
+    pub fn execute_command_result(
+        &mut self,
+        input: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> crate::command_result::CommandResult {
+        use crate::cmd::{auto, builtin};
+        use crate::command_result::{
+            spawn_direct_and_collect, CommandOutcome, CommandResult, MAX_RESULT_BYTES,
+        };
+
+        let raw_parts = match crate::command_result::parse_single_foreground(input) {
+            Ok(parts) => parts,
+            Err(err_result) => return err_result,
+        };
+        let parts = if raw_parts.len() > 1 {
+            self.expand_globs(&raw_parts)
+        } else {
+            raw_parts
+        };
+        let cmd_name = &parts[0];
+        let args = &parts[1..];
+        let is_external = self.classify_is_external(cmd_name);
+        let args_vec: Vec<String> = args.to_vec();
+
+        match self.policy.check(cmd_name, &args_vec, is_external) {
+            Ok(ash_core::security::Decision::Allow) => {
+                self.policy.audit(&ash_core::security::AuditRecord {
+                    command: input.trim().to_string(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    decision: "allowed".into(),
+                    exit_code: Some(self.last_exit_code),
+                    reason: None,
+                });
+            }
+            Ok(ash_core::security::Decision::DryRun) => {
+                self.policy.audit(&ash_core::security::AuditRecord {
+                    command: input.trim().to_string(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    decision: "dry-run".into(),
+                    exit_code: Some(0),
+                    reason: None,
+                });
+                return CommandResult::error(
+                    CommandOutcome::Denied,
+                    "command_result.dry_run",
+                    format!("dry-run: would execute {}", input.trim()),
+                );
+            }
+            Err(e) => {
+                self.last_exit_code = 1;
+                self.policy.audit(&ash_core::security::AuditRecord {
+                    command: input.trim().to_string(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    decision: "denied".into(),
+                    exit_code: Some(1),
+                    reason: Some(format!("{e}")),
+                });
+                return CommandResult::error(
+                    CommandOutcome::Denied,
+                    "command_result.denied",
+                    format!("{e}"),
+                );
+            }
+        }
+
+        if !is_external {
+            let was_compat = self.bash_compat;
+            self.bash_compat = true;
+            self.set_pipeline_last(true);
+            let outcome = if let Some(cmd) = self.registry.get(cmd_name) {
+                let signature = cmd.signature();
+                match crate::cmd::parser::parse_args(&signature, args) {
+                    Ok(parsed_args) => {
+                        if parsed_args.help_requested {
+                            Ok(Some(signature.format_help()))
+                        } else {
+                            cmd.run_atom(&parsed_args, AtomPipeline::empty(), self)
+                                .map(|atom_out| Some(self.format_output(atom_out)))
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            } else if let Some(output) = match builtin::execute_builtin(input.trim(), &self.current_dir) {
+                Ok(o) => o,
+                Err(e) => {
+                    self.bash_compat = was_compat;
+                    self.last_exit_code = 1;
+                    return CommandResult::error(
+                        CommandOutcome::Failed,
+                        "command_result.builtin_failed",
+                        format!("{e}"),
+                    );
+                }
+            } {
+                Ok(Some(output))
+            } else if self.has_auto_function(cmd_name) {
+                auto::execute_auto_function(self, cmd_name, args, None)
+            } else {
+                Ok(None)
+            };
+            self.bash_compat = was_compat;
+
+            return match outcome {
+                Ok(maybe_out) => {
+                    let stdout = maybe_out.unwrap_or_default();
+                    if stdout.len() > MAX_RESULT_BYTES {
+                        self.last_exit_code = 1;
+                        return CommandResult::error(
+                            CommandOutcome::ResourceExceeded,
+                            "command_result.over_budget",
+                            format!("combined stdout+stderr exceeded {MAX_RESULT_BYTES} bytes"),
+                        );
+                    }
+                    self.last_exit_code = 0;
+                    CommandResult::exited(0, stdout, String::new())
+                }
+                Err(e) => {
+                    self.last_exit_code = 1;
+                    CommandResult::error(
+                        CommandOutcome::Failed,
+                        "command_result.builtin_failed",
+                        format!("{e}"),
+                    )
+                }
+            };
+        }
+
+        let result = spawn_direct_and_collect(cmd_name, args, &self.current_dir, cancel);
+        self.last_exit_code = match result.outcome {
+            CommandOutcome::Exited => result.exit_code.unwrap_or(1),
+            CommandOutcome::NotFound => 127,
+            CommandOutcome::Cancelled => 130,
+            _ => 1,
+        };
+        result
+    }
+
+    /// PLAN-087: [`Self::execute_command_result`] for the AV `shell_exec` host
+    /// callback (applies `$1`/`$VAR` interpolation and honors the active run's
+    /// cancel flag).
+    pub(crate) fn execute_command_result_for_av(
+        &mut self,
+        input: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> crate::command_result::CommandResult {
+        let lock = self.locked_mode.take();
+        let interpolated = self.interpolate_auto_vars(input);
+        let result = self.execute_command_result(&interpolated, cancel);
+        self.locked_mode = lock;
+        result
+    }
+
     /// PLAN-084: [`Self::execute_query`] with the denial surfacing of
     /// [`Self::execute_capture_for_av`].
     pub(crate) fn execute_query_for_av(

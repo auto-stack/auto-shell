@@ -161,7 +161,7 @@ fn execute(
     };
     Ok(auto_lang_ace_host::shell_bridge::run_shell_script(
         &request,
-        &mut ShellCallbacks { shell, carry },
+        &mut ShellCallbacks { shell, carry, cancel },
     ))
 }
 
@@ -207,6 +207,9 @@ struct ShellCallbacks<'a, 'b> {
     /// Its borrow is the caller's, independent of the shell's (a `&mut dyn`
     /// borrow is invariant, so the two cannot be folded into one lifetime).
     carry: Option<&'b mut dyn StateCarry>,
+    /// Active run's cancel flag (used by `shell_exec` to kill/reap running
+    /// child processes on cancellation).
+    cancel: Option<&'a AtomicBool>,
 }
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -285,6 +288,19 @@ impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_, '_> {
             .execute_query_for_av(cmd)
             .map_err(capture_error)?;
         Ok(crate::cmd::commands::to_json::value_to_json(&value, 0, 0))
+    }
+
+    /// PLAN-087: `shell_exec(cmd)` structured single-command result as JSON v1.
+    fn exec(
+        &mut self,
+        cmd: &str,
+    ) -> std::result::Result<String, auto_lang_ace_host::shell_bridge::ShellHostError> {
+        let result = self.shell.execute_command_result_for_av(cmd, self.cancel);
+        serde_json::to_string(&result).map_err(|e| {
+            auto_lang_ace_host::shell_bridge::ShellHostError::Failed(format!(
+                "command result serialization failed: {e}"
+            ))
+        })
     }
 
     /// `export(key, value)`: the shell's environment.

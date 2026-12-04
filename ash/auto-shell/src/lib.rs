@@ -22,6 +22,7 @@ pub mod ai;
 // Legacy modules (will migrate into ash-core or frontend over time)
 pub mod auto_config;
 pub mod cmd;
+pub mod command_result;
 pub mod completions;
 pub mod config;
 pub mod data;

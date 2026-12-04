@@ -67,6 +67,17 @@ fn main() -> Result<()> {
     // (`-c` consumes its argument and returns, so a `--json` *after* it would
     // otherwise never be seen.)
     let json_mode = args.iter().any(|a| a == "--json");
+    // PLAN-087: `--result-json` emits a single structured CommandResult JSON
+    // object for `ash --result-json -c <cmd>`.
+    let result_json = args.iter().any(|a| a == "--result-json");
+    if result_json && json_mode {
+        eprintln!("ash: --result-json cannot be combined with --json");
+        std::process::exit(2);
+    }
+    if result_json && !args.iter().any(|a| a == "-c") {
+        eprintln!("ash: --result-json requires -c <command>");
+        std::process::exit(2);
+    }
     // Plan 036 P1: --bash-compat renders structured commands (ls/grep/wc/ps)
     // as bash-style plain text instead of a ratatui table (for parity tests).
     let bash_compat = args.iter().any(|a| a == "--bash-compat");
@@ -126,7 +137,7 @@ fn main() -> Result<()> {
                 // security policy.
                 return auto_shell::ai::ask::run_with_script_engine(&ask_args, policy, script_engine);
             }
-            "--json" => {
+            "--json" | "--result-json" => {
                 // Already handled by the global pre-scan; skip here.
                 i += 1;
                 continue;
@@ -156,6 +167,17 @@ fn main() -> Result<()> {
                 }
                 let command = &args[i + 1];
                 let mut shell = prepare_shell(script_engine, std::mem::take(&mut policy));
+                if result_json {
+                    let result = shell.execute_command_result(command, None);
+                    let json = serde_json::to_string(&result)
+                        .expect("CommandResult JSON serialization");
+                    println!("{json}");
+                    let code = result.cli_exit_code();
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                    return Ok(());
+                }
                 match shell.execute_for_agent(command, json_mode, bash_compat) {
                     Ok(output) => {
                         if let Some(s) = output {
@@ -223,6 +245,7 @@ fn main() -> Result<()> {
                 println!("  Edit it to define your own functions (like .bashrc).");
                 println!();
                 println!("  --json            Output as JSON (agent mode; may appear anywhere)");
+                println!("  --result-json     Structured CommandResult v1 JSON for `ash -c <cmd>`");
                 println!("  ash -c <cmd> --json      Pipeline result as JSON");
                 println!("  ash -s --json           Each command as NDJSON");
                 println!("  ash <script.at> --json  Script output as NDJSON");

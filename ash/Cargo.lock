@@ -571,6 +571,7 @@ dependencies = [
  "ratatui-widgets",
  "rayon",
  "reedline",
+ "serde_json",
  "tokio",
  "unicode-width 0.2.2",
  "windows-sys 0.59.0",
