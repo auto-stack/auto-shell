@@ -1,8 +1,9 @@
 # ash RoadMap
 
-**版本**: v0.4 → 未来
+**版本**: v0.5 → v1.0
 **最后更新**: 2026-12-04
 **状态**: 战略路线图（活文档，随进展更新）
+**下一阶段总设计**: [设计 042 · 对标 Fish/Nushell 与 AI Agent 执行引擎](../designs/042-next-stage-shell-and-agent-runtime.md)
 
 ---
 
@@ -54,15 +55,22 @@ ash 的独特定位：唯一同时具备 **跨平台 + 结构化输出 + 沙盒�
 
 AV 是 AutoShell 的长期默认脚本执行层。PLAN-085 已交 Windows 显式 AV 的全入口接管，PLAN-986 的 Windows x64 CLI 默认候选已通过隔离安装验证，当前待合入。PLAN-984 已交 `ash-server` 显式 AV 选路，GUI 安装复验仍属 PLAN-986。各平台的默认切换和 AutoVM 退役分别由 PLAN-986、987 验收。 [设计 041](../designs/041-ace-script-runtime.md) · [PLAN-085](plans/archive/085-ace-av-windows-entrypoints.md) · [PLAN-986](../../auto-lang/docs/plans/986-ace-m2-release.md) · [PLAN-987](../../auto-lang/docs/plans/987-ace-m2-retirement.md)
 
-### 下一批 AutoShell 计划
+### 已交付基线（PLAN-086 ~ PLAN-088）与下一阶段路线（设计 042）
 
-| 优先级 | 计划 | 首个可验结果 |
-|---|---|---|
-| 1 | [PLAN-086 · Linux 的 AV Shell 宿主](plans/086-ace-av-unix-shell-host.md) | Linux 上从真实安装目录运行 AV 脚本和终端会话，复验 Windows。平台证据交 PLAN-986 |
-| 2 | [PLAN-087 · 结构化命令结果](plans/087-structured-command-result.md) | Windows CLI 和 AV 脚本读取同一条外部命令的 stdout、stderr 与退出码，命令只执行一次 |
-| 3 | [PLAN-088 · AV 交互编译复用](plans/088-ace-av-interactive-reuse.md) | 先量化重复编译，再用真实终端验证复用、失效、权限与会话关闭 |
+PLAN-086（Linux 的 AV Shell 宿主）、PLAN-087（结构化命令结果）与 PLAN-088（AV 交互编译复用）均**已归档交付**：
+- [PLAN-086 · Linux 的 AV Shell 宿主](plans/archive/086-ace-av-unix-shell-host.md)
+- [PLAN-087 · 结构化命令结果](plans/archive/087-structured-command-result.md)
+- [PLAN-088 · AV 交互编译复用](plans/archive/088-ace-av-interactive-reuse.md)
 
-PLAN-087 的 Windows 合同可独立实施。PLAN-088 可在 Windows 显式 AV 上先做接口探针，Linux 复验在 PLAN-086 接通后开展。macOS 待有真实设备后沿 PLAN-986 的发布路线验收。AJ 和 AC 热点执行沿设计 041 消费这些基准。
+在此基线上，[设计 042](../designs/042-next-stage-shell-and-agent-runtime.md) 确立了**“一核双翼”**战略（人类日常交互终端追平 Fish/Nushell + AI Agent 确定性执行引擎替代 bash/pwsh），下一阶段分 5 个 Phase 推进（编号为候选 Plan ID，立项时按 [NEXT.md](plans/NEXT.md) 登记）：
+
+| 阶段 | 主题 | 候选 Plan | 核心交付物 |
+|---|---|---|---|
+| **Phase 0** | 基线收口与工程止血 | 候选 `089`、`090` | 文档止血、CI 全量化、Windows CP936 编码、fallback 引号修复；根 workspace 合并、`shell.rs` 拆分、线程安全 `ShellVars`、分域错误、统一 tokenizer；协同上游 PLAN-986/987（AV 默认切换与 AutoVM 退役） |
+| **Phase 1** | AI Agent 执行层 MVP | 候选 `091`、`092` | `ash agent` CLI + 信封 v2 + Spill-to-File 分页 + 双超时/防卡死/脱敏 + AST `check`；`ash agent serve`（Stdio JSON-RPC / MCP Server）+ 持久化会话 + 后台作业句柄 + 对接 `auto-ai` |
+| **Phase 2** | 交互体验追平 Fish | 候选 `093`、`094` | 实时 PATH/路径/引号校验高亮、原地 `abbr`、OSC 133、Kitty 键盘、Bracketed Paste；SQLite 结构化历史、Carapace/外部补全协议、管道 `AtomType` 字段名补全 |
+| **Phase 3** | 结构化引擎追平 Nushell | 候选 `095`、`096` | 一等值类型（`Filesize`/`Duration`/`DateTime`/闭包）、闭包 `where`/`each`/`par-each`、`join`/`parse`/`detect columns`/`e\|`/`complete`、拆除 `PipelineData` 桥、全懒/大文件流式；`overlay`、Universal 变量、Unix 进程组与真正 `Ctrl+Z`/`PIPESTATUS` |
+| **Phase 4** | 纵深安全与生态发布 | 候选 `097`、`098` | Linux Landlock + Windows Job Object/AppContainer + macOS Seatbelt OS 级沙箱 + 插件能力强制；Checkpoint 副作用回滚 + Agent 原子工具箱 + AV Code-as-Tool 收尾 + `explore` + `cargo install`/Homebrew/Scoop/Winget 分发 |
 
 ---
 
@@ -233,35 +241,25 @@ PLAN-087 的 Windows 合同可独立实施。PLAN-088 可在 Windows 显式 AV �
 
 ## 与成熟 Shell 的能力对比
 
-### 当前（v0.4）
+### 当前真实状态（2026-12，PLAN-088 后）
 
-| 能力 | bash | fish | nushell | warp | ash v0.4 |
+| 能力 | bash | fish | nushell | ash 当前（PLAN-088） | ash v1.0（设计 042） |
 |---|---|---|---|---|---|
-| 跨平台统一 | ❌ | ❌ | 🟡 | ✅ | ✅ |
-| 结构化输出 | ❌ | ❌ | ✅ | ❌ | ✅ |
-| 沙盒/权限 | ❌ | ❌ | ❌ | ❌ | ❌ |
-| 非交互+JSON | ❌ | ❌ | ✅ | ❌ | ❌ |
-| 脚本编程 | ✅ | ✅ | ✅ | ❌ | 🟡 基础 |
-| 补全生态 | 手写 | ✅ | ✅ | ✅ | 🟡 |
-| AI 原生 | ❌ | ❌ | 🟡 | ✅ | 🟡 F3骨架 |
+| **跨平台统一** | ❌ | ❌ | 🟡 | ✅ | ✅ |
+| **结构化输出与管道** | ❌ | ❌ | ✅ | 🟡 18 AtomType + 基础 DSL（缺一等单位/闭包） | ✅ 全懒 + 一等值类型 + 闭包 |
+| **实时校验高亮 & 原地 abbr** | ❌ | ✅ | 🟡 | 🟡 静态表高亮 / 回车展开 abbr | ✅ PATH/路径校验 + 原地 abbr |
+| **补全生态 & 列感知** | 手写 | ✅ | ✅ | 🟡 6 spec + `--help` 探测 | ✅ Carapace 外部协议 + `.field` 补全 |
+| **非交互 JSON & MCP 会话** | ❌ | ❌ | 🟡 | 🟡 `--json` + `--result-json`（缺 `ash agent`/MCP） | ✅ `ash agent` + Stdio MCP + 分页句柄 |
+| **沙盒 / 权限 / 审计** | ❌ | ❌ | ❌ | 🟡 用户态多根白名单（缺 OS 级强制） | ✅ **Landlock / AppContainer + Job** |
+| **脚本编程能力** | ✅ | ✅ | ✅ | ✅ ACE/AV + `>` 五形态 + 编译复用 | ✅ AV 默认 + 自定义结构化 `def` |
+| **防卡死 / 脱敏 / 回滚** | ❌ | ❌ | ❌ | 🟡 单命令取消/1 MiB 上限 | ✅ **双超时 + 脱敏 + Checkpoint** |
 
-### RoadMap 完成后
+ash 的**独特定位**：以“一核双翼”架构，成为唯一同时具备 **跨平台 + 结构化管道 + OS 级沙盒 + Agent 确定性 MCP 运行时** 的 Shell。
 
-| 能力 | bash | fish | nushell | warp | ash(RoadMap后) |
-|---|---|---|---|---|---|
-| 跨平台统一 | ❌ | ❌ | 🟡 | ✅ | ✅ |
-| 结构化输出 | ❌ | ❌ | ✅ | ❌ | ✅ |
-| **沙盒/权限** | ❌ | ❌ | ❌ | ❌ | ✅ **独有** |
-| 非交互+JSON | ❌ | ❌ | ✅ | ❌ | ✅ |
-| 脚本编程 | ✅ | ✅ | ✅ | ❌ | ✅ |
-| AI 原生 | ❌ | ❌ | 🟡 | ✅ | ✅(MS4) |
-
-ash 的**独特定位**：唯一同时具备"跨平台 + 结构化 + 沙盒 + AI-ready"的 shell。
-
-### 主要差距（RoadMap 后仍可能存在的）
-- **补全生态广度**：fish/nushell 有庞大的社区补全。ash 的声明式补全框架在，但覆盖面需积累。
-- **成熟度/边缘案例**：bash 几十年积累的健壮性，ash 需时间打磨（MS1 的 panic 消除是第一步）。
-- **第三方工具集成**：bash 的管道哲学让所有 Unix 工具天然兼容。ash 的结构化管道对纯文本工具有适配成本。
+### 当前主要差距（详见 [设计 042](../designs/042-next-stage-shell-and-agent-runtime.md)）
+- **交互与生态层（对标 Fish）**：高亮缺少 PATH/路径真实性校验、缩写仅回车展开、缺 OSC 133/Kitty 协议、补全覆盖面与管道字段感知不足。
+- **结构化引擎层（对标 Nushell）**：缺一等单位类型、闭包高阶算子、`parse`/`detect columns`、`overlay`、SQLite 结构化历史，以及全懒与大文件流式闭环。
+- **Agent 执行层（替代 bash/pwsh）**：`ash agent` 与 Stdio MCP 持久化会话尚未落地；缺 Token-Aware Spill-to-File 分页、AST 风险分级、OS 级内核沙箱（R5）、双超时防卡死、凭据脱敏与 Checkpoint 回滚。
 
 ---
 
@@ -291,6 +289,18 @@ ash 的**独特定位**：唯一同时具备"跨平台 + 结构化 + 沙盒 + AI
 - 人/AI 各取所需，同一命令两种输出
 - 不做隐式 tty 检测（避免困惑）
 - **决策**：`--json` flag 显式控制
+
+### D6：“一核双翼”战略（设计 042）
+- 不在“人类交互 Shell”与“AI Agent 执行层”之间二选一，也不把 `ash` 改造成内置 LLM 循环的客户端
+- **决策**：共享同一个跨平台类型化执行与安全内核，同时服务“翼 A：人类日常交互终端（Fish/Nushell 体验）”与“翼 B：AI Agent 确定性执行引擎（替代 bash/pwsh）”
+
+### D7：优先 Phase 0 + Phase 1，抢占 AI Agent 执行层
+- Agent 执行层赛道尚无跨平台 + 结构化 + OS 级沙箱的标准替代品，差异化护城河最大，且可立即被 `auto-ai`/Claude Code 消费验证
+- **决策**：先完成 Phase 0（工程止血、workspace 合并、`shell.rs` 拆分、线程安全 `ShellVars`）与 Phase 1（`ash agent` + MCP + Spill-to-File + 防卡死），再推进 Phase 2/3（Fish/Nushell 追平）
+
+### D8：通过外部补全协议追平生态
+- 手写维护 1000+ 第三方工具补全脚本成本过高
+- **决策**：保留自有 `--help` 探测与 `AtomType` 管道字段补全优势，同时通过标准外部 completer 协议接入 `carapace` / `fish` 生态
 
 ---
 
