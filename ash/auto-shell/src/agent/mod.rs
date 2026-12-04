@@ -8,6 +8,7 @@ pub mod check;
 pub mod describe;
 pub mod envelope;
 pub mod exec;
+pub mod jobs;
 pub mod mcp;
 pub mod spill;
 
@@ -22,10 +23,11 @@ use crate::shell::{OutputHook, Shell};
 use self::check::check_command;
 use self::describe::{describe_policy, describe_tools};
 use self::envelope::{
-    atom_to_structured_payload, AgentOutcome, AgentRunResult, AgentStatus, CheckDecision,
-    CheckResult, ReadOutputResult, TimingInfo, AGENT_SCHEMA_VERSION,
+    atom_to_structured_payload, AgentOutcome, AgentRunResult, AgentStatus, BinarySummary,
+    CheckDecision, CheckResult, ReadOutputResult, TimingInfo, AGENT_SCHEMA_VERSION,
 };
 use self::exec::{run_external_agent_command, ExternalExecOptions, NON_INTERACTIVE_ENV};
+use self::jobs::{AgentJobManager, JobInfo, JobTailResult, JobWaitResult};
 use self::spill::{clean_output, redact_secrets, OutputSpillStore};
 
 /// In-memory OutputHook installed during `AgentSession` so script/host `>` prints
@@ -90,6 +92,7 @@ pub struct AgentSession {
     pub shell: Shell,
     pub config: AgentConfig,
     pub spill_store: OutputSpillStore,
+    pub jobs: AgentJobManager,
     script_output_buf: Arc<Mutex<String>>,
 }
 
@@ -114,6 +117,7 @@ impl AgentSession {
             shell,
             config,
             spill_store,
+            jobs: AgentJobManager::new(),
             script_output_buf,
         }
     }
@@ -130,6 +134,40 @@ impl AgentSession {
         grep: Option<&str>,
     ) -> Result<ReadOutputResult> {
         self.spill_store.read(output_id, offset, limit, grep)
+    }
+
+    pub fn job_start(&mut self, command: &str) -> Result<JobInfo> {
+        self.jobs.start(command, &self.shell, &self.config)
+    }
+
+    pub fn job_list(&mut self) -> Vec<JobInfo> {
+        self.jobs.list()
+    }
+
+    pub fn job_status(&mut self, job_id: &str) -> Result<JobInfo> {
+        self.jobs.status(job_id)
+    }
+
+    pub fn job_tail(&mut self, job_id: &str, cursor: usize, limit: usize) -> Result<JobTailResult> {
+        self.jobs.tail(job_id, cursor, limit)
+    }
+
+    pub fn job_wait(
+        &mut self,
+        job_id: &str,
+        until_pattern: Option<&str>,
+        timeout_ms: u64,
+        from_cursor: Option<usize>,
+    ) -> Result<JobWaitResult> {
+        self.jobs.wait(job_id, until_pattern, timeout_ms, from_cursor)
+    }
+
+    pub fn job_send(&mut self, job_id: &str, text: &str) -> Result<JobInfo> {
+        self.jobs.send(job_id, text)
+    }
+
+    pub fn job_kill(&mut self, job_id: &str) -> Result<JobInfo> {
+        self.jobs.kill(job_id)
     }
 
     /// Execute a command/pipeline in this persistent session, returning Envelope v2.
@@ -149,6 +187,7 @@ impl AgentSession {
                 stdout: String::new(),
                 stderr: "command string is empty".to_string(),
                 structured: None,
+                binary_output: None,
                 output_handle: None,
                 denial: None,
                 timing: TimingInfo {
@@ -176,6 +215,7 @@ impl AgentSession {
                 stdout: String::new(),
                 stderr: err_msg,
                 structured: None,
+                binary_output: None,
                 output_handle: None,
                 denial: first_denial,
                 timing: TimingInfo {
@@ -196,6 +236,7 @@ impl AgentSession {
         let exit_code;
         let mut pipe_statuses = Vec::new();
         let mut structured = None;
+        let mut binary_output = None;
 
         let single_external = crate::command_result::parse_single_foreground(trimmed)
             .ok()
@@ -223,6 +264,7 @@ impl AgentSession {
             outcome = exec_out.outcome;
             exit_code = exec_out.exit_code;
             raw_stdout = exec_out.stdout;
+            binary_output = exec_out.stdout_binary;
             raw_stderr = exec_out.stderr;
             if let Some(diag) = exec_out.diagnostic {
                 if raw_stderr.is_empty() {
@@ -272,6 +314,7 @@ impl AgentSession {
             raw_stdout,
             raw_stderr,
             structured,
+            binary_output,
             max_bytes,
             max_lines,
         )
@@ -317,6 +360,7 @@ impl AgentSession {
             raw_stdout,
             raw_stderr,
             None,
+            None,
             self.config.max_output_bytes,
             self.config.max_lines,
         )
@@ -333,6 +377,7 @@ impl AgentSession {
         raw_stdout: String,
         raw_stderr: String,
         structured: Option<self::envelope::StructuredPayload>,
+        binary_output: Option<BinarySummary>,
         max_bytes: usize,
         max_lines: usize,
     ) -> AgentRunResult {
@@ -345,7 +390,7 @@ impl AgentSession {
 
         let line_count = stdout.lines().count();
         let mut output_handle = None;
-        if stdout.len() > max_bytes || line_count > max_lines {
+        if binary_output.is_none() && (stdout.len() > max_bytes || line_count > max_lines) {
             if let Ok(handle) = self.spill_store.spill(&stdout) {
                 stdout = format!(
                     "[output spilled to {} ({} lines, {} bytes); use read-output to paginate]\n--- head ---\n{}\n--- tail ---\n{}",
@@ -375,6 +420,7 @@ impl AgentSession {
             stdout,
             stderr,
             structured,
+            binary_output,
             output_handle,
             denial: None,
             timing: TimingInfo {
@@ -383,6 +429,22 @@ impl AgentSession {
             command_echo: command_echo.to_string(),
         }
     }
+}
+
+fn parse_int_flag<T: std::str::FromStr>(
+    subcmd: &str,
+    flag: &str,
+    rest: &[String],
+    idx: usize,
+) -> std::result::Result<T, i32> {
+    let Some(val) = rest.get(idx + 1) else {
+        eprintln!("ash agent {subcmd}: missing value for {flag}");
+        return Err(2);
+    };
+    val.parse::<T>().map_err(|_| {
+        eprintln!("ash agent {subcmd}: invalid integer for {flag}: {val}");
+        2
+    })
 }
 
 /// CLI entrypoint for `ash agent <subcommand>`.
@@ -424,12 +486,18 @@ pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--offset" if i + 1 < rest.len() => {
-                        offset = rest[i + 1].parse().unwrap_or(0);
+                    "--offset" => {
+                        match parse_int_flag::<usize>("read-output", "--offset", rest, i) {
+                            Ok(v) => offset = v,
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
-                    "--limit" if i + 1 < rest.len() => {
-                        limit = rest[i + 1].parse().unwrap_or(100);
+                    "--limit" => {
+                        match parse_int_flag::<usize>("read-output", "--limit", rest, i) {
+                            Ok(v) => limit = v,
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
                     "--grep" if i + 1 < rest.len() => {
@@ -473,20 +541,32 @@ pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--max-output-bytes" if i + 1 < rest.len() => {
-                        ov.max_output_bytes = rest[i + 1].parse().ok();
+                    "--max-output-bytes" => {
+                        match parse_int_flag::<usize>("run", "--max-output-bytes", rest, i) {
+                            Ok(v) => ov.max_output_bytes = Some(v),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
-                    "--max-lines" if i + 1 < rest.len() => {
-                        ov.max_lines = rest[i + 1].parse().ok();
+                    "--max-lines" => {
+                        match parse_int_flag::<usize>("run", "--max-lines", rest, i) {
+                            Ok(v) => ov.max_lines = Some(v),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
-                    "--timeout-ms" if i + 1 < rest.len() => {
-                        ov.timeout_ms = rest[i + 1].parse().ok();
+                    "--timeout-ms" => {
+                        match parse_int_flag::<u64>("run", "--timeout-ms", rest, i) {
+                            Ok(v) => ov.timeout_ms = Some(v),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
-                    "--idle-timeout-ms" if i + 1 < rest.len() => {
-                        ov.idle_timeout_ms = rest[i + 1].parse().ok();
+                    "--idle-timeout-ms" => {
+                        match parse_int_flag::<u64>("run", "--idle-timeout-ms", rest, i) {
+                            Ok(v) => ov.idle_timeout_ms = Some(v),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
                     "--pass-env" if i + 1 < rest.len() => {
@@ -550,6 +630,7 @@ pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
             println!("  describe-tools         Export registered command schemas (compact|mcp)");
             println!("  describe-policy        Export redacted SecurityPolicy summary");
             println!("  serve                  Run persistent Stdio JSON-RPC 2.0 / MCP server");
+            println!("                         (includes ash_job_start/list/status/tail/wait/send/kill)");
             Ok(0)
         }
         other => {

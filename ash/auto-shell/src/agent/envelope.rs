@@ -65,6 +65,13 @@ pub struct TimingInfo {
     pub wall_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BinarySummary {
+    pub binary: bool,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRunResult {
     pub schema_version: String,
@@ -76,6 +83,8 @@ pub struct AgentRunResult {
     pub stdout: String,
     pub stderr: String,
     pub structured: Option<StructuredPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary_output: Option<BinarySummary>,
     pub output_handle: Option<OutputHandle>,
     pub denial: Option<DenialInfo>,
     pub timing: TimingInfo,

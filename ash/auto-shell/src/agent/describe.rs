@@ -49,14 +49,21 @@ pub fn describe_tools(shell: &Shell, format: &str) -> Value {
                 }
             }));
         } else {
+            let compact_args: Vec<Value> = sig
+                .arguments
+                .iter()
+                .map(|arg| {
+                    json!({
+                        "name": arg.name,
+                        "type": if arg.is_flag { "bool" } else { "str" },
+                        "required": arg.required,
+                    })
+                })
+                .collect();
             tools.push(json!({
                 "name": sig.name,
                 "description": sig.description,
-                "inputSchema": {
-                    "type": "object",
-                    "properties": props,
-                    "required": required,
-                }
+                "args": compact_args,
             }));
         }
     }
