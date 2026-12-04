@@ -167,6 +167,7 @@ pub struct Shell {
     vars: ShellVars,
     session: Option<AutovmReplSession>,
     av_session: Rc<AvSession>,
+    pub(crate) av_prepared_cache: crate::script_engine_av::PreparedSessionCache,
     av_cancel: Option<Arc<AtomicBool>>,
     bookmarks: BookmarkManager,
 
@@ -528,6 +529,7 @@ impl Shell {
             vars: ShellVars::new(),
             session: None,
             av_session: Rc::default(),
+            av_prepared_cache: crate::script_engine_av::PreparedSessionCache::default(),
             av_cancel: None,
             bookmarks: BookmarkManager::new(),
 
@@ -3467,6 +3469,21 @@ impl Shell {
         }
     }
 
+    /// PLAN-088: Close the Shell's AV session, releasing all cached prepared
+    /// scripts and refusing subsequent AV submissions.
+    pub fn close_av_session(&mut self) {
+        let sid = self.av_session.session_id();
+        let ep = self.av_session.schema_epoch();
+        Rc::make_mut(&mut self.av_session).close();
+        self.av_prepared_cache.clear();
+        crate::script_engine_av::record_reuse_trace(sid, ep, "close", 0, 0);
+    }
+
+    /// PLAN-088: Current number of cached prepared scripts in this Shell.
+    pub fn av_prepared_cache_len(&self) -> usize {
+        self.av_prepared_cache.len()
+    }
+
     /// Run an editor submission using the same AV session as the prompt.
     pub fn execute_av_editor(&mut self, content: &str) -> RunOutcome {
         self.run_av_submission(content, ScriptEntry::Repl, false).0
@@ -3478,6 +3495,14 @@ impl Shell {
         entry: ScriptEntry,
         capture_result: bool,
     ) -> (RunOutcome, Option<String>) {
+        if self.av_session.is_closed() {
+            let outcome = self.av_script_failed(
+                entry,
+                "ace.shell/session-closed",
+                "denied `ace.shell/session-closed`: AV session has been closed",
+            );
+            return (outcome, None);
+        }
         // The running submission holds the only extra reference. A callback
         // may inspect the committed state, but cannot start a nested run.
         if Rc::strong_count(&self.av_session) > 1 {
@@ -3527,6 +3552,7 @@ impl Shell {
                 lines: session.lines(content),
                 user_lines: content.lines().count(),
                 unit_program: captured.as_ref().map(|_| original.as_str()),
+                scope: Some((session.session_id(), session.schema_epoch())),
             },
         );
         let mut staged = AvSession::into_staged(staged);

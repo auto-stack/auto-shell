@@ -19,7 +19,101 @@ use crate::script_engine::ScriptEntry;
 use crate::script_session::{Carried, RunOutcome, StateCarry};
 use crate::shell::Shell;
 use auto_lang_core::{AceOutcome, AceRunReport};
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+const MAX_PREPARED_CACHE: usize = 64;
+
+/// PLAN-088: Bounded per-Shell cache of verified [`PreparedShellScript`]s
+/// keyed by `(session_id, schema_epoch, program_text)`.
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Default)]
+pub(crate) struct PreparedSessionCache {
+    entries: VecDeque<((u64, u64, String), auto_lang_ace_host::shell_bridge::PreparedShellScript)>,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl PreparedSessionCache {
+    pub(crate) fn get(
+        &self,
+        session_id: u64,
+        schema_epoch: u64,
+        program: &str,
+    ) -> Option<&auto_lang_ace_host::shell_bridge::PreparedShellScript> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|((sid, epoch, src), _)| *sid == session_id && *epoch == schema_epoch && src == program)
+            .map(|(_, prepared)| prepared)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        session_id: u64,
+        schema_epoch: u64,
+        program: String,
+        prepared: auto_lang_ace_host::shell_bridge::PreparedShellScript,
+    ) {
+        if self.get(session_id, schema_epoch, &program).is_some() {
+            return;
+        }
+        if self.entries.len() >= MAX_PREPARED_CACHE {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(((session_id, schema_epoch, program), prepared));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+#[derive(Default)]
+pub(crate) struct PreparedSessionCache;
+
+#[cfg(not(any(windows, target_os = "linux")))]
+impl PreparedSessionCache {
+    pub(crate) fn clear(&mut self) {}
+    pub(crate) fn len(&self) -> usize {
+        0
+    }
+}
+
+pub(crate) fn record_reuse_trace(
+    session_id: u64,
+    schema_epoch: u64,
+    event: &str,
+    compile_us: u128,
+    exec_us: u128,
+) {
+    let Some(path) = std::env::var_os("ASH_AV_REUSE_TRACE") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            file,
+            "session={session_id} epoch={schema_epoch} event={event} compile_us={compile_us} exec_us={exec_us}"
+        );
+    }
+}
+
+fn reuse_disabled() -> bool {
+    std::env::var_os("ASH_AV_REUSE").is_some_and(|v| v == "0")
+}
 
 /// `exit(code)` on this path: the `av.exit` host failure whose message
 /// carries the requested code (auto-lang's PLAN-973 convention).
@@ -45,6 +139,8 @@ pub(crate) struct RunOptions<'a, 'b> {
     /// For a requested expression value, the original program can execute
     /// when the compiler determines that the expression returns Unit.
     pub unit_program: Option<&'a str>,
+    /// PLAN-088: `(session_id, schema_epoch)` for same-session compilation reuse.
+    pub scope: Option<(u64, u64)>,
 }
 
 /// One run on the AV candidate path: the console bytes are written before
@@ -61,10 +157,11 @@ pub(crate) fn run_with<'a>(
         lines,
         user_lines,
         unit_program,
+        scope,
     } = options;
     let mut execute_with_carry = |program: &str| match &mut carry {
-        Some(carry) => execute(shell, program, cancel, Some(&mut **carry)),
-        None => execute(shell, program, cancel, None),
+        Some(carry) => execute(shell, program, cancel, Some(&mut **carry), scope),
+        None => execute(shell, program, cancel, None, scope),
     };
     let mut result = execute_with_carry(program);
     if let (Some(original), Ok(report)) = (unit_program, &result) {
@@ -138,7 +235,11 @@ fn execute(
     program: &str,
     cancel: Option<&AtomicBool>,
     carry: Option<&mut dyn StateCarry>,
+    scope: Option<(u64, u64)>,
 ) -> std::result::Result<AceRunReport, &'static str> {
+    use auto_lang_ace_host::shell_bridge::{
+        execute_prepared_shell_script, prepare_shell_script, run_shell_script, ShellCompileScope,
+    };
     use auto_lang_core::AceRequest;
     // The lane takes its console authority from `console` alone; grants,
     // argv, stdin text and capabilities are refused by name, so none is sent.
@@ -159,10 +260,81 @@ fn execute(
         args: &[],
         input: None,
     };
-    Ok(auto_lang_ace_host::shell_bridge::run_shell_script(
-        &request,
-        &mut ShellCallbacks { shell, carry, cancel },
-    ))
+    if let Some((session_id, schema_epoch)) = scope.filter(|_| !reuse_disabled()) {
+        let compile_scope = ShellCompileScope::current(session_id, schema_epoch);
+        if shell
+            .av_prepared_cache
+            .get(session_id, schema_epoch, program)
+            .is_some()
+        {
+            let exec_start = Instant::now();
+            // Temporarily move cache entry out to satisfy `&mut Shell` borrow
+            // for `ShellCallbacks`? No: `execute_prepared_shell_script` takes
+            // `&PreparedShellScript` and `&mut dyn ShellHost` separately, so we
+            // clone-free borrow? Wait: `shell.av_prepared_cache` is inside
+            // `shell`, so we `std::mem::take` the cache for the call and put
+            // it back right after!
+            let cache = std::mem::take(&mut shell.av_prepared_cache);
+            let report = {
+                let prepared = cache
+                    .get(session_id, schema_epoch, program)
+                    .expect("checked above");
+                execute_prepared_shell_script(
+                    prepared,
+                    &compile_scope,
+                    &request,
+                    &mut ShellCallbacks {
+                        shell,
+                        carry,
+                        cancel,
+                    },
+                )
+            };
+            shell.av_prepared_cache = cache;
+            let exec_us = exec_start.elapsed().as_micros();
+            record_reuse_trace(session_id, schema_epoch, "hit", 0, exec_us);
+            return Ok(report);
+        }
+
+        let compile_start = Instant::now();
+        match prepare_shell_script(program, &compile_scope) {
+            Ok(prepared) => {
+                let compile_us = compile_start.elapsed().as_micros();
+                let exec_start = Instant::now();
+                let report = execute_prepared_shell_script(
+                    &prepared,
+                    &compile_scope,
+                    &request,
+                    &mut ShellCallbacks {
+                        shell,
+                        carry,
+                        cancel,
+                    },
+                );
+                let exec_us = exec_start.elapsed().as_micros();
+                shell.av_prepared_cache.insert(
+                    session_id,
+                    schema_epoch,
+                    program.to_string(),
+                    prepared,
+                );
+                record_reuse_trace(session_id, schema_epoch, "compile", compile_us, exec_us);
+                return Ok(report);
+            }
+            Err(report) => {
+                let compile_us = compile_start.elapsed().as_micros();
+                record_reuse_trace(session_id, schema_epoch, "compile_err", compile_us, 0);
+                return Ok(report);
+            }
+        }
+    }
+
+    let t0 = Instant::now();
+    let report = run_shell_script(&request, &mut ShellCallbacks { shell, carry, cancel });
+    if let Some((sid, ep)) = scope {
+        record_reuse_trace(sid, ep, "uncached", t0.elapsed().as_micros(), 0);
+    }
+    Ok(report)
 }
 
 /// This target has no ACE lane.
@@ -172,6 +344,7 @@ fn execute(
     _program: &str,
     _cancel: Option<&AtomicBool>,
     _carry: Option<&mut dyn StateCarry>,
+    _scope: Option<(u64, u64)>,
 ) -> std::result::Result<AceRunReport, &'static str> {
     Err("ace.host/lane-unavailable")
 }

@@ -30,6 +30,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_AV_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) const EVAL_RESULT_KEY: &str = "$ash.result";
 
@@ -673,12 +676,21 @@ pub fn is_blank_or_comments(source: &str) -> bool {
 }
 
 /// The interactive session: its carry table and its block declarations.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct AvSession {
+    session_id: u64,
+    schema_epoch: u64,
+    closed: bool,
     bindings: BTreeMap<String, Carried>,
     /// Block declarations by name with their first-declared order.
     blocks: BTreeMap<String, (usize, String)>,
     declared: usize,
+}
+
+impl Default for AvSession {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// The table of one run. What the run saves is staged here and reaches the
@@ -704,7 +716,32 @@ impl StateCarry for Staged<'_> {
 
 impl AvSession {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            session_id: NEXT_AV_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            schema_epoch: 0,
+            closed: false,
+            bindings: BTreeMap::new(),
+            blocks: BTreeMap::new(),
+            declared: 0,
+        }
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub fn schema_epoch(&self) -> u64 {
+        self.schema_epoch
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.bindings.clear();
+        self.blocks.clear();
     }
 
     pub(crate) fn binding(&self, name: &str) -> Option<&Carried> {
@@ -841,22 +878,45 @@ impl AvSession {
     /// block.
     pub fn commit(&mut self, staged: BTreeMap<String, Carried>, submission: &str) {
         let declared = declarations(submission);
+        let mut schema_changed = false;
         for name in &declared.values {
-            self.blocks.remove(name);
+            if self.blocks.remove(name).is_some() {
+                schema_changed = true;
+            }
         }
         for name in declared.blocks.keys() {
-            self.bindings.remove(name);
+            if self.bindings.remove(name).is_some() {
+                schema_changed = true;
+            }
         }
-        self.bindings.extend(staged);
+        for (name, value) in staged {
+            let changed = match self.bindings.get(&name) {
+                Some(prev) => std::mem::discriminant(prev) != std::mem::discriminant(&value),
+                None => true,
+            };
+            if changed {
+                schema_changed = true;
+            }
+            self.bindings.insert(name, value);
+        }
         for (name, source) in declared.blocks {
             let order = match self.blocks.get(&name) {
-                Some((order, _)) => *order,
+                Some((order, prev_src)) => {
+                    if prev_src != &source {
+                        schema_changed = true;
+                    }
+                    *order
+                }
                 None => {
+                    schema_changed = true;
                     self.declared += 1;
                     self.declared
                 }
             };
             self.blocks.insert(name, (order, source));
+        }
+        if schema_changed {
+            self.schema_epoch += 1;
         }
     }
 }
