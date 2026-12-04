@@ -17,6 +17,7 @@ pub use ash_core as core;
 // Plan 037 M2.0: terminal-dep-free AI modules (moved out of frontend/ in M2.0;
 // frontend/ itself was removed in M2.2 when its terminal-dependent contents
 // moved to the ash-tui crate).
+pub mod abbr;
 pub mod ai;
 
 // Legacy modules (will migrate into ash-core or frontend over time)

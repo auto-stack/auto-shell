@@ -83,6 +83,14 @@ pub struct AshShellConfig {
     pub edit_mode: String,
     /// Enable syntax highlighting
     pub syntax_highlighting: bool,
+    /// PLAN-089: enable bracketed paste mode in reedline
+    pub bracketed_paste: bool,
+    /// PLAN-089: enable Kitty keyboard enhancement protocol when supported
+    pub kitty_keyboard: bool,
+    /// PLAN-089: emit OSC 133 shell integration markers in supported terminals
+    pub shell_integration: bool,
+    /// PLAN-089: expand abbreviations inline on Space
+    pub inline_abbr: bool,
     /// Pre-configured aliases
     pub aliases: HashMap<String, String>,
     /// Case-sensitive tab completion
@@ -139,6 +147,10 @@ impl Default for AshShellConfig {
             autosuggestion_min_chars: 1,
             edit_mode: "emacs".to_string(),
             syntax_highlighting: true,
+            bracketed_paste: true,
+            kitty_keyboard: true,
+            shell_integration: true,
+            inline_abbr: true,
             aliases: HashMap::new(),
             completion_case_sensitive: false,
             ls_icons: IconStyle::default(),
@@ -189,6 +201,18 @@ impl AshShellConfig {
         }
         if let Some(v) = get_bool(cfg, "shell", "syntax_highlighting") {
             config.syntax_highlighting = v;
+        }
+        if let Some(v) = get_bool(cfg, "shell", "bracketed_paste") {
+            config.bracketed_paste = v;
+        }
+        if let Some(v) = get_bool(cfg, "shell", "kitty_keyboard") {
+            config.kitty_keyboard = v;
+        }
+        if let Some(v) = get_bool(cfg, "shell", "shell_integration") {
+            config.shell_integration = v;
+        }
+        if let Some(v) = get_bool(cfg, "shell", "inline_abbr") {
+            config.inline_abbr = v;
         }
         if let Some(aliases) = cfg.get("aliases") {
             for (k, v) in aliases {
@@ -260,6 +284,18 @@ impl AshShellConfig {
             }
             if let Some(v) = shell.get("syntax_highlighting").and_then(|v| v.as_bool()) {
                 config.syntax_highlighting = v;
+            }
+            if let Some(v) = shell.get("bracketed_paste").and_then(|v| v.as_bool()) {
+                config.bracketed_paste = v;
+            }
+            if let Some(v) = shell.get("kitty_keyboard").and_then(|v| v.as_bool()) {
+                config.kitty_keyboard = v;
+            }
+            if let Some(v) = shell.get("shell_integration").and_then(|v| v.as_bool()) {
+                config.shell_integration = v;
+            }
+            if let Some(v) = shell.get("inline_abbr").and_then(|v| v.as_bool()) {
+                config.inline_abbr = v;
             }
         }
 

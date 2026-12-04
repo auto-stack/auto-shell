@@ -6,7 +6,7 @@
 
 - 下一个可用编号:**090**
 - 近期在册:
-  - 089 Fish 级实时交互与现代终端协议（设计 042 Phase 2A）— [进行中](089-fish-interactive-ux-and-terminal-protocols.md)
+  - 089 Fish 级实时交互与现代终端协议（设计 042 Phase 2A）— [已归档](archive/089-fish-interactive-ux-and-terminal-protocols.md)
   - 088 ACE AV 交互会话的编译复用 — [已归档](archive/088-ace-av-interactive-reuse.md)
   - 087 CLI 与 AV 脚本的结构化命令结果 — [已归档](archive/087-structured-command-result.md)
   - 086 Linux 的 ACE AV Shell 宿主 — [已归档](archive/086-ace-av-unix-shell-host.md)

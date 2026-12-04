@@ -45,6 +45,8 @@ pub struct AshPrompt {
     /// (`auto` / `Shell` / `AI`) — the persistent, zero-clutter replacement
     /// for the old one-line mode banners. Updated by `set_character_symbol`.
     mode_tag: String,
+    /// PLAN-089: emit OSC 133 A/B prompt markers when enabled.
+    osc133: bool,
 }
 
 impl AshPrompt {
@@ -58,6 +60,7 @@ impl AshPrompt {
                 "character", "success", "❯",
             )),
             mode_tag: "auto".to_string(),
+            osc133: false,
             config,
         };
 
@@ -79,6 +82,13 @@ impl AshPrompt {
         if !self.config.is_module_disabled(module.name()) {
             self.modules.push(module);
         }
+    }
+
+    /// PLAN-089: enable or disable OSC 133 prompt markers.
+    #[must_use]
+    pub fn with_osc133(mut self, enabled: bool) -> Self {
+        self.osc133 = enabled;
+        self
     }
 
     /// Add a module to the right prompt
@@ -147,7 +157,12 @@ impl AshPrompt {
             ""
         };
 
-        format!("{}{}{}", newline_before, content, newline_after)
+        let osc_a = if self.osc133 {
+            crate::term::osc133::OSC_PROMPT_START
+        } else {
+            ""
+        };
+        format!("{}{}{}{}", newline_before, osc_a, content, newline_after)
     }
 
     /// Render right prompt (parallel module computation)
@@ -175,10 +190,15 @@ impl AshPrompt {
 
     /// Render prompt indicator (❯)
     fn render_indicator(&self, ctx: &AshContext) -> String {
-        self.character
+        let mut s = self
+            .character
             .render(ctx)
-            .map(|s| s.to_ansi_string())
-            .unwrap_or_else(|| "⟩ ".to_string())
+            .map(|seg| seg.to_ansi_string())
+            .unwrap_or_else(|| "⟩ ".to_string());
+        if self.osc133 {
+            s.push_str(crate::term::osc133::OSC_COMMAND_START);
+        }
+        s
     }
 
     /// Build context and render all prompt parts at once.

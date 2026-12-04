@@ -4,8 +4,9 @@ use reedline::{
     EditCommand, Emacs, FileBackedHistory,
     KeyCode, KeyModifiers, Reedline, ReedlineEvent, ReedlineMenu, Signal, Vi,
 };
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use crate::menu::{AshMenu, AshMenuConfig};
 use auto_shell::completions::CompletionSignature;
@@ -17,7 +18,8 @@ use crate::term::hinter::AshHinter;
 use ash_core::completions::CompletionProvider;
 use crate::prompt::AshPrompt;
 use auto_shell::shell::Shell;
-use crate::term::highlight::AshHighlighter;
+use crate::term::abbr_mode::AbbrEditMode;
+use crate::term::highlight::{AshHighlighter, HighlightContext, LiveBuffer};
 
 /// Read-Eval-Print Loop for AutoShell
 pub struct Repl {
@@ -34,6 +36,10 @@ pub struct Repl {
     /// agent queues non-readonly commands here; each turn drains them for a
     /// user verdict ([Enter] run / [e] replace / anything else cancel).
     ai_proposals: Option<std::sync::mpsc::Receiver<String>>,
+    /// PLAN-089: shared semantic context for live syntax highlighting.
+    highlight_ctx: Arc<RwLock<HighlightContext>>,
+    /// PLAN-089: whether OSC 133 shell integration markers are enabled.
+    osc133_enabled: bool,
 
 }
 
@@ -164,8 +170,26 @@ impl Repl {
         // (`editor_overlay`, Plan 070), not in reedline.
         let edit_mode = build_edit_mode(use_vi);
 
-        // Create modular prompt (AshPrompt)
-        let prompt = AshPrompt::new(auto_shell::prompt::AshConfig::load());
+        // Create modular prompt (AshPrompt) with optional OSC 133 markers (PLAN-089).
+        let osc133_enabled = crate::term::osc133::should_enable_osc133(shell_config.shell_integration);
+        let prompt = AshPrompt::new(auto_shell::prompt::AshConfig::load()).with_osc133(osc133_enabled);
+
+        // PLAN-089: shared live buffer & semantic highlight context.
+        let highlight_ctx = Arc::new(RwLock::new(HighlightContext::new(
+            shell.builtin_command_names(),
+            shell.aliases().keys().cloned().collect(),
+            shell.abbr_table(),
+            shell.pwd(),
+            shell.get_env_var("PATH"),
+        )));
+        let live_buffer = Arc::new(Mutex::new(LiveBuffer::default()));
+
+        let edit_mode: Box<dyn reedline::EditMode> = Box::new(AbbrEditMode::new(
+            edit_mode,
+            shell.abbr_table(),
+            Arc::clone(&live_buffer),
+            shell_config.inline_abbr,
+        ));
 
         // Plan 302: Fish-style autosuggestion hinter (configurable).
         // Plan 032 M1.2: replaced reedline's CwdAwareHinter with AshHinter,
@@ -188,25 +212,31 @@ impl Repl {
             None
         };
 
-        // Plan 302 Step 3.1: Syntax highlighting (configurable)
-        let highlighter: Option<Box<AshHighlighter>> = if shell_config.syntax_highlighting {
-            Some(Box::new(AshHighlighter::new()))
-        } else {
-            None
-        };
+        // Plan 302 Step 3.1 / PLAN-089 T-02: always install AshHighlighter so
+        // LiveBuffer stays updated for inline `abbr` even if coloring is off.
+        let highlighter = Box::new(AshHighlighter::with_context(
+            Arc::clone(&highlight_ctx),
+            live_buffer,
+            shell_config.syntax_highlighting,
+        ));
+
+        let kitty_enabled = shell_config.kitty_keyboard
+            && std::env::var("ASH_KITTY_KEYBOARD").as_deref() != Ok("0");
 
         let mut line_editor = Reedline::create()
             .with_history(history)
+            .with_history_exclusion_prefix(Some(" ".to_string()))
+            .with_cwd(Some(shell.pwd().to_string_lossy().into_owned()))
             .with_completer(completer)
             .with_menu(ReedlineMenu::EngineCompleter(completion_menu))
             .with_menu(ReedlineMenu::HistoryMenu(history_menu))
             .with_quick_completions(true)
             .with_partial_completions(true)
-            .with_edit_mode(edit_mode);
+            .use_bracketed_paste(shell_config.bracketed_paste)
+            .use_kitty_keyboard_enhancement(kitty_enabled)
+            .with_edit_mode(edit_mode)
+            .with_highlighter(highlighter);
 
-        if let Some(h) = highlighter {
-            line_editor = line_editor.with_highlighter(h);
-        }
         if let Some(h) = hinter {
             line_editor = line_editor.with_hinter(h);
         }
@@ -219,6 +249,8 @@ impl Repl {
             mode_state: Default::default(),
             chat: None,
             ai_proposals: None,
+            highlight_ctx,
+            osc133_enabled,
         })
     }
 
@@ -301,6 +333,11 @@ impl Repl {
             state.last_exit_code = Some(self.shell.last_exit_code());
             state.history = recent;
             state.aliases = self.shell.aliases().clone();
+        }
+        if let Ok(mut ctx) = self.highlight_ctx.write() {
+            ctx.cwd = self.shell.pwd();
+            ctx.aliases = self.shell.aliases().keys().cloned().collect();
+            ctx.path_env = self.shell.get_env_var("PATH");
         }
     }
 
@@ -1340,13 +1377,22 @@ impl Repl {
                     // These need full terminal control — just execute directly
                     // with inherited stdio, bypassing the shell's pipeline system.
                     if ash_core::cmd::interactive::is_interactive_command(&line) {
+                        if self.osc133_enabled {
+                            print!("{}", crate::term::osc133::OSC_COMMAND_EXECUTED);
+                            let _ = std::io::stdout().flush();
+                        }
                         let result = ash_core::cmd::external::execute_external(
                             &line,
                             &self.shell.pwd(),
                             false, // inherit stdio, not capture
                         );
+                        let exit_code = if result.is_ok() { 0 } else { 1 };
                         if let Err(e) = result {
                             eprintln!("Error: {}", e);
+                        }
+                        if self.osc133_enabled {
+                            print!("{}", crate::term::osc133::command_finished(exit_code));
+                            let _ = std::io::stdout().flush();
                         }
                         // Refresh git info after interactive command
                         auto_shell::prompt::context::refresh_git_info_async(
@@ -1369,7 +1415,15 @@ impl Repl {
                     // prints a red ✗ marker before the output on failure
                     // (silent on success) and returns the snippet for the
                     // suggest-next context (§7.3).
-                    let (output_snippet, _exit_code) = self.execute_with_header(&line);
+                    if self.osc133_enabled {
+                        print!("{}", crate::term::osc133::OSC_COMMAND_EXECUTED);
+                        let _ = std::io::stdout().flush();
+                    }
+                    let (output_snippet, exit_code) = self.execute_with_header(&line);
+                    if self.osc133_enabled {
+                        print!("{}", crate::term::osc133::command_finished(exit_code));
+                        let _ = std::io::stdout().flush();
+                    }
                     // After command execution, async-refresh git cache (most
                     // changes are caught by filesystem watcher, but this covers
                     // edge cases like external git commands).

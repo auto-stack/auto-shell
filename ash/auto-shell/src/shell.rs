@@ -178,8 +178,8 @@ pub struct Shell {
     aliases: HashMap<String, String>, // Plan 302 Step 1.4: alias map
     dir_stack: Vec<PathBuf>,           // Plan 302 Step 3.5: directory stack
 
-    // Plan 304: Abbreviations (abbr) — like aliases but expanded in-line visually
-    abbreviations: HashMap<String, String>,
+    // Plan 304 / PLAN-089: Abbreviations (abbr) — expanded inline on Space or at submit
+    abbreviations: std::sync::Arc<std::sync::RwLock<crate::abbr::AbbrTable>>,
 
     // Plan 304: Event hooks — function names to call on events
     hooks: HashMap<String, String>,     // event name → Auto function name
@@ -539,7 +539,7 @@ impl Shell {
             jobs: JobManager::new(),
             aliases: HashMap::new(),
             dir_stack: Vec::new(),
-            abbreviations: HashMap::new(),
+            abbreviations: std::sync::Arc::new(std::sync::RwLock::new(crate::abbr::AbbrTable::new())),
             hooks: HashMap::new(),
 
             last_command_line: None,
@@ -668,6 +668,41 @@ impl Shell {
     /// user's shortcuts).
     pub fn aliases(&self) -> &HashMap<String, String> {
         &self.aliases
+    }
+
+    /// PLAN-089: shared abbreviation table for inline Space expansion and highlighting.
+    pub fn abbr_table(&self) -> std::sync::Arc<std::sync::RwLock<crate::abbr::AbbrTable>> {
+        std::sync::Arc::clone(&self.abbreviations)
+    }
+
+    /// PLAN-089: read an environment variable from the shell's view (including process env).
+    pub fn get_env_var(&self, key: &str) -> Option<String> {
+        self.vars.get_env(key)
+    }
+
+    /// PLAN-089: collect all built-in / registered / AutoLang builtin command names
+    /// for semantic syntax highlighting.
+    pub fn builtin_command_names(&self) -> std::collections::HashSet<String> {
+        let mut names: std::collections::HashSet<String> = self
+            .registry
+            .params()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        for name in [
+            "cd", "pwd", "echo", "help", "clear", "exit", "quit", "q",
+            "alias", "unalias", "abbr", "source", ".", "set", "export",
+            "unset", "use", "jobs", "fg", "bg", "suspend", "history",
+            "up", "u", "b", "pushd", "popd", "dirs", "hook", "config",
+            "bind", "completions", "def", "env", "path", "with", "type",
+            "which", "l",
+        ] {
+            names.insert(name.to_string());
+        }
+        for name in auto_builtin_names() {
+            names.insert(name.clone());
+        }
+        names
     }
 
     /// Plan 062 T3: public "did you mean?" oracle — frontends that run
@@ -3089,42 +3124,113 @@ impl Shell {
         Ok(None)
     }
 
-    /// Manage abbreviations: `abbr -a name "expansion"` / `abbr -l` / `abbr -r name`
+    /// Manage abbreviations: `abbr -a [opts] name "expansion"` / `abbr -l` / `abbr -r name`
     fn cmd_abbr(&mut self, parts: &[&str]) -> Result<Option<String>> {
         if parts.len() < 2 {
             return Ok(Some(
-                "abbr — manage abbreviations\n\nUSAGE:\n  abbr -a <name> <expansion>   Add abbreviation\n  abbr -r <name>               Remove abbreviation\n  abbr -l, abbr list           List all abbreviations\n\nAbbreviations expand in-line when you type them (like Fish).\n".to_string()
+                "abbr — manage abbreviations\n\nUSAGE:\n  abbr -a [--position command|anywhere] [--regex <pat>] [--set-cursor[=<marker>]] <name> <expansion>\n  abbr -r <name>               Remove abbreviation\n  abbr -l, abbr list           List all abbreviations\n\nAbbreviations expand inline on Space (Ctrl+Space inserts literal space).\n".to_string()
             ));
         }
         match parts[1] {
             "-a" | "--add" => {
-                if parts.len() < 4 {
+                let mut position = crate::abbr::AbbrPosition::Command;
+                let mut regex: Option<String> = None;
+                let mut set_cursor: Option<String> = None;
+                let mut idx = 2usize;
+
+                while idx < parts.len() {
+                    let arg = parts[idx];
+                    if arg == "--position" {
+                        let val = parts.get(idx + 1).ok_or_else(|| {
+                            miette::miette!("abbr -a: --position requires command|anywhere")
+                        })?;
+                        position = match *val {
+                            "command" => crate::abbr::AbbrPosition::Command,
+                            "anywhere" => crate::abbr::AbbrPosition::Anywhere,
+                            other => {
+                                return Err(miette::miette!(
+                                    "abbr -a: invalid --position '{}' (expected command|anywhere)",
+                                    other
+                                ))
+                            }
+                        };
+                        idx += 2;
+                    } else if let Some(val) = arg.strip_prefix("--position=") {
+                        position = match val {
+                            "command" => crate::abbr::AbbrPosition::Command,
+                            "anywhere" => crate::abbr::AbbrPosition::Anywhere,
+                            other => {
+                                return Err(miette::miette!(
+                                    "abbr -a: invalid --position '{}' (expected command|anywhere)",
+                                    other
+                                ))
+                            }
+                        };
+                        idx += 1;
+                    } else if arg == "--regex" {
+                        let val = parts.get(idx + 1).ok_or_else(|| {
+                            miette::miette!("abbr -a: --regex requires a pattern")
+                        })?;
+                        regex = Some(val.trim_matches('\'').trim_matches('"').to_string());
+                        idx += 2;
+                    } else if let Some(val) = arg.strip_prefix("--regex=") {
+                        regex = Some(val.trim_matches('\'').trim_matches('"').to_string());
+                        idx += 1;
+                    } else if arg == "--set-cursor" {
+                        set_cursor = Some("%".to_string());
+                        idx += 1;
+                    } else if let Some(val) = arg.strip_prefix("--set-cursor=") {
+                        let marker = val.trim_matches('\'').trim_matches('"');
+                        if marker.is_empty() {
+                            return Err(miette::miette!("abbr -a: --set-cursor marker cannot be empty"));
+                        }
+                        set_cursor = Some(marker.to_string());
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                if idx + 1 >= parts.len() {
                     return Err(miette::miette!("abbr -a: requires name and expansion"));
                 }
-                let name = parts[2];
-                let expansion = parts[3..].join(" ");
+                let name = parts[idx];
+                let expansion = parts[idx + 1..].join(" ");
                 let expansion = expansion.trim_matches('\'').trim_matches('"').to_string();
-                self.abbreviations.insert(name.to_string(), expansion);
+                let entry = crate::abbr::AbbrEntry::new(name, expansion, position, regex, set_cursor)?;
+                let mut table = self
+                    .abbreviations
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                table.add(entry)?;
                 Ok(None)
             }
             "-r" | "--remove" => {
                 if parts.len() < 3 {
                     return Err(miette::miette!("abbr -r: requires name"));
                 }
-                if self.abbreviations.remove(parts[2]).is_none() {
+                let removed = self
+                    .abbreviations
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(parts[2]);
+                if !removed {
                     eprintln!("abbr: {}: not found", parts[2]);
                 }
                 Ok(None)
             }
             "-l" | "--list" | "list" => {
-                if self.abbreviations.is_empty() {
+                let table = self
+                    .abbreviations
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                if table.is_empty() {
                     return Ok(Some("No abbreviations.\n".to_string()));
                 }
                 let mut out = String::new();
-                let mut names: Vec<&String> = self.abbreviations.keys().collect();
-                names.sort();
-                for name in names {
-                    out.push_str(&format!("abbr -a {} '{}'\n", name, self.abbreviations[name]));
+                for entry in table.list() {
+                    out.push_str(&entry.format_declaration());
+                    out.push('\n');
                 }
                 Ok(Some(out))
             }
@@ -3148,6 +3254,10 @@ impl Shell {
                 out.push_str(&format!("  shell.autosuggestion_min_chars = {}\n", config.autosuggestion_min_chars));
                 out.push_str(&format!("  shell.edit_mode = \"{}\"\n", config.edit_mode));
                 out.push_str(&format!("  shell.syntax_highlighting = {}\n", config.syntax_highlighting));
+                out.push_str(&format!("  shell.bracketed_paste = {}\n", config.bracketed_paste));
+                out.push_str(&format!("  shell.kitty_keyboard = {}\n", config.kitty_keyboard));
+                out.push_str(&format!("  shell.shell_integration = {}\n", config.shell_integration));
+                out.push_str(&format!("  shell.inline_abbr = {}\n", config.inline_abbr));
                 out.push_str(&format!("  completion.case_sensitive = {}\n", config.completion_case_sensitive));
                 if !config.aliases.is_empty() {
                     out.push_str("\n  [aliases]\n");
@@ -3170,6 +3280,10 @@ impl Shell {
                     "shell.autosuggestion_min_chars" => config.autosuggestion_min_chars.to_string(),
                     "shell.edit_mode" => config.edit_mode.clone(),
                     "shell.syntax_highlighting" => config.syntax_highlighting.to_string(),
+                    "shell.bracketed_paste" => config.bracketed_paste.to_string(),
+                    "shell.kitty_keyboard" => config.kitty_keyboard.to_string(),
+                    "shell.shell_integration" => config.shell_integration.to_string(),
+                    "shell.inline_abbr" => config.inline_abbr.to_string(),
                     "completion.case_sensitive" => config.completion_case_sensitive.to_string(),
                     _ => return Err(miette::miette!("config: unknown key '{}'", parts[2])),
                 };
@@ -3312,47 +3426,14 @@ impl Shell {
         )))
     }
 
-    /// Expand abbreviations in the input line (first word of each pipe segment).
+    /// Expand abbreviations in the input line (fallback on Enter submission).
     /// Returns the expanded line and whether any expansion occurred.
     pub fn expand_abbreviations(&self, line: &str) -> (String, bool) {
-        if self.abbreviations.is_empty() {
-            return (line.to_string(), false);
-        }
-        let segments = parse_chain(line);
-        let mut result = String::new();
-        let mut any_expanded = false;
-
-        for seg in &segments {
-            // Try to expand the first word
-            let trimmed_cmd = seg.command.trim();
-            if let Some(space_pos) = trimmed_cmd.find(|c: char| c.is_whitespace()) {
-                let first_word = &trimmed_cmd[..space_pos];
-                let rest = &trimmed_cmd[space_pos..];
-                if let Some(expansion) = self.abbreviations.get(first_word) {
-                    result.push_str(expansion);
-                    result.push_str(rest);
-                    any_expanded = true;
-                } else {
-                    result.push_str(trimmed_cmd);
-                }
-            } else {
-                // Single word command
-                if let Some(expansion) = self.abbreviations.get(trimmed_cmd) {
-                    result.push_str(expansion);
-                    any_expanded = true;
-                } else {
-                    result.push_str(trimmed_cmd);
-                }
-            }
-            if let Some(ref op) = seg.op {
-                match op {
-                    ChainOp::Pipe => result.push_str(" | "),
-                    ChainOp::And => result.push_str(" && "),
-                    ChainOp::Or => result.push_str(" || "),
-                }
-            }
-        }
-        (result, any_expanded)
+        let table = self
+            .abbreviations
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        table.expand_line(line)
     }
 
     // -----------------------------------------------------------------------

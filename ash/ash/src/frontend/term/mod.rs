@@ -2,9 +2,11 @@
 //!
 //! Handles terminal interaction, prompt rendering, and syntax highlighting.
 
+pub mod abbr_mode;
 pub mod color;
 pub mod highlight;
 pub mod hinter;
+pub mod osc133;
 pub mod prompt;
 
 /// Get terminal width
