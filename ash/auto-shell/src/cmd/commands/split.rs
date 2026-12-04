@@ -15,18 +15,26 @@ impl Command for SplitCommand {
     }
 
     fn signature(&self) -> Signature {
-        Signature::new("split", "Split text into chunks")
-            .optional("file", "File to split (default: stdin)")
+        Signature::new("split", "Split text into chunks, columns, or rows")
+            .optional("sub_or_file", "Subcommand ('column'|'row') or file to split")
+            .optional("sep", "Separator for split column/row")
             .flag_with_short("lines", 'l', "Lines per chunk (default: 1000)")
             .flag_with_short("number", 'n', "Split into N chunks")
+            .flag_with_short("collapse-empty", 'c', "Collapse consecutive separators")
+            .passthrough_flags()
     }
 
     fn run(
         &self,
         args: &ParsedArgs,
         input: PipelineData,
-        _shell: &mut dyn ShellContext,
+        shell: &mut dyn ShellContext,
     ) -> Result<PipelineData> {
+        if matches!(args.first(), Some("column" | "row")) {
+            let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
+            let atom_out = self.run_atom(args, atom_in, shell)?;
+            return Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out));
+        }
         let text = if let Some(path) = args.first() {
             std::fs::read_to_string(Path::new(path)).into_diagnostic()?
         } else {
@@ -65,14 +73,99 @@ impl Command for SplitCommand {
         input: AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let value = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::Table)))
+        match args.first() {
+            Some("column") => run_split_column(&args.positionals[1..], input),
+            Some("row") => run_split_row(&args.positionals[1..], input),
+            _ => {
+                let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
+                let legacy_out = self.run(args, legacy_in, shell)?;
+                let value = match legacy_out {
+                    PipelineData::Value(v) => v,
+                    PipelineData::Text(s) => Value::str(&s),
+                };
+                Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::Table)))
+            }
+        }
     }
+}
+
+fn atom_input_to_text(input: AtomPipeline) -> Result<String> {
+    match input {
+        AtomPipeline::Text(t) => Ok(t),
+        AtomPipeline::Atom(a) => Ok(match a.value {
+            Value::Str(s) => s.to_string(),
+            Value::Array(arr) => arr
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => other.to_string(),
+        }),
+        AtomPipeline::Stream(mut s) => Ok(s
+            .collect_remaining()
+            .into_iter()
+            .map(|a| a.value.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")),
+        AtomPipeline::ExternalStream(es) => Ok(es.read_all().unwrap_or_default()),
+        AtomPipeline::Empty => Ok(String::new()),
+        _ => miette::bail!("split: unsupported pipeline input"),
+    }
+}
+
+fn run_split_row(rest: &[String], input: AtomPipeline) -> Result<AtomPipeline> {
+    let sep = rest
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .ok_or_else(|| miette::miette!("split row: separator is required"))?;
+    let text = atom_input_to_text(input)?;
+    let parts: Vec<Value> = text.split(sep).map(Value::str).collect();
+    Ok(AtomPipeline::atom(
+        Value::Array(Array::from_vec(parts)),
+        AtomType::Table,
+    ))
+}
+
+fn run_split_column(rest: &[String], input: AtomPipeline) -> Result<AtomPipeline> {
+    let mut collapse_empty = false;
+    let mut pos = Vec::new();
+    for a in rest {
+        if a == "--collapse-empty" || a == "-c" {
+            collapse_empty = true;
+        } else {
+            pos.push(a.as_str());
+        }
+    }
+    let sep = pos
+        .first()
+        .copied()
+        .ok_or_else(|| miette::miette!("split column: separator is required"))?;
+    let col_names = &pos[1..];
+    let text = atom_input_to_text(input)?;
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = if collapse_empty {
+            trimmed.split(sep).filter(|s| !s.is_empty()).collect()
+        } else {
+            trimmed.split(sep).collect()
+        };
+        let mut obj = Obj::new();
+        for (idx, f) in fields.iter().enumerate() {
+            let fallback = format!("column{}", idx + 1);
+            let key = col_names.get(idx).copied().unwrap_or(&fallback);
+            obj.set(key, Value::str(f.trim()));
+        }
+        rows.push(Value::Obj(Box::new(obj)));
+    }
+    Ok(AtomPipeline::atom(
+        Value::Array(Array::from_vec(rows)),
+        AtomType::Table,
+    ))
 }
 
 /// Extract text from PipelineData

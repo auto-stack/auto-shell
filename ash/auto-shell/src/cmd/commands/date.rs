@@ -7,9 +7,10 @@ use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::shell::Shell;
 use crate::cmd::ShellContext;
+use ash_core::pipeline::units::parse_duration_ms;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
-use auto_val::Value;
-use chrono::{Local, Utc, TimeZone};
+use auto_val::{Obj, Value};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use miette::Result;
 
 pub struct DateCommand;
@@ -20,7 +21,12 @@ impl Command for DateCommand {
     }
 
     fn signature(&self) -> Signature {
-        Signature::new("date", "Display current date and time")
+        Signature::new("date", "Display or manipulate date/time values")
+            .optional(
+                "subcommand",
+                "Optional subcommand: now | to-record | format | humanize | add | sub | to-timezone",
+            )
+            .optional("arg", "Subcommand argument (format string, duration, timezone, or input)")
             .flag("format", "strftime format string (default: \"%Y-%m-%d %H:%M:%S\")")
             .flag_with_short("utc", 'u', "Use UTC time instead of local")
             .flag("unix", "Show unix timestamp")
@@ -29,21 +35,188 @@ impl Command for DateCommand {
     fn run(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
+        input: PipelineData,
+        shell: &mut dyn ShellContext,
     ) -> Result<PipelineData> {
-        let value = build_date_value(args);
-        Ok(PipelineData::from_value(value))
+        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
+        let atom_out = self.run_atom(args, atom_in, shell)?;
+        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
 
     fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: AtomPipeline,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
+        if let Some(sub) = args.first() {
+            if matches!(
+                sub,
+                "now" | "to-record" | "format" | "humanize" | "add" | "sub" | "to-timezone"
+            ) {
+                return run_date_subcommand(sub, &args.positionals[1..], args.has_flag("utc"), input);
+            }
+        }
         let value = build_date_value(args);
         Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::Record)))
+    }
+}
+
+fn input_to_datetime_str(input: AtomPipeline, fallback_arg: Option<&String>) -> Result<String> {
+    if let Some(arg) = fallback_arg {
+        return Ok(arg.clone());
+    }
+    match input {
+        AtomPipeline::Atom(a) => Ok(match a.value {
+            Value::Str(s) => s.to_string(),
+            other => other.to_string(),
+        }),
+        AtomPipeline::Text(t) => Ok(t.trim().to_string()),
+        AtomPipeline::ExternalStream(es) => Ok(es.read_all_trimmed().unwrap_or_default()),
+        AtomPipeline::Empty => Ok(Local::now().to_rfc3339()),
+        _ => miette::bail!("date: expected datetime string input"),
+    }
+}
+
+pub fn parse_datetime_str(s: &str) -> Result<DateTime<FixedOffset>> {
+    let trimmed = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        return Ok(dt);
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S") {
+        let local = Local
+            .from_local_datetime(&ndt)
+            .single()
+            .unwrap_or_else(|| Local::now());
+        return Ok(local.fixed_offset());
+    }
+    if let Ok(nd) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let ndt = nd.and_hms_opt(0, 0, 0).unwrap();
+        let local = Local
+            .from_local_datetime(&ndt)
+            .single()
+            .unwrap_or_else(|| Local::now());
+        return Ok(local.fixed_offset());
+    }
+    if let Ok(ts) = trimmed.parse::<i64>() {
+        if let Some(dt) = Utc.timestamp_opt(ts, 0).single() {
+            return Ok(dt.fixed_offset());
+        }
+    }
+    miette::bail!("date: cannot parse datetime '{}'", trimmed)
+}
+
+fn run_date_subcommand(
+    sub: &str,
+    rest: &[String],
+    utc_flag: bool,
+    input: AtomPipeline,
+) -> Result<AtomPipeline> {
+    match sub {
+        "now" => {
+            let utc = utc_flag || rest.iter().any(|a| a == "-u" || a == "--utc");
+            let s = if utc {
+                Utc::now().to_rfc3339()
+            } else {
+                Local::now().to_rfc3339()
+            };
+            Ok(AtomPipeline::atom(Value::str(&s), AtomType::Text))
+        }
+        "to-record" => {
+            let dt_str = input_to_datetime_str(input, rest.first())?;
+            let dt = parse_datetime_str(&dt_str)?;
+            use chrono::{Datelike, Timelike};
+            let mut obj = Obj::new();
+            obj.set("year", Value::I64(dt.year() as i64));
+            obj.set("month", Value::I64(dt.month() as i64));
+            obj.set("day", Value::I64(dt.day() as i64));
+            obj.set("hour", Value::I64(dt.hour() as i64));
+            obj.set("minute", Value::I64(dt.minute() as i64));
+            obj.set("second", Value::I64(dt.second() as i64));
+            obj.set("timezone", Value::str(&dt.offset().to_string()));
+            obj.set("timestamp", Value::I64(dt.timestamp()));
+            Ok(AtomPipeline::atom(Value::Obj(Box::new(obj)), AtomType::Record))
+        }
+        "format" => {
+            let fmt = rest
+                .first()
+                .ok_or_else(|| miette::miette!("date format: format string is required"))?;
+            let dt_str = input_to_datetime_str(input, rest.get(1))?;
+            let dt = parse_datetime_str(&dt_str)?;
+            Ok(AtomPipeline::atom(
+                Value::str(&dt.format(fmt).to_string()),
+                AtomType::Text,
+            ))
+        }
+        "humanize" => {
+            let dt_str = input_to_datetime_str(input, rest.first())?;
+            let dt = parse_datetime_str(&dt_str)?;
+            let diff = Utc::now().signed_duration_since(dt.with_timezone(&Utc));
+            let secs = diff.num_seconds();
+            let abs = secs.abs();
+            let text = if abs < 5 {
+                "just now".to_string()
+            } else if abs < 60 {
+                if secs >= 0 { format!("{abs} seconds ago") } else { format!("in {abs} seconds") }
+            } else if abs < 3600 {
+                let m = abs / 60;
+                if secs >= 0 { format!("{m} minutes ago") } else { format!("in {m} minutes") }
+            } else if abs < 86400 {
+                let h = abs / 3600;
+                if secs >= 0 { format!("{h} hours ago") } else { format!("in {h} hours") }
+            } else {
+                let d = abs / 86400;
+                if secs >= 0 { format!("{d} days ago") } else { format!("in {d} days") }
+            };
+            Ok(AtomPipeline::atom(Value::str(&text), AtomType::Text))
+        }
+        "add" | "sub" => {
+            let dur_str = rest
+                .first()
+                .ok_or_else(|| miette::miette!("date {sub}: duration is required"))?;
+            let ms = parse_duration_ms(dur_str)
+                .ok_or_else(|| miette::miette!("date {sub}: invalid duration '{dur_str}'"))?;
+            let dt_str = input_to_datetime_str(input, rest.get(1))?;
+            let dt = parse_datetime_str(&dt_str)?;
+            let delta = chrono::Duration::milliseconds(ms);
+            let shifted = if sub == "add" { dt + delta } else { dt - delta };
+            Ok(AtomPipeline::atom(
+                Value::str(&shifted.to_rfc3339()),
+                AtomType::Text,
+            ))
+        }
+        "to-timezone" => {
+            let tz = rest
+                .first()
+                .ok_or_else(|| miette::miette!("date to-timezone: timezone is required"))?;
+            let dt_str = input_to_datetime_str(input, rest.get(1))?;
+            let dt = parse_datetime_str(&dt_str)?;
+            let converted = match tz.to_ascii_lowercase().as_str() {
+                "utc" | "z" => dt.with_timezone(&Utc).fixed_offset(),
+                "local" => dt.with_timezone(&Local).fixed_offset(),
+                _ => {
+                    let sign = if tz.starts_with('-') { -1 } else { 1 };
+                    let digits = tz.trim_start_matches(['+', '-']).replace(':', "");
+                    if digits.len() == 4 {
+                        let h: i32 = digits[0..2].parse().unwrap_or(0);
+                        let m: i32 = digits[2..4].parse().unwrap_or(0);
+                        let off = FixedOffset::east_opt(sign * (h * 3600 + m * 60))
+                            .ok_or_else(|| miette::miette!("date to-timezone: invalid offset '{tz}'"))?;
+                        dt.with_timezone(&off)
+                    } else {
+                        miette::bail!("date to-timezone: unsupported timezone '{}'", tz);
+                    }
+                }
+            };
+            Ok(AtomPipeline::atom(
+                Value::str(&converted.to_rfc3339()),
+                AtomType::Text,
+            ))
+        }
+        _ => unreachable!(),
     }
 }
 

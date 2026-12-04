@@ -11,6 +11,7 @@
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::{Command, PipelineData, ShellContext, Signature};
 use ash_core::parser::pipe_stages::parse_value_literal;
+use ash_core::pipeline::closure::{is_truthy, parse_closure, Closure};
 use ash_core::pipeline::operators::{compare, get_field, CmpOp};
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Array, Value};
@@ -40,6 +41,13 @@ impl Command for WhereCommand {
         input: PipelineData,
         _shell: &mut dyn ShellContext,
     ) -> Result<PipelineData> {
+        if args.positionals.len() == 1 {
+            if let Some(cl) = parse_closure(&args.positionals[0]) {
+                let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
+                let atom_out = run_closure_filter(atom_in, &cl)?;
+                return Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out));
+            }
+        }
         let pred = parse_where_predicate(&args.positionals)?;
         match input {
             PipelineData::Value(Value::Array(arr)) => {
@@ -61,7 +69,14 @@ impl Command for WhereCommand {
         input: AtomPipeline,
         _shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let pred = parse_where_predicate(&args.positionals)?;
+        let pred = if args.positionals.len() == 1 {
+            if let Some(cl) = parse_closure(&args.positionals[0]) {
+                return run_closure_filter(input, &cl);
+            }
+            parse_where_predicate(&args.positionals)?
+        } else {
+            parse_where_predicate(&args.positionals)?
+        };
         match input {
             AtomPipeline::Atom(atom) => {
                 let atom_type = atom.atom_type;
@@ -94,6 +109,43 @@ impl Command for WhereCommand {
             }
             AtomPipeline::Empty => Ok(AtomPipeline::Empty),
         }
+    }
+}
+
+fn run_closure_filter(input: AtomPipeline, cl: &Closure) -> Result<AtomPipeline> {
+    match input {
+        AtomPipeline::Atom(atom) => {
+            let atom_type = atom.atom_type;
+            match atom.value {
+                Value::Array(arr) => {
+                    let mut out = Vec::new();
+                    for item in arr.iter() {
+                        if is_truthy(&cl.eval_one(item)?) {
+                            out.push(item.clone());
+                        }
+                    }
+                    Ok(AtomPipeline::from_atom(Atom::new(
+                        Value::Array(Array::from_vec(out)),
+                        atom_type,
+                    )))
+                }
+                _ => miette::bail!("where: input must be an array of objects"),
+            }
+        }
+        AtomPipeline::Stream(mut stream) => {
+            let mut out = Vec::new();
+            for atom in stream.collect_remaining() {
+                if is_truthy(&cl.eval_one(&atom.value)?) {
+                    out.push(atom.value);
+                }
+            }
+            Ok(AtomPipeline::from_atom(Atom::new(
+                Value::Array(Array::from_vec(out)),
+                AtomType::Table,
+            )))
+        }
+        AtomPipeline::Empty => Ok(AtomPipeline::Empty),
+        _ => miette::bail!("where: input must be a table or stream"),
     }
 }
 

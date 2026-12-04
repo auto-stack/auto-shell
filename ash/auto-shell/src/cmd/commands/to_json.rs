@@ -62,7 +62,11 @@ pub fn value_to_json(value: &Value, indent_size: usize, depth: usize) -> String 
         Value::Nil => "null".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Int(i) => i.to_string(),
-        Value::Float(f) => {
+        Value::I64(i) => i.to_string(),
+        Value::Uint(u) => u.to_string(),
+        Value::USize(u) => u.to_string(),
+        Value::Byte(b) => b.to_string(),
+        Value::Float(f) | Value::Double(f) => {
             if f.is_nan() || f.is_infinite() {
                 "null".to_string()
             } else {

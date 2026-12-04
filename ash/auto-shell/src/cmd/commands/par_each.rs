@@ -4,6 +4,7 @@ use crate::cmd::commands::each::render_item_template;
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::{Command, PipelineData, ShellContext, Signature};
 use ash_core::cmd::external::execute_external_complete_with_env;
+use ash_core::pipeline::closure::parse_closure;
 use ash_core::pipeline::operators::get_field;
 use ash_core::pipeline::{AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
@@ -73,13 +74,16 @@ impl Command for ParEachCommand {
 
         let cwd = shell.pwd();
         let proc_env = shell.process_env();
-        let is_template = expr.contains('{') && expr.contains('}');
+        let closure = if !exec_mode { parse_closure(expr) } else { None };
+        let is_template = closure.is_none() && expr.contains('{') && expr.contains('}');
         let field = expr.strip_prefix('.').unwrap_or(expr);
 
         let results: Vec<Value> = items
             .par_iter()
             .filter_map(|item| {
-                if exec_mode {
+                if let Some(ref cl) = closure {
+                    cl.eval_one(item).ok()
+                } else if exec_mode {
                     let cmd_str = if is_template {
                         render_item_template(expr, item)
                     } else {

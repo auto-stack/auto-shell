@@ -26,6 +26,7 @@ pub mod cmd;
 pub mod command_result;
 pub mod completions;
 pub mod config;
+pub mod custom_def;
 pub mod data;
 pub mod history_store;
 pub mod host;

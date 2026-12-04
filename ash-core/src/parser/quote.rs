@@ -88,6 +88,39 @@ pub fn parse_args(input: &str) -> Vec<String> {
                         quoted = true;
                     }
                 }
+                '{' if current.is_empty() => {
+                    // Brace block / closure literal `{ ... }`: keep as a single token.
+                    current.push('{');
+                    let mut depth = 1i32;
+                    let mut b_sq = false;
+                    let mut b_dq = false;
+                    let mut b_esc = false;
+                    while let Some(bc) = chars.next() {
+                        current.push(bc);
+                        if b_esc {
+                            b_esc = false;
+                            continue;
+                        }
+                        if bc == '\\' && (b_sq || b_dq) {
+                            b_esc = true;
+                            continue;
+                        }
+                        if bc == '\'' && !b_dq {
+                            b_sq = !b_sq;
+                        } else if bc == '"' && !b_sq {
+                            b_dq = !b_dq;
+                        } else if !b_sq && !b_dq {
+                            if bc == '{' {
+                                depth += 1;
+                            } else if bc == '}' {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 ' ' | '\t' | '\n' => {
                     // Whitespace ends the current argument
                     if !current.is_empty() || quoted {
