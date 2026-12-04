@@ -1,8 +1,13 @@
 # PLAN-098: Phase 1B / 方向二 —— 一等后台作业句柄（`job_start/tail/wait/send/kill`）、二进制输出摘要（SHA-256）与脱敏/CLI 加固
 
-- **状态**: 进行中 (2026-12-05)
+- **状态**: 已完成并归档 (2026-12-05)
 - **分支**: `plan-098`
 - **工作区**: `.worktrees/plan-098`
+- **最终测试结果**:
+  - `ash-core --lib`: 411 passed; 0 failed
+  - `auto-shell` (`phase1b_agent_jobs_and_hygiene` 5/5, `phase1a_agent_runtime` 6/6, `phase0a_hardening` 3/3, `phase0b_streaming_and_sandbox` 3/3, `phase3a_engine` 6/6, `phase3b_shell` 4/4, `phase3c_closures_and_types` 6/6, `phase3d_job_control` 2/2): 35 passed; 0 failed
+  - `ash` (`phase1a_agent_cli_mcp` 3/3, `phase3d_explore_and_prompt` 3/3, `ace_script` 27/27, `command_result` 4/4): 37 passed; 0 failed
+  - 独立复审 (`Independent Plan Reviewer`): **PASS**（零 Critical/High/Medium 阻塞项）
 - **目标**: 落地设计 042 方向二（翼 B：AI Agent 确定性执行引擎）Phase 1B 能力，并完成 Phase 1A 复审提出的非阻塞加固项：
   1. **一等后台作业句柄 (`ash/auto-shell/src/agent/jobs.rs`)**：
      - `AgentJobManager`：`start`、`list`、`status`、`tail`（游标增量读取）、`wait`（`until_pattern` 正则就绪等待 + 超时 + 进程退出感知）、`send`（向后台作业 stdin 投递文本）、`kill`（通过 `ProcessTreeGuard` 整树强杀），以及 `Drop` 自动回收所有未退出作业。

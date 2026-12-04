@@ -264,7 +264,7 @@ ash 的**独特定位**：以“一核双翼”架构，成为唯一同时具备
 
 ### 当前主要差距（详见 [设计 042](../designs/042-next-stage-shell-and-agent-runtime.md)）
 - **方向一（人类交互终端翼 + 共享内核 Phase 0A/0B & Phase 2-3）已全部完成**：`Command::run_atom` 主契约倒置、全部文件命令流式与沙箱加固、`shell.rs` 模块化拆分及 CI 全量门禁已就位；仅余长期的 `pipeline_convert.rs` 彻底拆除与根 workspace 合并可随后续演进顺带收口。
-- **Agent 执行层（翼 B，替代 bash/pwsh）**：Phase 1A MVP 已通过 PLAN-097 落地（`ash agent` CLI、结构化信封 v2、Token-Aware Spill-to-File 分页、AST 风险分级预检、双超时防卡死+整树强杀、凭据脱敏+环境变量隔离及 Stdio MCP 持久会话）；后续待推进 Phase 1B / Phase 4（OS 级内核沙箱 R5、Checkpoint 文件系统回滚、dry-run 影响评估、工作区隔离与自动审计）。
+- **Agent 执行层（翼 B，替代 bash/pwsh）**：Phase 1A/1B 已通过 PLAN-097/098 落地（`ash agent` CLI、结构化信封 v2、Token-Aware Spill-to-File 分页、AST 风险分级预检、双超时防卡死+整树强杀、凭据脱敏+环境变量隔离、Stdio MCP 持久会话、一等后台作业句柄 `ash_job_start/list/status/tail/wait/send/kill` 及二进制输出 SHA-256 摘要）；后续待推进 Phase 4（OS 级内核沙箱 R5、Checkpoint 文件系统回滚、dry-run 影响评估、工作区隔离与自动审计）。
 
 ---
 
