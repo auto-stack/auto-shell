@@ -23,6 +23,7 @@ pub mod glob;
 pub mod grep;
 pub mod head;
 pub mod help;
+pub mod history;
 pub mod http_delete;
 pub mod http_get;
 pub mod http_head;

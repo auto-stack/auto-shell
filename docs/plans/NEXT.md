@@ -6,7 +6,7 @@
 
 - 下一个可用编号:**091**
 - 近期在册:
-  - 090 SQLite 结构化历史、外部补全协议与管道字段补全（设计 042 Phase 2B）— [进行中](090-sqlite-history-and-smart-completions.md)
+  - 090 SQLite 结构化历史、外部补全协议与管道字段补全（设计 042 Phase 2B）— [已归档](archive/090-sqlite-history-and-smart-completions.md)
   - 089 Fish 级实时交互与现代终端协议（设计 042 Phase 2A）— [已归档](archive/089-fish-interactive-ux-and-terminal-protocols.md)
   - 088 ACE AV 交互会话的编译复用 — [已归档](archive/088-ace-av-interactive-reuse.md)
   - 087 CLI 与 AV 脚本的结构化命令结果 — [已归档](archive/087-structured-command-result.md)

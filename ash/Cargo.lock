@@ -954,6 +954,7 @@ dependencies = [
  "pretty_assertions",
  "rayon",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "syntect",

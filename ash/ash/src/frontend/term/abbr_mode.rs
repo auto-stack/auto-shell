@@ -11,6 +11,7 @@
 use std::sync::{Arc, Mutex, RwLock};
 
 use auto_shell::abbr::AbbrTable;
+use auto_shell::history_store::HistoryStore;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use reedline::{
     EditCommand, EditMode, PromptEditMode, PromptViMode, ReedlineEvent, ReedlineRawEvent,
@@ -22,6 +23,8 @@ pub struct AbbrEditMode {
     inner: Box<dyn EditMode>,
     abbrs: Arc<RwLock<AbbrTable>>,
     live_buffer: Arc<Mutex<LiveBuffer>>,
+    history_store: Option<HistoryStore>,
+    arg_pick_state: Option<(usize, usize)>,
     enabled: bool,
 }
 
@@ -30,12 +33,15 @@ impl AbbrEditMode {
         inner: Box<dyn EditMode>,
         abbrs: Arc<RwLock<AbbrTable>>,
         live_buffer: Arc<Mutex<LiveBuffer>>,
+        history_store: Option<HistoryStore>,
         enabled: bool,
     ) -> Self {
         Self {
             inner,
             abbrs,
             live_buffer,
+            history_store,
+            arg_pick_state: None,
             enabled,
         }
     }
@@ -44,6 +50,48 @@ impl AbbrEditMode {
 impl EditMode for AbbrEditMode {
     fn parse_event(&mut self, event: ReedlineRawEvent) -> ReedlineEvent {
         let raw_event: Event = event.into();
+
+        // PLAN-090: Alt+Up / Alt+. cycles through last-argument tokens from history.
+        if !matches!(
+            self.inner.edit_mode(),
+            PromptEditMode::Vi(PromptViMode::Normal)
+        ) {
+            if let Event::Key(KeyEvent {
+                code,
+                modifiers,
+                kind,
+                ..
+            }) = &raw_event
+            {
+                if *kind != KeyEventKind::Release {
+                    let is_arg_pick = *modifiers == KeyModifiers::ALT
+                        && matches!(code, KeyCode::Up | KeyCode::Char('.'));
+                    if is_arg_pick {
+                        if let Some(ref store) = self.history_store {
+                            let tokens = store.argument_tokens(50);
+                            if !tokens.is_empty() {
+                                let mut edits = Vec::new();
+                                let next_idx = match self.arg_pick_state {
+                                    Some((idx, prev_chars)) => {
+                                        for _ in 0..prev_chars {
+                                            edits.push(EditCommand::Backspace);
+                                        }
+                                        (idx + 1) % tokens.len()
+                                    }
+                                    None => 0,
+                                };
+                                let tok = &tokens[next_idx];
+                                edits.push(EditCommand::InsertString(tok.clone()));
+                                self.arg_pick_state = Some((next_idx, tok.chars().count()));
+                                return ReedlineEvent::Edit(edits);
+                            }
+                        }
+                    } else {
+                        self.arg_pick_state = None;
+                    }
+                }
+            }
+        }
 
         if self.enabled
             && !matches!(
@@ -155,7 +203,7 @@ mod tests {
             text: line.to_string(),
             cursor,
         }));
-        AbbrEditMode::new(inner, Arc::new(RwLock::new(tbl)), live, enabled)
+        AbbrEditMode::new(inner, Arc::new(RwLock::new(tbl)), live, None, enabled)
     }
 
     #[test]
@@ -224,6 +272,54 @@ mod tests {
         assert_eq!(
             paste_ev,
             ReedlineEvent::Edit(vec![EditCommand::InsertString("gs ".to_string())])
+        );
+    }
+
+    #[test]
+    fn alt_dot_and_alt_up_cycle_history_argument_tokens() {
+        use auto_shell::history_store::HistoryEntry;
+
+        let store = HistoryStore::open_in_memory().unwrap();
+        store.save(&HistoryEntry::new("git commit -m first")).unwrap();
+        store.save(&HistoryEntry::new("cargo test alpha")).unwrap();
+
+        let emacs = Box::new(Emacs::new(default_emacs_keybindings()));
+        let live = Arc::new(Mutex::new(LiveBuffer::default()));
+        let mut mode = AbbrEditMode::new(
+            emacs,
+            Arc::new(RwLock::new(AbbrTable::new())),
+            live,
+            Some(store),
+            true,
+        );
+
+        // 1st Alt+. -> inserts most recent argument token ("alpha")
+        let ev1 = mode.parse_event(key_event(KeyCode::Char('.'), KeyModifiers::ALT));
+        assert_eq!(
+            ev1,
+            ReedlineEvent::Edit(vec![EditCommand::InsertString("alpha".to_string())])
+        );
+
+        // 2nd Alt+Up -> backspaces "alpha" (5 chars) and inserts "first"
+        let ev2 = mode.parse_event(key_event(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(
+            ev2,
+            ReedlineEvent::Edit(vec![
+                EditCommand::Backspace,
+                EditCommand::Backspace,
+                EditCommand::Backspace,
+                EditCommand::Backspace,
+                EditCommand::Backspace,
+                EditCommand::InsertString("first".to_string()),
+            ])
+        );
+
+        // Normal key resets cycling state; next Alt+. starts from "alpha" again
+        let _ = mode.parse_event(key_event(KeyCode::Char('x'), KeyModifiers::NONE));
+        let ev3 = mode.parse_event(key_event(KeyCode::Char('.'), KeyModifiers::ALT));
+        assert_eq!(
+            ev3,
+            ReedlineEvent::Edit(vec![EditCommand::InsertString("alpha".to_string())])
         );
     }
 }

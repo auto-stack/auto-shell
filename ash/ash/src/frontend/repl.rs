@@ -1,7 +1,7 @@
 use miette::Result;
 use reedline::{
     default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
-    EditCommand, Emacs, FileBackedHistory,
+    EditCommand, Emacs,
     KeyCode, KeyModifiers, Reedline, ReedlineEvent, ReedlineMenu, Signal, Vi,
 };
 use std::io::Write;
@@ -20,6 +20,8 @@ use crate::prompt::AshPrompt;
 use auto_shell::shell::Shell;
 use crate::term::abbr_mode::AbbrEditMode;
 use crate::term::highlight::{AshHighlighter, HighlightContext, LiveBuffer};
+use crate::term::sqlite_history::AshSqliteHistory;
+use auto_shell::history_store::HistoryStore;
 
 /// Read-Eval-Print Loop for AutoShell
 pub struct Repl {
@@ -40,6 +42,8 @@ pub struct Repl {
     highlight_ctx: Arc<RwLock<HighlightContext>>,
     /// PLAN-089: whether OSC 133 shell integration markers are enabled.
     osc133_enabled: bool,
+    /// PLAN-090: structured SQLite history store (file-backed or in-memory for --private).
+    history_store: HistoryStore,
 
 }
 
@@ -52,6 +56,14 @@ impl Repl {
     pub fn with_script_engine(
         engine: ScriptEngine,
         policy: ash_core::security::SecurityPolicy,
+    ) -> Result<Self> {
+        Self::with_script_engine_and_private(engine, policy, false)
+    }
+
+    pub fn with_script_engine_and_private(
+        engine: ScriptEngine,
+        policy: ash_core::security::SecurityPolicy,
+        private_mode: bool,
     ) -> Result<Self> {
         let mut shell = Shell::with_script_engine(engine);
         if engine == ScriptEngine::Av && policy.active() {
@@ -108,12 +120,21 @@ impl Repl {
 
         shell.enable_script_interrupts();
 
-        // Set up history file (configurable size)
-        let history_path = Self::get_history_path()?;
-        let history = Box::new(
-            FileBackedHistory::with_file(shell_config.history_size, history_path)
-                .map_err(|e| miette::miette!("Failed to create history: {}", e))?,
-        );
+        // PLAN-090: SQLite structured history (or in-memory for --private).
+        let history_store = if private_mode {
+            HistoryStore::open_in_memory()?
+        } else {
+            let db_path = Self::get_history_db_path()?;
+            let legacy_txt = Self::get_history_path().ok();
+            HistoryStore::open_file(&db_path, legacy_txt.as_deref())?
+        };
+        let session_id = Reedline::create_history_session_id();
+        shell.set_history_store(history_store.clone(), session_id.map(i64::from));
+        let history = Box::new(AshSqliteHistory::new(
+            history_store.clone(),
+            session_id,
+            shell_config.history_size,
+        ));
 
         // Create completer for Tab completion (with registry signatures)
         let completion_sigs: Vec<CompletionSignature> =
@@ -188,6 +209,7 @@ impl Repl {
             edit_mode,
             shell.abbr_table(),
             Arc::clone(&live_buffer),
+            Some(history_store.clone()),
             shell_config.inline_abbr,
         ));
 
@@ -225,6 +247,7 @@ impl Repl {
 
         let mut line_editor = Reedline::create()
             .with_history(history)
+            .with_history_session_id(session_id)
             .with_history_exclusion_prefix(Some(" ".to_string()))
             .with_cwd(Some(shell.pwd().to_string_lossy().into_owned()))
             .with_completer(completer)
@@ -251,6 +274,7 @@ impl Repl {
             ai_proposals: None,
             highlight_ctx,
             osc133_enabled,
+            history_store,
         })
     }
 
@@ -262,13 +286,22 @@ impl Repl {
         self.shell.set_script_engine(engine);
     }
 
-    /// Get the path to the history file
+    /// Get the path to the legacy plain-text history file
     fn get_history_path() -> Result<PathBuf> {
         let mut history_path = auto_shell::auto_config::home_dir()
             .ok_or_else(|| miette::miette!("Could not determine home directory"))?;
 
         history_path.push(".auto-shell-history");
         Ok(history_path)
+    }
+
+    /// PLAN-090: Get the path to the SQLite structured history database
+    fn get_history_db_path() -> Result<PathBuf> {
+        let mut db_path = auto_shell::auto_config::home_dir()
+            .ok_or_else(|| miette::miette!("Could not determine home directory"))?;
+
+        db_path.push(".auto-shell-history.db");
+        Ok(db_path)
     }
 
     /// Expand history references in the input line
@@ -283,9 +316,8 @@ impl Repl {
             return Ok(false);
         }
 
-        // Read history from file (reedline doesn't expose history via API)
-        let history_path = Self::get_history_path()?;
-        let history_strings = read_history_file(&history_path);
+        // Read history from SQLite store (works in --private mode too)
+        let history_strings = self.history_store.recent_commands(1000);
 
         if history_strings.is_empty() {
             return Ok(false);
@@ -319,10 +351,7 @@ impl Repl {
         // Pull history outside the lock: it does file I/O, and we never want
         // to hold the completion-state mutex across a read of the (potentially
         // large) history file.
-        let recent = Self::get_history_path()
-            .ok()
-            .map(|p| read_recent_history(&p, 50))
-            .unwrap_or_default();
+        let recent = self.history_store.recent_commands(50);
 
         if let Ok(mut state) = self.completion_state.lock() {
             state.current_dir = self.shell.pwd().to_path_buf();
@@ -1381,15 +1410,24 @@ impl Repl {
                             print!("{}", crate::term::osc133::OSC_COMMAND_EXECUTED);
                             let _ = std::io::stdout().flush();
                         }
+                        let cmd_cwd = self.shell.pwd().to_string_lossy().into_owned();
+                        let cmd_start = std::time::Instant::now();
                         let result = ash_core::cmd::external::execute_external(
                             &line,
                             &self.shell.pwd(),
                             false, // inherit stdio, not capture
                         );
+                        let elapsed = cmd_start.elapsed();
                         let exit_code = if result.is_ok() { 0 } else { 1 };
                         if let Err(e) = result {
                             eprintln!("Error: {}", e);
                         }
+                        let _ = self.line_editor.update_last_command_context(&|mut item| {
+                            item.cwd = Some(cmd_cwd.clone());
+                            item.exit_status = Some(exit_code as i64);
+                            item.duration = Some(elapsed);
+                            item
+                        });
                         if self.osc133_enabled {
                             print!("{}", crate::term::osc133::command_finished(exit_code));
                             let _ = std::io::stdout().flush();
@@ -1419,7 +1457,16 @@ impl Repl {
                         print!("{}", crate::term::osc133::OSC_COMMAND_EXECUTED);
                         let _ = std::io::stdout().flush();
                     }
+                    let cmd_cwd = self.shell.pwd().to_string_lossy().into_owned();
+                    let cmd_start = std::time::Instant::now();
                     let (output_snippet, exit_code) = self.execute_with_header(&line);
+                    let elapsed = cmd_start.elapsed();
+                    let _ = self.line_editor.update_last_command_context(&|mut item| {
+                        item.cwd = Some(cmd_cwd.clone());
+                        item.exit_status = Some(exit_code as i64);
+                        item.duration = Some(elapsed);
+                        item
+                    });
                     if self.osc133_enabled {
                         print!("{}", crate::term::osc133::command_finished(exit_code));
                         let _ = std::io::stdout().flush();

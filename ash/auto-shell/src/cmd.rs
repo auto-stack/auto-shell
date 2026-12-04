@@ -281,6 +281,14 @@ pub trait ShellContext {
     /// structured commands call this as results arrive; the default no-op
     /// keeps every other implementor untouched.
     fn emit_tail(&mut self, _line: &str) {}
+    /// PLAN-090: structured SQLite history store, when attached by the REPL.
+    fn history_store(&self) -> Option<&crate::history_store::HistoryStore> {
+        None
+    }
+    /// PLAN-090: active REPL history session ID, when attached.
+    fn history_session_id(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// Trait that all shell commands must implement

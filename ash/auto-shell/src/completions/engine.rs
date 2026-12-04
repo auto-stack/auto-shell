@@ -149,6 +149,35 @@ pub fn complete(
     let mut completions =
         super::get_completions_with_context(before_cursor, signatures);
 
+    // PLAN-090 T-02: query external completer (Carapace / Fish) for external
+    // command arguments when static/file completions are empty or file-only.
+    if let Some(&cmd) = parts.first() {
+        let only_files = completions
+            .iter()
+            .all(|c| matches!(c.kind, CompletionKind::File | CompletionKind::Directory));
+        if !is_command_name_position(before_cursor)
+            && !is_builtin_or_script(cmd, signatures)
+            && (completions.is_empty() || only_files)
+        {
+            let mode = external_completer_mode();
+            let ext = super::external_completer::query_external_completer(
+                before_cursor,
+                &ctx.current_dir,
+                &mode,
+            );
+            if !ext.is_empty() {
+                let mut seen: std::collections::HashSet<String> =
+                    completions.iter().map(|c| c.replacement.clone()).collect();
+                let mut merged = ext
+                    .into_iter()
+                    .filter(|c| seen.insert(c.replacement.clone()))
+                    .collect::<Vec<_>>();
+                merged.extend(completions);
+                completions = merged;
+            }
+        }
+    }
+
     // Merge any pending NL→pipeline translation fired on a previous keystroke.
     let phrase_key = before_cursor.trim();
     merge_ai_pending(ai_layer::Slot::NaturalLanguage, phrase_key, &mut completions);
@@ -211,6 +240,19 @@ fn first_token_is_unknown(
 fn ai_completion_enabled() -> bool {
     let cfg = crate::auto_config::load();
     crate::auto_config::get_bool(&cfg, "ai", "completion").unwrap_or(true)
+}
+
+fn external_completer_mode() -> String {
+    let cfg = crate::auto_config::load();
+    crate::auto_config::get_str(&cfg, "completion", "external_completer")
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+fn is_builtin_or_script(cmd: &str, signatures: &[CompletionSignature]) -> bool {
+    crate::cmd::builtin::is_legacy_builtin(cmd)
+        || is_shell_hardcoded_builtin(cmd)
+        || signatures.iter().any(|s| s.name == cmd)
+        || is_likely_script_path(cmd)
 }
 
 /// Plan 032 M2: drain any AI candidates the background thread produced for
@@ -349,5 +391,18 @@ mod plan062_tests {
         // “nlfake查文件”: 查 = bytes 6..9, 文 = 9..12 — cursor 10 在「文」中间。
         let items = complete("nlfake查文件", 10, &sigs, &mut provider, &ctx());
         assert!(items.iter().all(|c| !c.replacement.is_empty()));
+    }
+
+    #[test]
+    fn pipeline_field_completion_works_end_to_end() {
+        let mut provider = CompletionProvider::new();
+        let sigs: Vec<CompletionSignature> = vec![];
+        let items = complete("ls | filter .si", 15, &sigs, &mut provider, &ctx());
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].replacement, ".size");
+
+        let hist_items = complete("history | filter .e", 19, &sigs, &mut provider, &ctx());
+        assert_eq!(hist_items.len(), 1);
+        assert_eq!(hist_items[0].replacement, ".exit_code");
     }
 }

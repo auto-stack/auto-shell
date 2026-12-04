@@ -9,6 +9,7 @@ pub mod context_rank;
 pub mod file;
 pub mod flag;
 pub mod help_parser;
+pub mod pipeline_fields;
 pub mod provider;
 pub mod spec;
 pub mod spec_format;
@@ -148,6 +149,14 @@ pub fn get_completions_with_context(
 
     // Check if we're after a pipe
     if let Some(pipe_idx) = trimmed.rfind('|') {
+        // PLAN-090 T-03: infer upstream AtomType fields for `filter .<Tab>`,
+        // `where <Tab>`, `select <Tab>`, `sort .<Tab>`, etc.
+        if let Some(field_comps) = pipeline_fields::complete_pipeline_fields(input) {
+            if !field_comps.is_empty() {
+                return field_comps;
+            }
+        }
+
         // Get the part after the last pipe
         let after_pipe = trimmed[pipe_idx + 1..].trim();
 

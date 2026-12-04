@@ -193,6 +193,10 @@ pub struct Shell {
     ls_icons: crate::config::IconStyle,
     /// Plan 322: Locked input mode (None = auto-detect, Some = force this mode).
     locked_mode: Option<crate::repl_mode::InputMode>,
+    /// PLAN-090: structured SQLite history store attached by REPL.
+    history_store: Option<crate::history_store::HistoryStore>,
+    /// PLAN-090: active REPL history session ID.
+    history_session_id: Option<i64>,
     /// Plan 007: when true, format_output serializes to JSON (for `ash -c --json`).
     json_output: bool,
     /// Plan 036 P1: when true, format_output renders structured commands
@@ -413,6 +417,12 @@ impl ShellContext for Shell {
     fn pager_hook(&self) -> Option<&dyn PagerHook> {
         self.pager_hook.as_deref()
     }
+    fn history_store(&self) -> Option<&crate::history_store::HistoryStore> {
+        self.history_store.as_ref()
+    }
+    fn history_session_id(&self) -> Option<i64> {
+        self.history_session_id
+    }
 }
 
 impl Shell {
@@ -511,6 +521,7 @@ impl Shell {
             reg.register(Box::new(commands::sleep::SleepCommand));
             reg.register(Box::new(commands::which::WhichCommand));
             reg.register(Box::new(commands::version::VersionCommand));
+            reg.register(Box::new(commands::history::HistoryCommand));
             reg
         };
 
@@ -548,6 +559,8 @@ impl Shell {
             temp_files_for_cleanup: Vec::new(),
             ls_icons,
             locked_mode: None,
+            history_store: None,
+            history_session_id: None,
             json_output: false,
             bash_compat: false,
             policy,
@@ -725,6 +738,16 @@ impl Shell {
     /// Plan 322: Get the locked input mode.
     pub fn locked_mode(&self) -> Option<crate::repl_mode::InputMode> {
         self.locked_mode
+    }
+
+    /// PLAN-090: attach the SQLite history store and session ID for the `history` builtin.
+    pub fn set_history_store(
+        &mut self,
+        store: crate::history_store::HistoryStore,
+        session_id: Option<i64>,
+    ) {
+        self.history_store = Some(store);
+        self.history_session_id = session_id;
     }
 
     /// Plan 322 #3: Public wrapper for is_auto_expression (used by Repl to
@@ -3259,6 +3282,7 @@ impl Shell {
                 out.push_str(&format!("  shell.shell_integration = {}\n", config.shell_integration));
                 out.push_str(&format!("  shell.inline_abbr = {}\n", config.inline_abbr));
                 out.push_str(&format!("  completion.case_sensitive = {}\n", config.completion_case_sensitive));
+                out.push_str(&format!("  completion.external_completer = \"{}\"\n", config.external_completer));
                 if !config.aliases.is_empty() {
                     out.push_str("\n  [aliases]\n");
                     let mut names: Vec<&String> = config.aliases.keys().collect();
@@ -3285,6 +3309,7 @@ impl Shell {
                     "shell.shell_integration" => config.shell_integration.to_string(),
                     "shell.inline_abbr" => config.inline_abbr.to_string(),
                     "completion.case_sensitive" => config.completion_case_sensitive.to_string(),
+                    "completion.external_completer" => config.external_completer.clone(),
                     _ => return Err(miette::miette!("config: unknown key '{}'", parts[2])),
                 };
                 Ok(Some(format!("{}\n", value)))
