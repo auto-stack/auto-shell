@@ -8,6 +8,7 @@ pub mod highlight;
 pub mod hinter;
 pub mod osc133;
 pub mod prompt;
+pub mod sqlite_history;
 
 /// Get terminal width
 pub fn terminal_width() -> Option<usize> {

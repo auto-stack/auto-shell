@@ -81,6 +81,8 @@ fn main() -> Result<()> {
     // Plan 036 P1: --bash-compat renders structured commands (ls/grep/wc/ps)
     // as bash-style plain text instead of a ratatui table (for parity tests).
     let bash_compat = args.iter().any(|a| a == "--bash-compat");
+    // PLAN-090: --private starts an ephemeral in-memory history session (nothing persisted).
+    let private_mode = args.iter().any(|a| a == "--private");
 
     // PLAN-084: `--script-engine <autovm|av>` selects the engine for the
     // script entries (`-s`, `<script>`). A global flag like `--json`; an
@@ -142,7 +144,7 @@ fn main() -> Result<()> {
                 i += 1;
                 continue;
             }
-            "--bash-compat" => {
+            "--bash-compat" | "--private" => {
                 // Already handled by the global pre-scan; skip here.
                 i += 1;
                 continue;
@@ -251,6 +253,7 @@ fn main() -> Result<()> {
                 println!("  ash <script.at> --json  Script output as NDJSON");
                 println!("  --bash-compat     Render structured commands (ls/grep/wc/ps) as");
                 println!("                    bash-style plain text instead of a table");
+                println!("  --private         Start interactive REPL with in-memory private history");
                 println!(
                     "  --script-engine <name>  Engine for `ash -s`, `ash <script>` and the F2 editor"
                 );
@@ -341,7 +344,11 @@ fn main() -> Result<()> {
     println!("Type 'exit' or press Ctrl+D to exit");
     println!();
 
-    let mut repl = ash::frontend::Repl::with_script_engine(script_engine, policy)?;
+    let mut repl = ash::frontend::Repl::with_script_engine_and_private(
+        script_engine,
+        policy,
+        private_mode,
+    )?;
     repl.run()?;
 
     Ok(())

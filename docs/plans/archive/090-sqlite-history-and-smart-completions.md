@@ -1,10 +1,10 @@
 ---
 plan_id: PLAN-090
-status: in_progress
+status: completed
 feature_name: SQLite 结构化历史、外部补全协议与管道字段补全
 author: [agent]
 created_at: 2026-12-04T13:20:00+08:00
-updated_at: 2026-12-04T13:20:00+08:00
+updated_at: 2026-12-04T13:50:00+08:00
 design_doc: designs/042-next-stage-shell-and-agent-runtime.md
 ---
 
@@ -19,10 +19,10 @@ design_doc: designs/042-next-stage-shell-and-agent-runtime.md
 
 ## 2. 任务清单
 
-- [ ] **T-01**：SQLite 结构化历史引擎、`history` 命令、`AshSqliteHistory`、`--private` 与 `Alt+Up`/`Alt+.`
-- [ ] **T-02**：Carapace / Fish 外部补全协议桥接（`external_completer.rs` + `engine.rs` + `config.rs`）
-- [ ] **T-03**：管道 `AtomType` 字段名感知补全（`ash-core/src/completions/pipeline_fields.rs` + `mod.rs`）
-- [ ] **T-04**：全量测试验证、独立复审与归档合并
+- [x] **T-01**：SQLite 结构化历史引擎、`history` 命令、`AshSqliteHistory`、`--private` 与 `Alt+Up`/`Alt+.`
+- [x] **T-02**：Carapace / Fish 外部补全协议桥接（`external_completer.rs` + `engine.rs` + `config.rs`）
+- [x] **T-03**：管道 `AtomType` 字段名感知补全（`ash-core/src/completions/pipeline_fields.rs` + `mod.rs`）
+- [x] **T-04**：全量测试验证、独立复审与归档合并
 
 ## 3. 验收标准
 
@@ -41,3 +41,14 @@ cargo test --manifest-path ash/Cargo.toml -p auto-shell
 cargo test --manifest-path ash/Cargo.toml -p ash --lib
 cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script --test command_result --test ace_reuse --test ace_repl
 ```
+
+## 5. 验证与独立复审结果
+
+- **单元测试**：
+  - `cargo test --manifest-path .worktrees/plan-090/ash/Cargo.toml -p ash --lib -- term::`：33 passed, 0 failed（含 `alt_dot_and_alt_up_cycle_history_argument_tokens` 与 `reedline_history_save_search_and_update_context`）。
+  - `cargo test --manifest-path .worktrees/plan-090/ash/Cargo.toml -p ash --lib`：146 passed, 0 failed。
+  - `cargo test --manifest-path .worktrees/plan-090/ash/Cargo.toml -p auto-shell --lib -- history_store external_completer cmd::commands::history completions::engine`：8 passed, 0 failed。
+  - `cargo test --manifest-path .worktrees/plan-090/ash/Cargo.toml -p auto-shell`：773 passed, 1 pre-existing failed（`shell::tests::test_auto_expression_execution`，`main` 基线同现）。
+- **集成测试**：
+  - `ace_repl` 6/6、`ace_reuse` 2/2、`ace_script` 27/27、`command_result` 4/4 全部通过。
+- **独立复审**：`research` 独立复审结论 **PASS**（AC-01..AC-05 全部达标，无死锁、无僵尸进程、无新增编译警告）。

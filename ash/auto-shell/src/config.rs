@@ -95,6 +95,8 @@ pub struct AshShellConfig {
     pub aliases: HashMap<String, String>,
     /// Case-sensitive tab completion
     pub completion_case_sensitive: bool,
+    /// PLAN-090: external completer mode ("auto" | "carapace" | "fish" | "off")
+    pub external_completer: String,
     /// `ls` icon column style (from `~/.config/ash.at`)
     pub ls_icons: IconStyle,
     /// Plan 008 (MS2-A): security policy from `[security]` config section.
@@ -153,6 +155,7 @@ impl Default for AshShellConfig {
             inline_abbr: true,
             aliases: HashMap::new(),
             completion_case_sensitive: false,
+            external_completer: "auto".to_string(),
             ls_icons: IconStyle::default(),
             security: SecurityConfig::default(),
         }
@@ -221,6 +224,9 @@ impl AshShellConfig {
         }
         if let Some(v) = get_bool(cfg, "completion", "case_sensitive") {
             config.completion_case_sensitive = v;
+        }
+        if let Some(v) = get_str(cfg, "completion", "external_completer") {
+            config.external_completer = v;
         }
         if let Some(v) = get_str(cfg, "ls", "icons") {
             config.ls_icons = IconStyle::from_str(&v);
@@ -312,6 +318,9 @@ impl AshShellConfig {
         if let Some(completion) = value.get("completion").and_then(|v| v.as_table()) {
             if let Some(v) = completion.get("case_sensitive").and_then(|v| v.as_bool()) {
                 config.completion_case_sensitive = v;
+            }
+            if let Some(v) = completion.get("external_completer").and_then(|v| v.as_str()) {
+                config.external_completer = v.to_string();
             }
         }
 

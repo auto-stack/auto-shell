@@ -27,6 +27,7 @@ pub mod command_result;
 pub mod completions;
 pub mod config;
 pub mod data;
+pub mod history_store;
 pub mod host;
 pub mod job;
 // Plan 037 M2.2: `menu` moved to the ash-tui crate (only the TUI REPL consumes it).
