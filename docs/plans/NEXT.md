@@ -4,8 +4,9 @@
 > **约定**:立项时先读本文件取下一个可用编号,写计划文件的同时把本文件 +1
 > 并在同一次提交里入库;归档(移入 archive/)不改号。
 
-- 下一个可用编号:**095**
+- 下一个可用编号:**096**
 - 近期在册:
+  - 095 交互式 `explore` 数据浏览器与 REPL 前台 `Ctrl+Z` 挂起 / 后台作业通知（设计 042 Phase 3D）— [已归档](archive/095-explore-tui-and-repl-job-control.md)
   - 094 一等闭包表达式引擎、完整值类型、文本桥接命令与结构化 `def`（设计 042 Phase 3C）— [已归档](archive/094-closures-value-types-bridge-and-custom-def.md)
   - 093 工程止血：Windows CP936 编码自适应、Fallback 引号加固与 CI 全量化（设计 042 Phase 0A）— [已归档](archive/093-encoding-fallback-hardening-and-ci.md)
   - 092 环境覆盖层、通用变量、线程安全环境表与完整作业控制（设计 042 Phase 3B）— [已归档](archive/092-overlays-universal-vars-and-job-control.md)
