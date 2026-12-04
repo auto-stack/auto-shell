@@ -4,6 +4,7 @@
 //! These have no dependency on reedline, crossterm, or nu-ansi-term.
 
 pub mod data;
+pub mod encoding;
 pub mod external;
 pub mod interactive;
 pub mod value_helpers;

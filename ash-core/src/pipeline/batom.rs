@@ -1157,7 +1157,10 @@ mod tests {
             let atom = Atom::new(Value::Uint(u), AtomType::Nothing);
             let bytes = encode_atom(&atom).unwrap();
             let decoded = decode_atom(&bytes).unwrap();
-            assert_eq!(decoded.value.as_uint(), u);
+            match decoded.value {
+                Value::Uint(v) => assert_eq!(v, u),
+                _ => panic!("expected Uint, got {:?}", decoded.value),
+            }
         }
     }
 

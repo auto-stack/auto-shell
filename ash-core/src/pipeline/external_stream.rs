@@ -3,7 +3,7 @@
 //! Wraps a spawned child process's stdout pipe, providing line-by-line
 //! iteration. This is ASH's equivalent of nushell's `ByteStream::child()`.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::process::{ChildStdout, ExitStatus};
 use std::sync::{mpsc, Arc, Mutex};
 
@@ -14,16 +14,19 @@ enum StreamReader {
 
 impl StreamReader {
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize, std::io::Error> {
+        let mut raw = Vec::new();
         match self {
-            StreamReader::Stdout(r) => r.read_to_string(buf),
-            StreamReader::Dyn(r) => r.read_to_string(buf),
-        }
+            StreamReader::Stdout(r) => r.read_to_end(&mut raw)?,
+            StreamReader::Dyn(r) => r.read_to_end(&mut raw)?,
+        };
+        buf.push_str(&crate::cmd::encoding::decode_external_bytes(&raw));
+        Ok(raw.len())
     }
 
     fn into_lines(self) -> Box<dyn Iterator<Item = Result<String, std::io::Error>> + Send> {
         match self {
-            StreamReader::Stdout(r) => Box::new(r.lines()),
-            StreamReader::Dyn(r) => Box::new(r.lines()),
+            StreamReader::Stdout(r) => Box::new(crate::cmd::encoding::DecodedLines::new(r)),
+            StreamReader::Dyn(r) => Box::new(crate::cmd::encoding::DecodedLines::new(r)),
         }
     }
 }

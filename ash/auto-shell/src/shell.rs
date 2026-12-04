@@ -1982,10 +1982,10 @@ impl Shell {
     pub(crate) fn emit_av_console(&self, stdout: &[u8], stderr: &[u8]) {
         if let Some(hook) = &self.output_hook {
             if !stdout.is_empty() {
-                hook.emit(&String::from_utf8_lossy(stdout));
+                hook.emit(&ash_core::cmd::encoding::decode_external_bytes(stdout));
             }
             if !stderr.is_empty() {
-                hook.emit(&String::from_utf8_lossy(stderr));
+                hook.emit(&ash_core::cmd::encoding::decode_external_bytes(stderr));
             }
         } else {
             crate::script_engine_av::write_console(stdout, stderr);
@@ -5182,7 +5182,7 @@ impl Shell {
                 .output()
         };
         match result {
-            Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
+            Ok(o) => ash_core::cmd::encoding::decode_external_bytes(&o.stdout),
             Err(_) => String::new(),
         }
     }

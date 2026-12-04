@@ -1,9 +1,78 @@
 use miette::{miette, IntoDiagnostic, Result};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 
+use crate::cmd::encoding::{decode_external_bytes, DecodedLines};
 use crate::pipeline::ExternalStream;
+
+/// Quote a single argument for PowerShell `-Command` using single quotes,
+/// doubling any embedded `'` so `$var`, `$(...)`, backticks, `;`, `|`, `&`
+/// are never interpreted.
+pub fn quote_powershell_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for c in arg.chars() {
+        if c == '\'' {
+            out.push_str("''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Build a safe PowerShell `-Command` string from `cmd_name` and `args`.
+pub fn build_powershell_command(cmd_name: &str, args: &[String]) -> String {
+    let safe_head = !cmd_name.is_empty()
+        && cmd_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let mut cmd = if safe_head {
+        cmd_name.to_string()
+    } else {
+        format!("& {}", quote_powershell_arg(cmd_name))
+    };
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(&quote_powershell_arg(arg));
+    }
+    cmd
+}
+
+/// Quote a single argument for POSIX `/bin/sh -c` using single quotes.
+pub fn quote_posix_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for c in arg.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Build a safe POSIX `sh -c` command string from `cmd_name` and `args`.
+pub fn build_posix_command(cmd_name: &str, args: &[String]) -> String {
+    let safe_head = !cmd_name.is_empty()
+        && cmd_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'));
+    let mut cmd = if safe_head {
+        cmd_name.to_string()
+    } else {
+        quote_posix_arg(cmd_name)
+    };
+    for arg in args {
+        cmd.push(' ');
+        cmd.push_str(&quote_posix_arg(arg));
+    }
+    cmd
+}
 
 /// Session-scoped environment deltas injected into child processes (PLAN-092 T-01).
 #[derive(Debug, Clone, Default)]
@@ -141,7 +210,7 @@ pub fn execute_external_tailed_with_env(
         std::thread::spawn(move || {
             let mut collected = String::new();
             if let Some(rd) = rd {
-                for line in BufReader::new(rd).lines().map_while(Result::ok) {
+                for line in DecodedLines::new(BufReader::new(rd)).map_while(Result::ok) {
                     let _ = tx.send(line.clone());
                     collected.push_str(&line);
                     collected.push('\n');
@@ -357,14 +426,7 @@ pub fn spawn_external_background_with_env(
     // Platform fallbacks
     #[cfg(windows)]
     {
-        let ps_cmd = format!(
-            "{}{}",
-            cmd_name,
-            args.iter()
-                .map(|arg| format!(" \"{arg}\""))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        let ps_cmd = build_powershell_command(cmd_name, args);
         let mut cmd = Command::new("powershell");
         cmd.args(["-NoProfile", "-Command", &ps_cmd])
             .current_dir(current_dir)
@@ -381,14 +443,7 @@ pub fn spawn_external_background_with_env(
     #[cfg(unix)]
     {
         for shell in &["sh", "bash", "zsh"] {
-            let shell_cmd = format!(
-                "{} {}",
-                cmd_name,
-                args.iter()
-                    .map(|arg| format!("\"{}\"", arg.replace('"', "\\\"")))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
+            let shell_cmd = build_posix_command(cmd_name, args);
             let mut cmd = Command::new(shell);
             cmd.arg("-c")
                 .arg(&shell_cmd)
@@ -471,14 +526,7 @@ pub fn spawn_external_stream_with_mode_env(
 
     #[cfg(windows)]
     {
-        let ps_cmd = format!(
-            "{}{}",
-            cmd_name,
-            args.iter()
-                .map(|arg| format!(" \"{arg}\""))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        let ps_cmd = build_powershell_command(cmd_name, args);
         if let Ok(es) = spawn_with_mode_direct(
             "powershell",
             &["-NoProfile".into(), "-Command".into(), ps_cmd],
@@ -493,14 +541,7 @@ pub fn spawn_external_stream_with_mode_env(
 
     #[cfg(unix)]
     {
-        let shell_cmd = format!(
-            "{} {}",
-            cmd_name,
-            args.iter()
-                .map(|arg| format!("\"{}\"", arg.replace('"', "\\\"")))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        let shell_cmd = build_posix_command(cmd_name, args);
         for shell in &["sh", "bash", "zsh"] {
             if let Ok(es) = spawn_with_mode_direct(
                 shell,
@@ -587,14 +628,7 @@ pub fn execute_external_complete_with_env(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             #[cfg(windows)]
             {
-                let ps_cmd = format!(
-                    "{}{}",
-                    cmd_name,
-                    args.iter()
-                        .map(|arg| format!(" \"{arg}\""))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
+                let ps_cmd = build_powershell_command(cmd_name, args);
                 let mut fb = Command::new("powershell");
                 fb.args(["-NoProfile", "-Command", &ps_cmd])
                     .current_dir(current_dir)
@@ -605,14 +639,7 @@ pub fn execute_external_complete_with_env(
             }
             #[cfg(unix)]
             {
-                let shell_cmd = format!(
-                    "{} {}",
-                    cmd_name,
-                    args.iter()
-                        .map(|arg| format!("\"{}\"", arg.replace('"', "\\\"")))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                );
+                let shell_cmd = build_posix_command(cmd_name, args);
                 let mut fb = Command::new("sh");
                 fb.args(["-c", &shell_cmd])
                     .current_dir(current_dir)
@@ -626,8 +653,8 @@ pub fn execute_external_complete_with_env(
     };
 
     Ok((
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
+        decode_external_bytes(&output.stdout),
+        decode_external_bytes(&output.stderr),
         output.status.code().unwrap_or(1),
     ))
 }
@@ -713,14 +740,7 @@ fn try_spawn_powershell_impl(
     stdin_data: Option<&str>,
     env: &ProcessEnv,
 ) -> Result<ExternalStream> {
-    let ps_cmd = format!(
-        "{}{}",
-        cmd_name,
-        args.iter()
-            .map(|arg| format!(" \"{arg}\""))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    let ps_cmd = build_powershell_command(cmd_name, args);
 
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-Command", &ps_cmd])
@@ -752,14 +772,7 @@ fn try_spawn_with_shell_impl(
     stdin_data: Option<&str>,
     env: &ProcessEnv,
 ) -> Result<ExternalStream> {
-    let shell_cmd = format!(
-        "{} {}",
-        cmd_name,
-        args.iter()
-            .map(|arg| format!("\"{}\"", arg.replace('"', "\\\"")))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    let shell_cmd = build_posix_command(cmd_name, args);
 
     let mut cmd = Command::new(shell);
     cmd.arg("-c")
@@ -807,7 +820,7 @@ fn try_execute_command(
         let output = cmd.output().map_err(not_started)?;
 
         if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stdout = decode_external_bytes(&output.stdout);
             let trimmed = stdout.trim();
             if trimmed.is_empty() {
                 Ok(None)
@@ -815,7 +828,7 @@ fn try_execute_command(
                 Ok(Some(trimmed.to_string()))
             }
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let stderr = decode_external_bytes(&output.stderr);
             Err(miette!("Command failed: {}", stderr.trim()))
         }
     } else {
@@ -847,14 +860,7 @@ fn try_execute_with_shell(
     env: &ProcessEnv,
 ) -> Result<Option<String>> {
     // Build shell command: sh -c "cmd arg1 arg2..."
-    let shell_cmd = format!(
-        "{} {}",
-        cmd_name,
-        args.iter()
-            .map(|arg| format!("\"{}\"", arg.replace('"', "\\\"")))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    let shell_cmd = build_posix_command(cmd_name, args);
 
     if capture_output {
         let mut cmd = Command::new(shell);
@@ -868,7 +874,7 @@ fn try_execute_with_shell(
         let output = cmd.output().map_err(not_started)?;
 
         if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stdout = decode_external_bytes(&output.stdout);
             let trimmed = stdout.trim();
             if trimmed.is_empty() {
                 Ok(None)
@@ -876,7 +882,7 @@ fn try_execute_with_shell(
                 Ok(Some(trimmed.to_string()))
             }
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let stderr = decode_external_bytes(&output.stderr);
             Err(miette!("{} command failed: {}", shell, stderr.trim()))
         }
     } else {
@@ -909,16 +915,7 @@ fn try_execute_powershell(
     capture_output: bool,
     env: &ProcessEnv,
 ) -> Result<Option<String>> {
-    // Build PowerShell command
-    // Use -Command with encoded arguments
-    let ps_cmd = format!(
-        "{}{}",
-        cmd_name,
-        args.iter()
-            .map(|arg| format!(" \"{arg}\""))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    let ps_cmd = build_powershell_command(cmd_name, args);
 
     if capture_output {
         let mut cmd = Command::new("powershell");
@@ -931,7 +928,7 @@ fn try_execute_powershell(
         let output = cmd.output().map_err(not_started)?;
 
         if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stdout = decode_external_bytes(&output.stdout);
             let trimmed = stdout.trim();
             if trimmed.is_empty() {
                 Ok(None)
@@ -939,7 +936,7 @@ fn try_execute_powershell(
                 Ok(Some(trimmed.to_string()))
             }
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let stderr = decode_external_bytes(&output.stderr);
             Err(miette!("PowerShell command failed: {}", stderr.trim()))
         }
     } else {
@@ -1181,5 +1178,32 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("two")), "{lines:?}");
         let out = result.unwrap().unwrap();
         assert!(out.contains("one") && out.contains("two"), "{out}");
+    }
+
+    #[test]
+    fn test_powershell_and_posix_quoting_blocks_injection() {
+        let ps = build_powershell_command(
+            "Write-Output",
+            &[
+                "a; echo PWNED".into(),
+                "$(whoami)".into(),
+                "$env:PATH".into(),
+                "it's `ok`".into(),
+            ],
+        );
+        assert_eq!(
+            ps,
+            "Write-Output 'a; echo PWNED' '$(whoami)' '$env:PATH' 'it''s `ok`'"
+        );
+
+        let ps_unsafe_head =
+            build_powershell_command("bad; cmd", &["arg with space".into()]);
+        assert_eq!(ps_unsafe_head, "& 'bad; cmd' 'arg with space'");
+
+        let sh = build_posix_command(
+            "echo",
+            &["a; rm -rf /".into(), "$(id)".into(), "it's".into()],
+        );
+        assert_eq!(sh, "echo 'a; rm -rf /' '$(id)' 'it'\\''s'");
     }
 }
