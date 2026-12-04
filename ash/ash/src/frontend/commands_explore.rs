@@ -998,17 +998,6 @@ impl Command for ExploreCommand {
         .optional("path", "Optional file path (.json, .csv, or text) to explore")
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = auto_shell::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(auto_shell::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,

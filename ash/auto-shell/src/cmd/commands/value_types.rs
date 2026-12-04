@@ -1,7 +1,7 @@
 //! First-class value type commands: `bytes` (Binary) and `range` (Range) (PLAN-094 T-02).
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::pipeline::{AtomPipeline, AtomType};
 use auto_val::{Array, Value};
 use miette::Result;
@@ -23,17 +23,6 @@ impl Command for BytesCommand {
             .optional("arg2", "Optional end index")
             .flag("utf8", "Decode slice/from-hex as UTF-8 string")
             .flag("compact", "Emit compact lowercase hex without spaces")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
 
     fn run_atom(
@@ -220,17 +209,6 @@ impl Command for RangeCommand {
         Signature::new("range", "Generate a numeric range or slice pipeline items by start..end")
             .required("spec", "Range specification (e.g. 1..5, 1..=5, 0..10)")
             .option_with_short("step", 's', "Step increment (default: 1 or -1)")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
 
     fn run_atom(

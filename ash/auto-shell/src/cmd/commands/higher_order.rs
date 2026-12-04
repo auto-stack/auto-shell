@@ -2,7 +2,7 @@
 //! `skip-while`, `take-while`, `append`, `prepend`, `headers` (PLAN-094 T-01).
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::parser::pipe_stages::parse_value_literal;
 use ash_core::pipeline::closure::{is_truthy, parse_closure};
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -40,16 +40,6 @@ impl Command for ReduceCommand {
         Signature::new("reduce", "Fold list/table items using a two-arg closure")
             .option_with_short("fold", 'f', "Initial accumulator value")
             .required("closure", "Closure { |acc, item| ... }")
-    }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
     fn run_atom(
         &self,
@@ -97,16 +87,6 @@ impl Command for WindowCommand {
             .required("size", "Window size (>= 1)")
             .option("stride", "Step stride between windows (default: 1)")
     }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -149,16 +129,6 @@ impl Command for ChunksCommand {
         Signature::new("chunks", "Split items into non-overlapping chunks")
             .required("size", "Chunk size (>= 1)")
     }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -190,16 +160,6 @@ impl Command for SkipWhileCommand {
     fn signature(&self) -> Signature {
         Signature::new("skip-while", "Skip leading items while predicate closure is true")
             .required("closure", "Predicate closure { |it| ... }")
-    }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
     fn run_atom(
         &self,
@@ -238,16 +198,6 @@ impl Command for TakeWhileCommand {
         Signature::new("take-while", "Take leading items while predicate closure is true")
             .required("closure", "Predicate closure { |it| ... }")
     }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -283,16 +233,6 @@ impl Command for AppendCommand {
         Signature::new("append", "Append a value to a list/table")
             .required("value", "Value to append")
     }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -320,16 +260,6 @@ impl Command for PrependCommand {
         Signature::new("prepend", "Prepend a value to a list/table")
             .required("value", "Value to prepend")
     }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -356,16 +286,6 @@ impl Command for HeadersCommand {
     }
     fn signature(&self) -> Signature {
         Signature::new("headers", "Promote the first row of a table to column headers")
-    }
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
     fn run_atom(
         &self,

@@ -1,11 +1,11 @@
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
 use miette::{IntoDiagnostic, Result};
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 
 pub struct SplitCommand;
 
@@ -23,52 +23,6 @@ impl Command for SplitCommand {
             .flag_with_short("collapse-empty", 'c', "Collapse consecutive separators")
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        if matches!(args.first(), Some("column" | "row")) {
-            let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-            let atom_out = self.run_atom(args, atom_in, shell)?;
-            return Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out));
-        }
-        let file_arg = args.positionals.iter().find(|p| {
-            !((args.has_flag("lines") || args.has_flag("number")) && p.parse::<usize>().is_ok())
-        });
-        let text = if let Some(path) = file_arg {
-            std::fs::read_to_string(Path::new(path)).into_diagnostic()?
-        } else {
-            get_text(input)?
-        };
-
-        let lines_per_chunk = if args.has_flag("number") {
-            // Split into N chunks - calculate lines per chunk
-            let n: usize = args.positionals.iter()
-                .find(|s| s.parse::<usize>().is_ok())
-                .map(|s| s.parse::<usize>().unwrap())
-                .unwrap_or(2);
-            let total_lines = text.lines().count();
-            if total_lines == 0 {
-                1
-            } else {
-                (total_lines + n - 1) / n
-            }
-        } else if args.has_flag("lines") {
-            args.positionals.iter()
-                .find(|s| s.parse::<usize>().is_ok())
-                .map(|s| s.parse::<usize>().unwrap())
-                .unwrap_or(1000)
-        } else {
-            1000
-        };
-
-        let chunks = split_into_chunks(&text, lines_per_chunk);
-        let arr = chunks_to_array(&chunks);
-        Ok(PipelineData::from_value(Value::Array(arr)))
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -82,12 +36,51 @@ impl Command for SplitCommand {
             Some("row") => run_split_row(&args.positionals[1..], input),
             _ => {
                 let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-                let legacy_out = self.run(args, legacy_in, shell)?;
-                let value = match legacy_out {
-                    PipelineData::Value(v) => v,
-                    PipelineData::Text(s) => Value::str(&s),
+                let file_arg = args.positionals.iter().find(|p| {
+                    !((args.has_flag("lines") || args.has_flag("number"))
+                        && p.parse::<usize>().is_ok())
+                });
+                let text = if let Some(path) = file_arg {
+                    let resolved = shell.resolve_path(path, false)?;
+                    let lines: Vec<String> =
+                        BufReader::new(File::open(&resolved).into_diagnostic()?)
+                            .lines()
+                            .collect::<std::io::Result<_>>()
+                            .into_diagnostic()?;
+                    lines.join("\n")
+                } else {
+                    get_text(legacy_in)?
                 };
-                Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::Table)))
+
+                let lines_per_chunk = if args.has_flag("number") {
+                    let n: usize = args
+                        .positionals
+                        .iter()
+                        .find(|s| s.parse::<usize>().is_ok())
+                        .map(|s| s.parse::<usize>().unwrap())
+                        .unwrap_or(2);
+                    let total_lines = text.lines().count();
+                    if total_lines == 0 {
+                        1
+                    } else {
+                        (total_lines + n - 1) / n
+                    }
+                } else if args.has_flag("lines") {
+                    args.positionals
+                        .iter()
+                        .find(|s| s.parse::<usize>().is_ok())
+                        .map(|s| s.parse::<usize>().unwrap())
+                        .unwrap_or(1000)
+                } else {
+                    1000
+                };
+
+                let chunks = split_into_chunks(&text, lines_per_chunk);
+                let arr = chunks_to_array(&chunks);
+                Ok(AtomPipeline::from_atom(Atom::new(
+                    Value::Array(arr),
+                    AtomType::Table,
+                )))
             }
         }
     }

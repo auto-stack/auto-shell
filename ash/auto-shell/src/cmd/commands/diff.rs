@@ -1,11 +1,11 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::Value;
 use miette::{IntoDiagnostic, Result};
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 
 pub struct DiffCommand;
 
@@ -22,25 +22,34 @@ impl Command for DiffCommand {
             .flag_with_short("brief", 'q', "Report only whether files differ")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let file1 = args.first()
+        _input: AtomPipeline,
+        shell: &mut dyn ShellContext,
+    ) -> Result<AtomPipeline> {
+        let file1 = args
+            .first()
             .ok_or_else(|| miette::miette!("diff: file1 argument required"))?;
-        let file2 = args.second()
+        let file2 = args
+            .second()
             .ok_or_else(|| miette::miette!("diff: file2 argument required"))?;
 
         let unified = args.has_flag("unified");
         let brief = args.has_flag("brief");
 
-        let text1 = std::fs::read_to_string(Path::new(file1)).into_diagnostic()?;
-        let text2 = std::fs::read_to_string(Path::new(file2)).into_diagnostic()?;
-
-        let lines1: Vec<&str> = text1.lines().collect();
-        let lines2: Vec<&str> = text2.lines().collect();
+        let resolved1 = shell.resolve_path(file1, false)?;
+        let resolved2 = shell.resolve_path(file2, false)?;
+        let owned1: Vec<String> = BufReader::new(File::open(&resolved1).into_diagnostic()?)
+            .lines()
+            .collect::<std::io::Result<_>>()
+            .into_diagnostic()?;
+        let owned2: Vec<String> = BufReader::new(File::open(&resolved2).into_diagnostic()?)
+            .lines()
+            .collect::<std::io::Result<_>>()
+            .into_diagnostic()?;
+        let lines1: Vec<&str> = owned1.iter().map(String::as_str).collect();
+        let lines2: Vec<&str> = owned2.iter().map(String::as_str).collect();
 
         let result = if brief {
             diff_brief(file1, file2, &lines1, &lines2)
@@ -50,19 +59,10 @@ impl Command for DiffCommand {
             diff_normal(file1, file2, &lines1, &lines2)
         };
 
-        Ok(PipelineData::from_text(result))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&text), AtomType::Text)))
+        Ok(AtomPipeline::from_atom(Atom::new(
+            Value::str(&result),
+            AtomType::Text,
+        )))
     }
 }
 

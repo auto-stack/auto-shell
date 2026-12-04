@@ -69,12 +69,12 @@ jobs:
         run: cargo test --manifest-path ash/Cargo.toml -p auto-shell
 
       - name: Test auto-shell phase integration suites
-        run: cargo test --manifest-path ash/Cargo.toml -p auto-shell --test phase0a_hardening --test phase3a_engine --test phase3b_shell
+        run: cargo test --manifest-path ash/Cargo.toml -p auto-shell --test phase0a_hardening --test phase0b_streaming_and_sandbox --test phase3a_engine --test phase3b_shell --test phase3c_closures_and_types --test phase3d_job_control
 
       - name: Test ash binary & command_result
         run: |
           cargo test --manifest-path ash/Cargo.toml -p ash --lib
-          cargo test --manifest-path ash/Cargo.toml -p ash --test command_result
+          cargo test --manifest-path ash/Cargo.toml -p ash --test command_result --test phase3d_explore_and_prompt
 
       - name: Test ACE/AV integration suites (Linux/Windows)
         if: runner.os != 'macOS'

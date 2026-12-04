@@ -312,34 +312,28 @@ pub trait Command {
     /// Get the command signature
     fn signature(&self) -> Signature;
 
-    /// Execute the command (legacy path)
+    /// Execute the command (legacy compatibility shim).
     ///
-    /// Commands now receive PipelineData (structured Value or text) and return PipelineData.
-    /// This enables zero-copy structured data pipelines between commands.
-    ///
-    /// Plan 037 M1: `shell` is now `&mut dyn ShellContext` (the narrow trait),
-    /// not `&mut Shell`, decoupling commands from the concrete Shell type.
+    /// Default implementation delegates to [`Command::run_atom`] via
+    /// `pipeline_convert`. New commands should only implement `run_atom`.
     fn run(
         &self,
         args: &crate::cmd::parser::ParsedArgs,
         input: PipelineData,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData>;
+    ) -> Result<PipelineData> {
+        let atom_in = pipeline_convert::pipeline_data_to_atom(input);
+        let atom_out = self.run_atom(args, atom_in, shell)?;
+        Ok(pipeline_convert::atom_to_pipeline_data(atom_out))
+    }
 
-    /// Execute the command with typed AtomPipeline data
-    ///
-    /// Default implementation delegates to `run()` via the bridge layer.
-    /// Commands should override this to produce typed Atoms directly.
+    /// Execute the command with typed AtomPipeline data (primary method).
     fn run_atom(
         &self,
         args: &crate::cmd::parser::ParsedArgs,
         input: ash_core::pipeline::AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<ash_core::pipeline::AtomPipeline> {
-        let legacy_in = pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(pipeline_convert::pipeline_data_to_atom(legacy_out))
-    }
+    ) -> Result<ash_core::pipeline::AtomPipeline>;
 
     /// Whether this command can be safely re-spawned as an `ash -c`
     /// subprocess to produce a true OS-pipe stream when it appears in the

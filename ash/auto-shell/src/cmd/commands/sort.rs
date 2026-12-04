@@ -1,11 +1,11 @@
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
 use auto_val::{Array, Value};
 use miette::{IntoDiagnostic, Result};
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 
 pub struct SortCommand;
 
@@ -38,12 +38,13 @@ impl Command for SortCommand {
             )
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+        input: AtomPipeline,
+        shell: &mut dyn ShellContext,
+    ) -> Result<AtomPipeline> {
+        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
         let reverse = args.has_flag("reverse");
         let numeric = args.has_flag("numeric");
         let unique = args.has_flag("unique");
@@ -61,50 +62,37 @@ impl Command for SortCommand {
             // Rule 1 & 4: structured field sort. Input must be a Value::Array.
             // Accept `.field` (Auto-style field access) as equivalent to `field`.
             let field = field.strip_prefix('.').unwrap_or(field);
-            let arr = match &input {
+            let arr = match &legacy_in {
                 PipelineData::Value(Value::Array(a)) => a.clone(),
                 _ => miette::bail!("sort -w requires a list of records"),
             };
             let sorted = sort_array_by_field(&arr, field, reverse, numeric)?;
-            Ok(PipelineData::from_value(Value::Array(sorted)))
+            Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(
+                PipelineData::from_value(Value::Array(sorted)),
+            ))
         } else {
-            // Text mode: read file or stdin, then sort lines or columns.
+            // Text mode: read file (via sandboxed resolve_path + BufReader) or stdin, then sort lines or columns.
             let text = if let Some(path) = args.first() {
-                std::fs::read_to_string(Path::new(path)).into_diagnostic()?
+                let resolved = shell.resolve_path(path, false)?;
+                let lines: Vec<String> = BufReader::new(File::open(&resolved).into_diagnostic()?)
+                    .lines()
+                    .collect::<std::io::Result<_>>()
+                    .into_diagnostic()?;
+                lines.join("\n")
             } else {
-                get_text(input)?
+                get_text(legacy_in)?
             };
 
-            if let Some(k) = key {
+            let out = if let Some(k) = key {
                 let col: usize = k
                     .parse()
                     .map_err(|_| miette::miette!("sort: -k expects a column number, got '{}'", k))?;
-                Ok(PipelineData::from_text(sort_by_column(
-                    &text, col, sep.map(|s| s.as_str()), reverse, numeric,
-                )))
+                sort_by_column(&text, col, sep.map(|s| s.as_str()), reverse, numeric)
             } else {
-                // Existing whole-line behavior (zero change).
-                Ok(PipelineData::from_text(sort_lines(
-                    &text, reverse, numeric, unique, ignore_case,
-                )))
-            }
+                sort_lines(&text, reverse, numeric, unique, ignore_case)
+            };
+            Ok(AtomPipeline::text(out))
         }
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        // Use the generic bridge so that structured (-w) output keeps its
-        // Table/Record type tag and renders as a table. Previously this
-        // flattened everything to text, which broke sort -w.
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(
-            legacy_out,
-        ))
     }
 }
 

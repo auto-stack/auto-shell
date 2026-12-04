@@ -3,7 +3,7 @@
 
 use crate::cmd::commands::from_json::parse_json;
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::parser::pipe_stages::parse_value_literal;
 use ash_core::pipeline::{AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
@@ -31,17 +31,6 @@ fn atom_to_value(input: AtomPipeline) -> Option<(Value, AtomType)> {
     }
 }
 
-fn run_via_atom(
-    cmd: &dyn Command,
-    args: &ParsedArgs,
-    input: PipelineData,
-    shell: &mut dyn ShellContext,
-) -> Result<PipelineData> {
-    let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-    let atom_out = cmd.run_atom(args, atom_in, shell)?;
-    Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
-}
-
 fn load_structured_source(arg: &str, shell: &dyn ShellContext) -> Result<Value> {
     let trimmed = arg.trim();
     if trimmed.starts_with('[') || trimmed.starts_with('{') {
@@ -63,9 +52,6 @@ impl Command for FlattenCommand {
     fn signature(&self) -> Signature {
         Signature::new("flatten", "Flatten nested arrays or an array column in a table")
             .optional("field", "Optional array field name to expand")
-    }
-    fn run(&self, args: &ParsedArgs, input: PipelineData, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        run_via_atom(self, args, input, shell)
     }
     fn run_atom(&self, args: &ParsedArgs, input: AtomPipeline, _shell: &mut dyn ShellContext) -> Result<AtomPipeline> {
         let Some((val, ty)) = atom_to_value(input) else {
@@ -134,9 +120,6 @@ impl Command for TransposeCommand {
             .optional("key_col", "Name for the key/column-name column (default: column0)")
             .optional("val_col", "Name for the value column on records (default: column1)")
     }
-    fn run(&self, args: &ParsedArgs, input: PipelineData, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        run_via_atom(self, args, input, shell)
-    }
     fn run_atom(&self, args: &ParsedArgs, input: AtomPipeline, _shell: &mut dyn ShellContext) -> Result<AtomPipeline> {
         let Some((val, _)) = atom_to_value(input) else {
             return Ok(AtomPipeline::Empty);
@@ -204,9 +187,6 @@ impl Command for RenameCommand {
             .required("old", "Existing field name")
             .required("new", "New field name")
     }
-    fn run(&self, args: &ParsedArgs, input: PipelineData, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        run_via_atom(self, args, input, shell)
-    }
     fn run_atom(&self, args: &ParsedArgs, input: AtomPipeline, _shell: &mut dyn ShellContext) -> Result<AtomPipeline> {
         if args.positionals.len() < 2 || args.positionals.len() % 2 != 0 {
             miette::bail!("rename: requires pairs of <old> <new> field names");
@@ -260,9 +240,6 @@ impl Command for RejectCommand {
         Signature::new("reject", "Remove specified columns/fields from a record or table")
             .required("fields", "One or more field names to drop")
     }
-    fn run(&self, args: &ParsedArgs, input: PipelineData, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        run_via_atom(self, args, input, shell)
-    }
     fn run_atom(&self, args: &ParsedArgs, input: AtomPipeline, _shell: &mut dyn ShellContext) -> Result<AtomPipeline> {
         if args.positionals.is_empty() {
             miette::bail!("reject: at least one field name is required");
@@ -315,9 +292,6 @@ impl Command for CompactCommand {
         Signature::new("compact", "Filter out nil/empty items or rows with missing/empty fields")
             .optional("fields", "Optional field names to require non-empty")
     }
-    fn run(&self, args: &ParsedArgs, input: PipelineData, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        run_via_atom(self, args, input, shell)
-    }
     fn run_atom(&self, args: &ParsedArgs, input: AtomPipeline, _shell: &mut dyn ShellContext) -> Result<AtomPipeline> {
         let Some((val, ty)) = atom_to_value(input) else {
             return Ok(AtomPipeline::Empty);
@@ -363,9 +337,6 @@ impl Command for DefaultCommand {
         Signature::new("default", "Replace nil/missing values with a default value")
             .required("value", "Default value")
             .optional("field", "Optional field name on records/table rows")
-    }
-    fn run(&self, args: &ParsedArgs, input: PipelineData, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        run_via_atom(self, args, input, shell)
     }
     fn run_atom(&self, args: &ParsedArgs, input: AtomPipeline, _shell: &mut dyn ShellContext) -> Result<AtomPipeline> {
         let raw_default = args
@@ -419,9 +390,6 @@ impl Command for UpsertCommand {
         Signature::new("upsert", "Insert or update a field on a record or every row in a table")
             .required("field", "Field name")
             .required("value", "Value to set")
-    }
-    fn run(&self, args: &ParsedArgs, input: PipelineData, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        run_via_atom(self, args, input, shell)
     }
     fn run_atom(&self, args: &ParsedArgs, input: AtomPipeline, _shell: &mut dyn ShellContext) -> Result<AtomPipeline> {
         let field = args
@@ -479,9 +447,6 @@ impl Command for JoinCommand {
             .flag_with_short("left", 'l', "Left outer join")
             .flag_with_short("right", 'r', "Right outer join")
             .flag_with_short("outer", 'o', "Full outer join")
-    }
-    fn run(&self, args: &ParsedArgs, input: PipelineData, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        run_via_atom(self, args, input, shell)
     }
     fn run_atom(&self, args: &ParsedArgs, input: AtomPipeline, shell: &mut dyn ShellContext) -> Result<AtomPipeline> {
         let right_src = args
@@ -598,9 +563,6 @@ impl Command for MergeCommand {
     fn signature(&self) -> Signature {
         Signature::new("merge", "Merge a record or table with another JSON record/table")
             .required("right", "Right JSON file path or inline JSON value")
-    }
-    fn run(&self, args: &ParsedArgs, input: PipelineData, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        run_via_atom(self, args, input, shell)
     }
     fn run_atom(&self, args: &ParsedArgs, input: AtomPipeline, shell: &mut dyn ShellContext) -> Result<AtomPipeline> {
         let right_src = args
