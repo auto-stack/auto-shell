@@ -1148,7 +1148,7 @@ fn suspend_process_threads(pid: u32) -> Result<()> {
     }
 
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot.is_null() {
+    if snapshot.is_null() || snapshot == (-1isize as *mut std::ffi::c_void) {
         miette::bail!("failed to create thread snapshot");
     }
 
@@ -1289,6 +1289,7 @@ pub fn wait_foreground_child(
     #[cfg(unix)]
     {
         let _ = monitor_ctrl_z;
+        const WNOHANG: i32 = 1;
         const WUNTRACED: i32 = 2;
         const EINTR: i32 = 4;
         extern "C" {
@@ -1332,7 +1333,11 @@ pub fn wait_foreground_child(
                 return Ok(ForegroundOutcome::Suspended(child));
             }
             let mut status: i32 = 0;
-            let ret = unsafe { waitpid(pid, &mut status, WUNTRACED) };
+            let ret = unsafe { waitpid(pid, &mut status, WUNTRACED | WNOHANG) };
+            if ret == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                continue;
+            }
             if ret < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(EINTR) {

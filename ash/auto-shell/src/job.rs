@@ -76,21 +76,25 @@ impl JobManager {
     }
 
     /// Register an already-suspended child process as a `Stopped` job (PLAN-095).
-    pub fn add_stopped(&mut self, command: String, mut child: Child) -> u32 {
+    pub fn add_stopped(&mut self, command: String, child: Child) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         #[cfg(windows)]
         let job_object = platform::WindowsJobObject::attach(&child);
         #[cfg(windows)]
-        {
-            if let Some(ref jo) = job_object {
-                let _ = platform::suspend_pids(&jo.process_ids());
-            } else {
-                let _ = platform::suspend_child(&mut child);
+        if let Some(ref jo) = job_object {
+            // `child.id()` was already suspended once by `ash-core` before returning
+            // `Suspended(child)`; only suspend any additional descendant processes.
+            let root_pid = child.id();
+            let extra_pids: Vec<u32> = jo
+                .process_ids()
+                .into_iter()
+                .filter(|&p| p != root_pid)
+                .collect();
+            if !extra_pids.is_empty() {
+                let _ = platform::suspend_pids(&extra_pids);
             }
         }
-        #[cfg(unix)]
-        let _ = platform::suspend_child(&mut child);
 
         self.jobs.insert(
             id,
@@ -138,13 +142,18 @@ impl JobManager {
                 fg.job_object = platform::WindowsJobObject::attach(&fg.child);
             }
             if let Some(ref jo) = fg.job_object {
-                let _ = platform::suspend_pids(&jo.process_ids());
-            } else {
-                let _ = platform::suspend_child(&mut fg.child);
+                // `fg.child.id()` was already suspended once by `wait_foreground_child`.
+                let root_pid = fg.child.id();
+                let extra_pids: Vec<u32> = jo
+                    .process_ids()
+                    .into_iter()
+                    .filter(|&p| p != root_pid)
+                    .collect();
+                if !extra_pids.is_empty() {
+                    let _ = platform::suspend_pids(&extra_pids);
+                }
             }
         }
-        #[cfg(unix)]
-        let _ = platform::suspend_child(&mut fg.child);
 
         self.jobs.insert(
             fg.id,
@@ -584,7 +593,7 @@ mod platform {
             fn Thread32Next(hSnapshot: *mut std::ffi::c_void, lpte: *mut ThreadEntry) -> i32;
         }
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot.is_null() {
+        if snapshot.is_null() || snapshot == (-1isize as *mut std::ffi::c_void) {
             miette::bail!("failed to create thread snapshot");
         }
         let mut entry: ThreadEntry = unsafe { std::mem::zeroed() };
@@ -645,7 +654,7 @@ mod platform {
             fn Thread32Next(hSnapshot: *mut std::ffi::c_void, lpte: *mut ThreadEntry) -> i32;
         }
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot.is_null() {
+        if snapshot.is_null() || snapshot == (-1isize as *mut std::ffi::c_void) {
             miette::bail!("failed to create thread snapshot");
         }
         let mut entry: ThreadEntry = unsafe { std::mem::zeroed() };

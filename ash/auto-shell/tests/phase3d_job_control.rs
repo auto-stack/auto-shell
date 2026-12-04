@@ -65,6 +65,33 @@ fn foreground_ctrl_z_suspend_bg_fg_preserves_job_id_and_cleanup() {
     // Clean up without leaving an orphan process.
     shell.jobs_mut().kill_job(1).expect("kill_job(1) should succeed");
     assert_eq!(shell.job_counts(), (0, 0));
+
+    // Verify that a suspended short-lived process actually resumes and finishes after `bg`.
+    let short_cmd = if cfg!(windows) {
+        "powershell -NoProfile -Command \"Start-Sleep -Milliseconds 600\"".to_string()
+    } else {
+        "sleep 0.6".to_string()
+    };
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(200));
+        auto_shell::signal::request_suspend();
+    });
+    shell.execute(&short_cmd).expect("short suspend");
+    assert_eq!(shell.job_counts(), (0, 1));
+    let jid = shell.jobs_mut().last_job_id().unwrap();
+    shell.execute(&format!("bg {jid}")).expect("bg resume");
+    let mut done_notes = Vec::new();
+    for _ in 0..60 {
+        done_notes = shell.reap_job_notifications();
+        if !done_notes.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        done_notes.iter().any(|n| n.contains("Done")),
+        "resumed process should finish and emit Done notification (not stay frozen): {done_notes:?}"
+    );
     auto_shell::signal::clear_suspend_request();
 }
 
