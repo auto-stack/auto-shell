@@ -1,14 +1,12 @@
-//! head command - Display first lines of files
-//!
-//! Shows the first N lines (default 10) or N bytes of a file or pipeline input.
+//! head command - Display first lines or bytes of files (streaming, PLAN-091 T-04)
 
-use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
-use crate::cmd::ShellContext;
+use crate::cmd::{Command, PipelineData, ShellContext, Signature};
 use ash_core::pipeline::{Atom, AtomPipeline};
-use auto_val::Value;
+use auto_val::{Array, Value};
 use miette::{IntoDiagnostic, Result};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
 
 pub struct HeadCommand;
 
@@ -18,10 +16,10 @@ impl Command for HeadCommand {
     }
 
     fn signature(&self) -> Signature {
-        Signature::new("head", "Display the first lines of a file")
+        Signature::new("head", "Display the first lines of a file or pipeline")
             .optional("file", "File to read (default: pipeline input)")
-            .flag_with_short("lines", 'n', "Number of lines to show (default: 10)")
-            .flag_with_short("bytes", 'c', "Number of bytes to show")
+            .option_with_short("lines", 'n', "Number of lines to show (default: 10)")
+            .option_with_short("bytes", 'c', "Number of bytes to show")
     }
 
     fn run(
@@ -30,28 +28,33 @@ impl Command for HeadCommand {
         input: PipelineData,
         shell: &mut dyn ShellContext,
     ) -> Result<PipelineData> {
-        let num_lines = parse_named_or_default(args, "lines", 10);
-        let num_bytes: Option<usize> = args.flags.get("bytes")
-            .and_then(|_| args.positionals.iter().find(|p| p.parse::<usize>().is_ok()))
-            .and_then(|s| s.parse().ok());
+        let num_lines = resolve_count(args, "lines", 10);
+        let num_bytes = args.get_option("bytes").and_then(|s| s.parse::<usize>().ok());
 
-        // Determine byte count from named options if present
-        let num_bytes = num_bytes.or_else(|| {
-            args.named.get("bytes").and_then(|s| s.parse().ok())
-        });
+        if let Some(path_str) = find_file_arg(args) {
+            let path = shell.resolve_path(path_str, false)?;
+            let file = File::open(&path)
+                .into_diagnostic()
+                .map_err(|e| miette::miette!("head: {}: {}", path_str, e))?;
+            let result = if let Some(bytes) = num_bytes {
+                read_first_bytes(BufReader::new(file), bytes)?
+            } else {
+                read_first_lines(BufReader::new(file), num_lines)
+            };
+            return Ok(PipelineData::from_text(result));
+        }
 
-        let content = read_content(args, &input, shell)?;
-
-        let result = if let Some(bytes) = num_bytes {
-            // -c: byte mode — truncate to first N bytes
-            let byte_count = content.bytes().take(bytes).count();
-            content[..byte_count].to_string()
-        } else {
-            // -n: line mode
-            let lines: Vec<&str> = content.lines().take(num_lines).collect();
-            lines.join("\n")
+        let text = match input {
+            PipelineData::Text(s) => s,
+            PipelineData::Value(Value::Str(s)) => s.to_string(),
+            PipelineData::Value(Value::String(s)) => s.to_string(),
+            _ => miette::bail!("head: no file argument and no pipeline input"),
         };
-
+        let result = if let Some(bytes) = num_bytes {
+            take_first_bytes_str(&text, bytes)
+        } else {
+            text.lines().take(num_lines).collect::<Vec<_>>().join("\n")
+        };
         Ok(PipelineData::from_text(result))
     }
 
@@ -61,41 +64,101 @@ impl Command for HeadCommand {
         input: AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::text(text)))
-    }
-}
+        let num_lines = resolve_count(args, "lines", 10);
+        let num_bytes = args.get_option("bytes").and_then(|s| s.parse::<usize>().ok());
 
-/// Parse a named value or return default. Since ParsedArgs.named may not be
-/// populated for flags-with-values yet, we fall back gracefully.
-fn parse_named_or_default(_args: &ParsedArgs, _name: &str, default: usize) -> usize {
-    // Try to find a numeric positional that looks like a line count
-    // (flag -n is handled as a flag; value might be in named or positionals)
-    default
-}
+        if let Some(path_str) = find_file_arg(args) {
+            let path = shell.resolve_path(path_str, false)?;
+            let file = File::open(&path)
+                .into_diagnostic()
+                .map_err(|e| miette::miette!("head: {}: {}", path_str, e))?;
+            let result = if let Some(bytes) = num_bytes {
+                read_first_bytes(BufReader::new(file), bytes)?
+            } else {
+                read_first_lines(BufReader::new(file), num_lines)
+            };
+            return Ok(AtomPipeline::text(result));
+        }
 
-/// Read content from file argument or pipeline input.
-fn read_content(args: &ParsedArgs, input: &PipelineData, shell: &mut dyn ShellContext) -> Result<String> {
-    // Look for a file path in positionals (skip numeric args that are flag values)
-    let file_arg = args.positionals.iter().find(|p| {
-        !p.parse::<usize>().is_ok() // not a number
-    });
-
-    if let Some(path_str) = file_arg {
-        // Plan 009: resolve via shell (honors --sandbox).
-        let path = shell.resolve_path(path_str, false)?;
-        std::fs::read_to_string(&path)
-            .into_diagnostic()
-            .map_err(|e| miette::miette!("head: {}: {}", path_str, e))
-    } else {
         match input {
-            PipelineData::Text(s) => Ok(s.clone()),
-            PipelineData::Value(Value::Str(s)) => Ok(s.as_str().to_string()),
-            _ => miette::bail!("head: no file argument and no pipeline input"),
+            AtomPipeline::ExternalStream(es) if num_bytes.is_none() => {
+                let kill_handle = es.kill_handle();
+                let collected: Vec<String> = es
+                    .lines()
+                    .take(num_lines)
+                    .filter_map(|r| r.ok())
+                    .collect();
+                ash_core::pipeline::ExternalStream::kill_from_handle(&kill_handle);
+                Ok(AtomPipeline::text(collected.join("\n")))
+            }
+            AtomPipeline::Atom(atom) if num_bytes.is_none() => match atom.value {
+                Value::Array(arr) => {
+                    let items: Vec<Value> = arr.iter().take(num_lines).cloned().collect();
+                    Ok(AtomPipeline::from_atom(Atom::new(
+                        Value::Array(Array::from_vec(items)),
+                        atom.atom_type,
+                    )))
+                }
+                Value::Str(s) => Ok(AtomPipeline::text(
+                    s.lines().take(num_lines).collect::<Vec<_>>().join("\n"),
+                )),
+                Value::String(s) => Ok(AtomPipeline::text(
+                    s.as_str().lines().take(num_lines).collect::<Vec<_>>().join("\n"),
+                )),
+                other => miette::bail!("head: cannot take lines from {:?}", other),
+            },
+            other => {
+                let text = other.into_text();
+                if text.is_empty() {
+                    miette::bail!("head: no file argument and no pipeline input");
+                }
+                let out = if let Some(bytes) = num_bytes {
+                    take_first_bytes_str(&text, bytes)
+                } else {
+                    text.lines().take(num_lines).collect::<Vec<_>>().join("\n")
+                };
+                Ok(AtomPipeline::text(out))
+            }
         }
     }
+}
+
+fn resolve_count(args: &ParsedArgs, key: &str, default: usize) -> usize {
+    args.get_option(key)
+        .and_then(|s| s.parse().ok())
+        .or_else(|| {
+            args.positionals
+                .iter()
+                .find_map(|p| p.parse::<usize>().ok())
+        })
+        .unwrap_or(default)
+}
+
+fn find_file_arg(args: &ParsedArgs) -> Option<&str> {
+    args.positionals
+        .iter()
+        .find(|p| p.parse::<usize>().is_err())
+        .map(|s| s.as_str())
+}
+
+fn read_first_lines<R: BufRead>(reader: R, n: usize) -> String {
+    reader
+        .lines()
+        .take(n)
+        .filter_map(|l| l.ok())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn read_first_bytes<R: Read>(reader: R, n: usize) -> Result<String> {
+    let mut buf = Vec::with_capacity(n.min(64 * 1024));
+    reader.take(n as u64).read_to_end(&mut buf).into_diagnostic()?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn take_first_bytes_str(text: &str, n: usize) -> String {
+    let end = text.len().min(n);
+    String::from_utf8_lossy(&text.as_bytes()[..end]).into_owned()
 }
 
 #[cfg(test)]
@@ -120,14 +183,5 @@ mod tests {
         let content = "line1\nline2\nline3\nline4\nline5";
         let lines: Vec<&str> = content.lines().take(3).collect();
         assert_eq!(lines, vec!["line1", "line2", "line3"]);
-    }
-
-    #[test]
-    fn test_head_default_lines() {
-        let lines: Vec<&str> = (1..=20).map(|i| {
-            // Just test the take logic
-            "line"
-        }).take(10).collect();
-        assert_eq!(lines.len(), 10);
     }
 }

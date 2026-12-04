@@ -5,9 +5,56 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::process::{ChildStdout, ExitStatus};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
-/// Streaming output from an external command's stdout pipe.
+enum StreamReader {
+    Stdout(BufReader<ChildStdout>),
+    Dyn(BufReader<Box<dyn Read + Send>>),
+}
+
+impl StreamReader {
+    fn read_to_string(&mut self, buf: &mut String) -> Result<usize, std::io::Error> {
+        match self {
+            StreamReader::Stdout(r) => r.read_to_string(buf),
+            StreamReader::Dyn(r) => r.read_to_string(buf),
+        }
+    }
+
+    fn into_lines(self) -> Box<dyn Iterator<Item = Result<String, std::io::Error>> + Send> {
+        match self {
+            StreamReader::Stdout(r) => Box::new(r.lines()),
+            StreamReader::Dyn(r) => Box::new(r.lines()),
+        }
+    }
+}
+
+/// Read adapter merging chunks from stdout + stderr reader threads into one `Read`.
+struct ChannelReader {
+    rx: mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.buf.len() {
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let avail = &self.buf[self.pos..];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Streaming output from an external command's stdout/stderr pipe.
 ///
 /// Supports line-by-line iteration via `lines()` or full collection
 /// via `read_all()`.
@@ -16,7 +63,7 @@ use std::sync::{Arc, Mutex};
 /// terminate the process externally (e.g. on user cancel), even though the
 /// `Child` handle itself lives on the background exit-status thread.
 pub struct ExternalStream {
-    reader: BufReader<ChildStdout>,
+    reader: StreamReader,
     exit_status: Arc<Mutex<Option<ExitStatus>>>,
     /// The child's OS PID, captured before the handle moved to the wait
     /// thread. `None` once the process has been killed or already exited.
@@ -49,6 +96,90 @@ impl ExternalStream {
         Self::from_piped_stdout(child)
     }
 
+    /// Create an ExternalStream reading the child's stderr pipe (`e|`).
+    pub fn from_stderr(mut child: std::process::Child, stdin_data: Option<String>) -> Self {
+        if let Some(data) = stdin_data {
+            if let Some(mut stdin) = child.stdin.take() {
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let _ = stdin.write_all(data.as_bytes());
+                });
+            }
+        }
+        let exit_status: Arc<Mutex<Option<ExitStatus>>> = Arc::new(Mutex::new(None));
+        let status_handle = exit_status.clone();
+        let pid = Arc::new(Mutex::new(Some(child.id())));
+        let stderr = child.stderr.take().expect("stderr was piped");
+        std::thread::spawn(move || {
+            if let Ok(status) = child.wait() {
+                let mut lock = status_handle.lock().unwrap();
+                *lock = Some(status);
+            }
+        });
+        Self {
+            reader: StreamReader::Dyn(BufReader::new(Box::new(stderr))),
+            exit_status,
+            pid,
+        }
+    }
+
+    /// Create an ExternalStream merging both stdout and stderr (`o+e|`).
+    pub fn from_stdout_and_stderr(
+        mut child: std::process::Child,
+        stdin_data: Option<String>,
+    ) -> Self {
+        if let Some(data) = stdin_data {
+            if let Some(mut stdin) = child.stdin.take() {
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let _ = stdin.write_all(data.as_bytes());
+                });
+            }
+        }
+        let exit_status: Arc<Mutex<Option<ExitStatus>>> = Arc::new(Mutex::new(None));
+        let status_handle = exit_status.clone();
+        let pid = Arc::new(Mutex::new(Some(child.id())));
+        let stdout = child.stdout.take().expect("stdout was piped");
+        let stderr = child.stderr.take().expect("stderr was piped");
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let tx2 = tx.clone();
+        let pump = |mut rd: Box<dyn Read + Send>, sender: mpsc::Sender<Vec<u8>>| {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match rd.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sender.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        };
+        pump(Box::new(stdout), tx);
+        pump(Box::new(stderr), tx2);
+
+        std::thread::spawn(move || {
+            if let Ok(status) = child.wait() {
+                let mut lock = status_handle.lock().unwrap();
+                *lock = Some(status);
+            }
+        });
+
+        Self {
+            reader: StreamReader::Dyn(BufReader::new(Box::new(ChannelReader {
+                rx,
+                buf: Vec::new(),
+                pos: 0,
+            }))),
+            exit_status,
+            pid,
+        }
+    }
+
     /// Internal: take stdout from child and spawn exit-status thread.
     fn from_piped_stdout(mut child: std::process::Child) -> Self {
         let exit_status: Arc<Mutex<Option<ExitStatus>>> = Arc::new(Mutex::new(None));
@@ -71,7 +202,7 @@ impl ExternalStream {
         });
 
         Self {
-            reader: BufReader::new(stdout),
+            reader: StreamReader::Stdout(BufReader::new(stdout)),
             exit_status,
             pid,
         }
@@ -119,8 +250,8 @@ impl ExternalStream {
     ///
     /// Each item is a `Result<String>` — an `Err` means the pipe was
     /// broken (e.g. the child crashed).
-    pub fn lines(self) -> impl Iterator<Item = Result<String, std::io::Error>> {
-        self.reader.lines()
+    pub fn lines(self) -> impl Iterator<Item = Result<String, std::io::Error>> + Send {
+        self.reader.into_lines()
     }
 
     /// Read all remaining output into a single String.
@@ -157,8 +288,16 @@ impl ExternalStream {
     /// Panics if the `BufReader` internal buffer is not empty (i.e. data
     /// has already been read from this stream). In practice this is never
     /// called after reading — only during pipeline construction.
+    /// Whether `into_raw_stdout` can return an OS `ChildStdout` handle directly.
+    pub fn can_chain_raw_stdout(&self) -> bool {
+        matches!(self.reader, StreamReader::Stdout(_))
+    }
+
     pub fn into_raw_stdout(self) -> ChildStdout {
-        self.reader.into_inner()
+        match self.reader {
+            StreamReader::Stdout(r) => r.into_inner(),
+            StreamReader::Dyn(_) => panic!("into_raw_stdout called on non-stdout ExternalStream"),
+        }
     }
 
     /// Get the exit status if the process has finished.

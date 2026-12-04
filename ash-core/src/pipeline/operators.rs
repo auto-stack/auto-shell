@@ -72,6 +72,10 @@ pub enum CmpOp {
     Contains,
     StartsWith,
     EndsWith,
+    RegexMatch,
+    RegexNotMatch,
+    In,
+    NotIn,
 }
 
 /// Aggregate operators for the lazy pipeline's `Aggregate` node (Plan 031).
@@ -98,6 +102,10 @@ impl CmpOp {
             "<=" => Some(Self::Le),
             "==" => Some(Self::Eq),
             "!=" => Some(Self::Neq),
+            "=~" => Some(Self::RegexMatch),
+            "!~" => Some(Self::RegexNotMatch),
+            "in" => Some(Self::In),
+            "not-in" => Some(Self::NotIn),
             "contains" => Some(Self::Contains),
             "starts-with" => Some(Self::StartsWith),
             "ends-with" => Some(Self::EndsWith),
@@ -328,8 +336,47 @@ pub fn get_field(item: &Value, field: &str) -> Value {
 
 /// Compare two Values using a CmpOp. Returns true if the comparison holds.
 pub fn compare(a: &Value, op: CmpOp, b: &Value) -> bool {
-    // Try numeric comparison first.
-    if let (Some(na), Some(nb)) = (as_f64(a), as_f64(b)) {
+    match op {
+        CmpOp::RegexMatch => {
+            return regex::Regex::new(&as_string(b))
+                .map(|re| re.is_match(&as_string(a)))
+                .unwrap_or(false);
+        }
+        CmpOp::RegexNotMatch => {
+            return regex::Regex::new(&as_string(b))
+                .map(|re| !re.is_match(&as_string(a)))
+                .unwrap_or(false);
+        }
+        CmpOp::In => return value_in(a, b),
+        CmpOp::NotIn => return !value_in(a, b),
+        _ => {}
+    }
+
+    // Boolean equality
+    if let Value::Bool(ba) = a {
+        let bb = match b {
+            Value::Bool(bb) => Some(*bb),
+            Value::Str(s) => s.as_str().parse::<bool>().ok(),
+            Value::String(s) => s.as_str().parse::<bool>().ok(),
+            _ => None,
+        };
+        if let Some(bb) = bb {
+            return match op {
+                CmpOp::Eq => *ba == bb,
+                CmpOp::Neq => *ba != bb,
+                _ => false,
+            };
+        }
+    }
+
+    // Numeric comparison (with unit string fallback on RHS).
+    let rhs_unit = if as_f64(b).is_none() {
+        super::units::parse_unit_value(&as_string(b))
+    } else {
+        None
+    };
+    let effective_b = rhs_unit.as_ref().unwrap_or(b);
+    if let (Some(na), Some(nb)) = (as_f64(a), as_f64(effective_b)) {
         return match op {
             CmpOp::Gt => na > nb,
             CmpOp::Lt => na < nb,
@@ -337,9 +384,10 @@ pub fn compare(a: &Value, op: CmpOp, b: &Value) -> bool {
             CmpOp::Le => na <= nb,
             CmpOp::Eq => (na - nb).abs() < f64::EPSILON,
             CmpOp::Neq => (na - nb).abs() >= f64::EPSILON,
-            _ => false, // Contains/StartsWith/EndsWith don't apply to numbers.
+            _ => false,
         };
     }
+
     // String comparison.
     let sa = as_string(a);
     let sb = as_string(b);
@@ -351,6 +399,29 @@ pub fn compare(a: &Value, op: CmpOp, b: &Value) -> bool {
         CmpOp::EndsWith => sa.ends_with(&sb),
         _ => false,
     }
+}
+
+/// Check whether `needle` is contained in `haystack` (Array or `[a, b]` list or substring).
+fn value_in(needle: &Value, haystack: &Value) -> bool {
+    match haystack {
+        Value::Array(arr) => arr.iter().any(|elem| compare(needle, CmpOp::Eq, elem)),
+        Value::Str(s) => str_in(needle, s.as_str()),
+        Value::String(s) => str_in(needle, s.as_str()),
+        _ => false,
+    }
+}
+
+fn str_in(needle: &Value, s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let needle_str = as_string(needle);
+        return inner
+            .split(',')
+            .map(|part| part.trim().trim_matches('"').trim_matches('\''))
+            .any(|elem| elem == needle_str);
+    }
+    s.contains(&as_string(needle))
 }
 
 /// Ordering for sort: compare two Values (numeric then string).

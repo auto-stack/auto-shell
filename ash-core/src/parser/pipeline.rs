@@ -9,10 +9,29 @@
 pub enum ChainOp {
     /// `|` — pipe stdout of left into stdin of right
     Pipe,
+    /// `e|` — pipe stderr of left into stdin of right (PLAN-091 T-03)
+    ErrPipe,
+    /// `o+e|` — pipe combined stdout+stderr of left into stdin of right (PLAN-091 T-03)
+    OutErrPipe,
     /// `&&` — execute right only if left succeeded (exit code 0)
     And,
     /// `||` — execute right only if left failed (exit code != 0)
     Or,
+}
+
+/// Which output stream a pipeline stage forwards to the next stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeKind {
+    Stdout,
+    Stderr,
+    StdoutAndStderr,
+}
+
+/// A single stage inside a pipeline, paired with its outgoing stream mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipeStage {
+    pub command: String,
+    pub out_stream: PipeKind,
 }
 
 /// A segment in a command chain: a command string + the operator that follows it.
@@ -66,10 +85,14 @@ pub fn parse_chain(input: &str) -> Vec<ChainSegment> {
                 current.push(c);
             }
             '|' if at_top_level => {
-                // Peek to see if this is `||` (logical OR) or `|` (pipe)
+                // Peek to see if this is `||` (logical OR) or `|`, `e|`, `o+e|`
                 if chars.peek() == Some(&'|') {
                     chars.next(); // consume second `|`
                     push_segment(&mut segments, &mut current, ChainOp::Or);
+                } else if strip_stream_prefix(&mut current, "o+e") {
+                    push_segment(&mut segments, &mut current, ChainOp::OutErrPipe);
+                } else if strip_stream_prefix(&mut current, "e") {
+                    push_segment(&mut segments, &mut current, ChainOp::ErrPipe);
                 } else {
                     push_segment(&mut segments, &mut current, ChainOp::Pipe);
                 }
@@ -106,6 +129,27 @@ pub fn parse_chain(input: &str) -> Vec<ChainSegment> {
     }
 
     segments
+}
+
+/// If `current` ends with `prefix` preceded by whitespace (meaning `e|` or `o+e|`
+/// immediately before `|`, with no space between prefix and `|`), strip `prefix`
+/// and return `true`.
+fn strip_stream_prefix(current: &mut String, prefix: &str) -> bool {
+    if !current.ends_with(prefix) {
+        return false;
+    }
+    let before_len = current.len() - prefix.len();
+    let boundary_ok = before_len == 0
+        || current[..before_len]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_whitespace());
+    if boundary_ok {
+        current.truncate(before_len);
+        true
+    } else {
+        false
+    }
 }
 
 /// Helper: push a completed segment with its operator, resetting `current`.
@@ -162,29 +206,41 @@ pub fn parse_pipeline(input: &str) -> Vec<String> {
 /// Returns `Vec<(Vec<String>, Option<ChainOp>)>`:
 /// each element is `(pipe_commands, next_operator)`.
 pub fn group_pipe_segments(segments: Vec<ChainSegment>) -> Vec<(Vec<String>, Option<ChainOp>)> {
-    let mut groups: Vec<(Vec<String>, Option<ChainOp>)> = Vec::new();
-    let mut current_cmds: Vec<String> = Vec::new();
+    group_pipe_stages(segments)
+        .into_iter()
+        .map(|(stages, op)| (stages.into_iter().map(|s| s.command).collect(), op))
+        .collect()
+}
+
+/// Group flat [`ChainSegment`]s into `(Vec<PipeStage>, Option<ChainOp>)` preserving
+/// `Pipe` (`|`), `ErrPipe` (`e|`), and `OutErrPipe` (`o+e|`) stream routing.
+pub fn group_pipe_stages(segments: Vec<ChainSegment>) -> Vec<(Vec<PipeStage>, Option<ChainOp>)> {
+    let mut groups: Vec<(Vec<PipeStage>, Option<ChainOp>)> = Vec::new();
+    let mut current_stages: Vec<PipeStage> = Vec::new();
 
     for seg in segments {
-        current_cmds.push(seg.command);
+        let out_stream = match seg.op {
+            Some(ChainOp::ErrPipe) => PipeKind::Stderr,
+            Some(ChainOp::OutErrPipe) => PipeKind::StdoutAndStderr,
+            _ => PipeKind::Stdout,
+        };
+        current_stages.push(PipeStage {
+            command: seg.command,
+            out_stream,
+        });
         match seg.op {
-            Some(ChainOp::Pipe) => {
-                // Continue accumulating pipe commands
-            }
+            Some(ChainOp::Pipe | ChainOp::ErrPipe | ChainOp::OutErrPipe) => {}
             Some(op @ ChainOp::And) | Some(op @ ChainOp::Or) => {
-                // End of pipe group
-                groups.push((std::mem::take(&mut current_cmds), Some(op)));
+                groups.push((std::mem::take(&mut current_stages), Some(op)));
             }
             None => {
-                // Last segment
-                groups.push((std::mem::take(&mut current_cmds), None));
+                groups.push((std::mem::take(&mut current_stages), None));
             }
         }
     }
 
-    // Handle trailing case (shouldn't happen normally, but just in case)
-    if !current_cmds.is_empty() {
-        groups.push((current_cmds, None));
+    if !current_stages.is_empty() {
+        groups.push((current_stages, None));
     }
 
     groups

@@ -91,9 +91,8 @@ impl Command for GrepCommand {
                 };
                 Ok(PipelineData::from_value(Value::Array(Array::from(results))))
             } else {
-                // Search single file
-                let content = std::fs::read_to_string(path).into_diagnostic()?;
-                let results = search_text(&content, &re, invert_match, count_only, show_line_number, path.to_string_lossy().as_ref())?;
+                // Search single file (streaming)
+                let results = search_file_streaming(path, &re, invert_match, count_only, show_line_number)?;
                 Ok(PipelineData::from_value(Value::Array(Array::from(results))))
             }
         } else {
@@ -273,8 +272,16 @@ fn quiet_has_match(
             };
             Ok(!results.is_empty())
         } else {
-            let content = std::fs::read_to_string(path).into_diagnostic()?;
-            Ok(re.is_match(&content))
+            let file = std::fs::File::open(path).into_diagnostic()?;
+            let mut reader = std::io::BufReader::new(file);
+            let mut line = String::new();
+            while std::io::BufRead::read_line(&mut reader, &mut line).into_diagnostic()? > 0 {
+                if re.is_match(line.trim_end_matches(['\r', '\n'])) {
+                    return Ok(true);
+                }
+                line.clear();
+            }
+            Ok(false)
         }
     } else {
         match input {
@@ -351,9 +358,29 @@ fn search_object_array(
     Ok(results)
 }
 
-/// Search in text string
-fn search_text(
-    text: &str,
+/// Stream-search a file line by line without loading the entire file into memory.
+fn search_file_streaming(
+    path: &Path,
+    re: &Regex,
+    invert_match: bool,
+    count_only: bool,
+    show_line_number: bool,
+) -> Result<Vec<Value>> {
+    let file = std::fs::File::open(path).into_diagnostic()?;
+    let reader = std::io::BufReader::new(file);
+    let path_str = path.to_string_lossy();
+    search_lines_iter(
+        std::io::BufRead::lines(reader).filter_map(|r| r.ok()),
+        re,
+        invert_match,
+        count_only,
+        show_line_number,
+        path_str.as_ref(),
+    )
+}
+
+fn search_lines_iter(
+    lines: impl Iterator<Item = String>,
     re: &Regex,
     invert_match: bool,
     count_only: bool,
@@ -363,21 +390,18 @@ fn search_text(
     let mut results = Vec::new();
     let mut match_count = 0;
 
-    for (line_num, line) in text.lines().enumerate() {
-        let is_match = re.is_match(line);
+    for (line_num, line) in lines.enumerate() {
+        let is_match = re.is_match(&line);
         let should_include = if invert_match { !is_match } else { is_match };
-
         if should_include {
             if count_only {
                 match_count += 1;
             } else {
                 let mut obj = Obj::new();
                 obj.set("file", Value::str(path));
-
                 if show_line_number {
                     obj.set("line_number", Value::Int((line_num + 1) as i32));
                 }
-
                 obj.set("text", Value::str(line.trim()));
                 results.push(Value::Obj(Box::new(obj)));
             }
@@ -392,6 +416,25 @@ fn search_text(
     }
 
     Ok(results)
+}
+
+/// Search in text string
+fn search_text(
+    text: &str,
+    re: &Regex,
+    invert_match: bool,
+    count_only: bool,
+    show_line_number: bool,
+    path: &str,
+) -> Result<Vec<Value>> {
+    search_lines_iter(
+        text.lines().map(String::from),
+        re,
+        invert_match,
+        count_only,
+        show_line_number,
+        path,
+    )
 }
 
 /// Search directory (non-recursive)
@@ -418,11 +461,9 @@ fn search_directory(
         }
 
         if entry_path.is_file() {
-            match std::fs::read_to_string(&entry_path) {
-                Ok(content) => {
+            match search_file_streaming(&entry_path, re, invert_match, count_only, show_line_number) {
+                Ok(file_results) => {
                     let path_str = entry_path.to_string_lossy().to_string();
-                    let file_results = search_text(&content, re, invert_match, count_only, show_line_number, &path_str)?;
-
                     if files_with_matches && !file_results.is_empty() {
                         let mut obj = Obj::new();
                         obj.set("file", Value::str(&path_str));
@@ -431,7 +472,7 @@ fn search_directory(
                         all_results.extend(file_results);
                     }
                 }
-                Err(_) => continue, // Skip files that can't be read
+                Err(_) => continue,
             }
         }
     }
@@ -477,11 +518,9 @@ fn search_directory_recursive(
             )?;
             all_results.append(&mut subdir_results);
         } else if entry_path.is_file() {
-            match std::fs::read_to_string(&entry_path) {
-                Ok(content) => {
+            match search_file_streaming(&entry_path, re, invert_match, count_only, show_line_number) {
+                Ok(file_results) => {
                     let path_str = entry_path.to_string_lossy().to_string();
-                    let file_results = search_text(&content, re, invert_match, count_only, show_line_number, &path_str)?;
-
                     if files_with_matches && !file_results.is_empty() {
                         let mut obj = Obj::new();
                         obj.set("file", Value::str(&path_str));
@@ -490,7 +529,7 @@ fn search_directory_recursive(
                         all_results.extend(file_results);
                     }
                 }
-                Err(_) => continue, // Skip files that can't be read
+                Err(_) => continue,
             }
         }
     }

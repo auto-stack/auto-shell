@@ -92,8 +92,26 @@ pub fn parse_args(signature: &Signature, raw_args: &[String]) -> Result<ParsedAr
         }
     }
 
+    if signature.passthrough_flags {
+        if raw_args.len() == 1 && (raw_args[0] == "--help" || raw_args[0] == "-?") {
+            parsed.help_requested = true;
+            return Ok(parsed);
+        }
+        parsed.positionals = raw_args.to_vec();
+        return Ok(parsed);
+    }
+
     let mut arg_iter = raw_args.iter();
+    let mut end_of_options = false;
     while let Some(arg_str) = arg_iter.next() {
+        if end_of_options {
+            positionals.push(arg_str.clone());
+            continue;
+        }
+        if arg_str == "--" {
+            end_of_options = true;
+            continue;
+        }
         // PLAN-082 T-05 (AC-07): auto-help yields `-h` to commands that
         // declare their own short flag for it (e.g. du -h = human-readable).
         // `--help` always works; `-?` is the universal short fallback.
@@ -130,6 +148,14 @@ pub fn parse_args(signature: &Signature, raw_args: &[String]) -> Result<ParsedAr
                 return Err(miette::miette!("Unknown flag: --{}", after_dashes));
             }
         } else if arg_str.starts_with('-') && arg_str.len() > 1 {
+            // Allow negative numbers (e.g. `-5`, `-3.14`) as positionals unless registered as a short flag.
+            let second = arg_str.chars().nth(1);
+            if second.is_some_and(|c| c.is_ascii_digit())
+                && !second.is_some_and(|c| short_aliases.contains_key(&c))
+            {
+                positionals.push(arg_str.clone());
+                continue;
+            }
             let flag_short = arg_str.trim_start_matches('-');
 
             // GNU/POSIX compatibility: many tools (notably `find`) spell their
