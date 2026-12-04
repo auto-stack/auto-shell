@@ -1,12 +1,13 @@
 ---
 plan_id: PLAN-087
-status: drafting
+status: archived
+completion_kind: delivered
 feature_name: CLI 与 AV 脚本的结构化命令结果
 author: [agent]
 created_at: 2026-12-04T03:57:46+08:00
-updated_at: 2026-12-04T03:57:46+08:00
+updated_at: 2026-12-04T11:48:00+08:00
 plan_revision: 1
-current_step: 0
+current_step: 5
 total_steps: 5
 depends_on: [PLAN-085]
 supersedes_spec_components:
@@ -78,20 +79,28 @@ JSON 版本 1 至少给 `outcome`、`exit_code`、`stdout`、`stderr` 和失败�
 
 实施前在当前工具的原生 TODO 中登记任务 ID。建议工作树 `D:/autostack/.wt/shell-087/auto-shell`、分支 `codex/shell-087-command-result`。
 
-- [ ] T-01 冻结结果接口和测试程序
+- [x] T-01 冻结结果接口和测试程序
   - owner_stage: work。核 Shell/ACE 结果类型，在 Windows 用可执行探针冻结输入语法、错误、字节预算和回收判据。确认 ABI 改面与测试组。AC-01～03。
-- [ ] T-02 接通 CLI 和结果收集
+- [x] T-02 接通 CLI 和结果收集
   - owner_stage: work。需 T-01。用现有策略和直接进程入口实现 CLI 结果并验证 V-01～04 的 CLI 部分。
-- [ ] T-03 接通 AV 脚本结果
+- [x] T-03 接通 AV 脚本结果
   - owner_stage: work。需 T-01/02。经公共宿主适配复用结果，验双端同值、单次执行和失败不重试。AC-01～03。
-- [ ] T-04 冻结并复审
+- [x] T-04 冻结并复审
   - owner_stage: review。核输出和副作用判据，验证 AC-04。
-- [ ] T-05 合入归档
+- [x] T-05 合入归档
   - owner_stage: merge。AC-05，收录命令示例和实施证据。
 
 ## 9. 复审记录
 
 2026-12-04，`stage: new | plan_id: PLAN-087 | plan_revision: 1 | outcome: pass | next: work/T-01`。已核现有捕获入口、结构化设计、D-984-04 与拟议 CLI 的兼容边界。
+
+2026-12-04，`stage: work | plan_id: PLAN-087 | plan_revision: 1 | outcome: pass | worktree: D:/autostack/.wt/shell-087 | commits: auto-lang 9f2e23c5d0, auto-shell 11ebe8a | next: review/T-04`。
+- 冻结 JSON v1 契约与 `MAX_RESULT_BYTES = 1_044_480`（1 MiB 扣除 4 KiB JSON 信封余量），实现 `ash --result-json -c` 与 AV `shell_exec(cmd)`（`auto.shell.exec.v1`）。
+- 实跑验证：`ash --test command_result` 4/4（1.72s，V-01～V-04 全绿，含双端同值、单次执行、策略拒绝、not_found 127、over_budget 与 cancel PID 回收、并发双流、恰满预算与非法 UTF-8）、`ace_script` 27/27（5.36s）、`ace_repl` 6/6（24.55s）；AutoLang `ace-core --lib shell_ops` 5/5、`ace-av-core --lib shell_host` 18/18、`auto-lang-ace-host --lib` 1/1。
+
+2026-12-04，`stage: review | plan_id: PLAN-087 | plan_revision: 1 | reviewed_commits: auto-lang 9f2e23c5d0, auto-shell 11ebe8a | outcome: pass | next: merge/T-05`。独立复审 subagent 逐项核对 `command_result.rs`、`main.rs`、`shell_ops.rs`、`shell_host.rs`、`shell_bridge.rs`、SD-01（`docs/specs/command-result.md`）、SD-02（`docs/specs/script-runtime.md`）与全部测试结果，0 workaround、0 新增告警。
+
+2026-12-04，`stage: merge | plan_id: PLAN-087 | plan_revision: 1 | outcome: pass | merged: auto-lang master, auto-shell main 11ebe8a | next: done`。已合入双仓主线、归档至 `docs/plans/archive/087-structured-command-result.md` 并清理工作树。
 
 ## 10. 待澄清事项
 
