@@ -1,13 +1,13 @@
-# Spec：ash 脚本运行时——引擎选路与 Windows ACE/AV
+# Spec：ash 脚本运行时——引擎选路与 ACE/AV
 
-- 规范 ID：`docs/specs/script-runtime.md`（SD-01，PLAN-084 建立；本仓首个 module Spec）
+- 规范 ID：`docs/specs/script-runtime.md`（SD-01，PLAN-084 建立；本仓首个 module Spec；PLAN-086 扩展至 Linux x64）
 - 实现：`ash/auto-shell/src/script_engine.rs`、`script_engine_av.rs`、`script_session.rs`、`shell.rs`、`host.rs`、`signal.rs`，以及 CLI 的 `ash/ash/src/main.rs`、`frontend/repl.rs`。AI 工作线程的选路见 `ash/auto-shell/src/ash_command_tool.rs`。
 - 设计依据：[设计 041](../../designs/041-ace-script-runtime.md)、[设计 039](../../designs/039-shell-structured-interop.md)
-- 依据：[PLAN-084](../plans/archive/084-ace-av-script-pilot.md) 与 PLAN-085。auto-lang 的 PLAN-1150 提供宿主回调，PLAN-1157 提供状态携带。
+- 依据：[PLAN-084](../plans/archive/084-ace-av-script-pilot.md)、[PLAN-085](../plans/archive/085-ace-av-windows-entrypoints.md) 与 PLAN-086。auto-lang 的 PLAN-1150 提供宿主回调，PLAN-1157 提供状态携带。
 
 ## 1. 范围
 
-覆盖 Windows `ash` CLI 与 Rust `auto_shell::Shell` 的 Auto 脚本和表达式入口。保留现行发布默认与平台范围。旧脚本语义和语言能力差额见 §7。纯 Rust 命令及 Atom 管道仍使用 Shell 自身执行路径。
+覆盖 Windows x64 与 Linux x64 `ash` CLI 及 Rust `auto_shell::Shell` 的 Auto 脚本和表达式入口。保留现行发布默认与平台范围（macOS 待实机验证）。旧脚本语义和语言能力差额见 §7。纯 Rust 命令及 Atom 管道仍使用 Shell 自身执行路径。
 
 ## 2. 引擎选路
 
@@ -129,17 +129,17 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 
 | 契约面 | 状态 | 说明 |
 |---|---|---|
-| 引擎选路 | 已实测（Windows x64） | §2。「标志不进入 `$@`」只经代码路径，未单独实测 |
+| 引擎选路 | 已实测（Windows x64 / Linux x64） | §2。「标志不进入 `$@`」只经代码路径，未单独实测 |
 | 预处理复用 | 已实测 | §3。PLAN-085 的兼容结果覆盖现有示例与插件样例，各项差额按复现与属主记账。 |
 | 错误与退出 | 已实测 | §4 |
 | 观察面 | 已实测 | §5 |
 | 方言 | 子集 | 见下方「`av` 当前的方言」。旧的 `use auto:<module>:*` 在公开 Shell 车道具名拒绝。 |
 | Shell 宿主回调 | 已实测 | §6。六个回调都经 Shell 执行（`export`、`system_status()` 各有用例）；策略拒绝（命令名与路径两级；路径一级逐个检查 Shell 打开的重定向目标，设备名只对 Shell 自己打开的目标不检查；平台打开的路径（pipeline 段、`shell_query`、后台）与单条外部命令里本 Shell 未接管的剩余文本按结构规则整行拒绝，平台打开的行里字面量 `>` 照样拒）与宿主失败结束脚本（`av_path_level_refusal…`、`av_command_that_cannot_run…`、会话 `a_path_level_refusal_ends_a_session_submission`）；命令非零退出是结果；pipeline 的段与后台任务经平台回退、按结果交回（探针，无用例）；回调里 `source` 的嵌套派发被拒、外层继续（探针，无用例） |
 | 结构化值 | 已实测，有边界 | §6。记录可按下标与字段名读；动态值上的限制如上 |
-| 会话 | 已实测（Windows x64），有边界 | §6「会话携带」。跨提交携带文本、`int`、`bool`、`float`、记录、顶层函数与 `type` 声明，后到的 `type`（`fn` 之后、`pub` 修饰的也在内）可用（`v03_…`，十五次提交）；大括号在下一行（含中间隔一行注释）与跨行的声明头也按整段声明携带（`a_declaration_body_on_the_next_line…`）；失败的、`exit` 的、不可携带的、取消的提交不改变会话（`v03_…`、`v04_…`）；没闭合的构造在文本最后一行诊断（`v03_…`）；新进程不继承。边界如 §6 所列 |
-| 取消 | 已实测（Windows x64） | §6「取消」。Ctrl+C（也在 2 秒之后）结束在途的运行：子进程被回收、取消点之后的宿主调用不发生、提示符回来、会话继续可用（`v04_…`）。回调在途时不被打断是 auto-lang PLAN-1157 的实测，本仓按代码路径（用例里 `ping` 立刻退出） |
+| 会话 | 已实测（Windows x64 / Linux x64），有边界 | §6「会话携带」。跨提交携带文本、`int`、`bool`、`float`、记录、顶层函数与 `type` 声明，后到的 `type`（`fn` 之后、`pub` 修饰的也在内）可用（`v03_…`，十五次提交）；大括号在下一行（含中间隔一行注释）与跨行的声明头也按整段声明携带（`a_declaration_body_on_the_next_line…`）；失败的、`exit` 的、不可携带的、取消的提交不改变会话（`v03_…`、`v04_…`）；没闭合的构造在文本最后一行诊断（`v03_…`）；新进程不继承。Linux PTY 上 `source`、提示符、F2、Ctrl+O 共享同一会话（`ace_repl_linux::v01_…`）。边界如 §6 所列 |
+| 取消 | 已实测（Windows x64 / Linux x64） | §6「取消」。Ctrl+C（也在 2 秒之后）结束在途的运行：子进程被回收（Windows 控制台事件；Linux PTY `SIGINT` + `ESRCH` 回收证实，`ace_repl_linux::v02_…`）、取消点之后的宿主调用不发生、提示符回来、会话继续可用（`v04_…`）。回调在途时不被打断是 auto-lang PLAN-1157 的实测，本仓按代码路径 |
 | 预算 | 固定，墙钟除外 | 指令步数上限 100 万（超限得 `resource/InstrSteps`，`av_instruction_budget…`）；每次调用的文本 1 MiB（auto-lang PLAN-1157 的用例；本仓按代码路径）；墙钟是公开请求面唯一可调的预算，ash 给一天（`av_long_host_calls_are_not_capped_at_two_seconds`） |
-| 平台 | Windows x64 | `auto-lang-ace-host` 只在 Windows 编译。其他目标上 `av` 路径具名拒绝，该分支未实测 |
+| 平台 | Windows x64 / Linux x64（macOS 待实机验证） | `auto-lang-ace-host` 的 `shell_bridge`（`auto_lang_ace_host::shell_bridge::run_shell_script`）与 pure/console 车道在 Windows 与 Linux 编译并实测通过；`ace-abi` F0 provider 车道仍为 `#[cfg(windows)]`。其他未支持目标上 `av` 路径返回 `ace.host/lane-unavailable` |
 
 `av` 当前的方言（普通 Auto 源码车道的顶层语句）：
 
@@ -158,4 +158,5 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 
 - `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script`：经真实 `ash` 进程覆盖 §2～§7，每条断言对应一行契约。V-01 是 `v01_pilot_script_runs_on_av_from_stdin_and_file`，V-02 是 `v02_permission_empty_query_and_errors_are_told_apart_without_fallback`。 第一轮复审补的五例：`av_nonzero_exit_is_a_result_and_the_command_runs_once`、`av_command_that_cannot_run_is_still_a_host_failure`、`av_long_host_calls_are_not_capped_at_two_seconds`、`av_diagnostic_at_the_end_of_the_text_names_its_last_line`、`av_export_reaches_the_shell_environment`。 第二轮复审补的一例：`av_failing_builtin_is_a_result`。
 - `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_repl`：`ash` 在自己的隐藏控制台上运行，测试加入该控制台、向 F2 编辑器打字、逐行读回屏幕（`ash/ash/tests/support/console_driver.rs`；三条用例排队跑）。对照 `the_default_engine_runs_an_editor_submission`（默认引擎，0.47s）；V-03 `v03_the_candidate_session_carries_bindings_across_submissions`（9.1s，十五次提交）；V-04 `v04_ctrl_c_cancels_the_run_and_reaps_the_child`（4.8s，Ctrl+C 在 2.5 秒）。判据是屏幕上脚本打印的文本（编辑器会回显脚本，所以等待的文本都是运行时拼出来的）、`ASH_ENGINE_TRACE` 记录、磁盘文件与子进程的存活。
+- `cargo test --manifest-path ash/Cargo.toml -p ash --test ace_repl_linux`（Linux x64，需真实 PTY，支持 `ASH_TEST_BIN` 从源码树外安装目录启动）：`v01_linux_installed_cli_and_pty_share_one_av_session`（文件与 stdin 输出 `42`、`source`/提示符/F2/Ctrl+O 共享会话、AutoVM 零计数）、`v02_linux_pty_cancel_reaps_child_and_readonly_denies`（Ctrl+C 回收子进程 PID 与 `--read-only` 零副作用拒绝）、`v03_linux_autovm_positive_control_observes_all_hooks`（同版二进制显式 `--script-engine autovm` 正对照）。
 - `cargo test --manifest-path ash/Cargo.toml -p auto-shell`：选路类型的单元用例，以及默认引擎下的脚本回归。

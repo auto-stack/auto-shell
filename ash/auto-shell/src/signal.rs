@@ -186,7 +186,7 @@ mod platform {
     /// One-time initialization. Call once at startup.
     pub fn init() {
         unsafe {
-            signal(SIGINT, sigint_handler as usize);
+            signal(SIGINT, sigint_handler as *const () as usize);
         }
     }
 

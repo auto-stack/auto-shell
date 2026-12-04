@@ -56,7 +56,7 @@ dirs = "5.0"
 miette = "7.0"
 unicode-width = "0.2"
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 # PLAN-084 T-03: the interactive tests drive `ash` on a real hidden console
 # (the version crossterm already pulls in; features only).
 windows-sys = { version = "0.59", features = [

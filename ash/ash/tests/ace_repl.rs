@@ -1,3 +1,4 @@
+#![cfg(windows)]
 //! PLAN-084 T-03: the interactive AutoScript session on a real console.
 //!
 //! `ash` runs on its own hidden console; the test joins that console, types

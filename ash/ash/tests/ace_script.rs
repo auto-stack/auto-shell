@@ -984,15 +984,15 @@ fn av_nonzero_exit_is_a_result_and_the_command_runs_once() {
         "av_nonzero_exit_is_a_result_and_the_command_runs_once",
         || {
             let sb = Sandbox::new();
-            let run = ash(
-                &sb,
-                &["--script-engine", "av", "-s"],
-                Some(
-                    "system(\"cmd /c \\\"echo once>>count.txt & exit /b 3\\\"\")\n\
+            #[cfg(windows)]
+            let script = "system(\"cmd /c \\\"echo once>>count.txt & exit /b 3\\\"\")\n\
                  print(\"status-\" + system_status().to_str())\n\
-                 print(\"after-\" + \"call\")\n",
-                ),
-            );
+                 print(\"after-\" + \"call\")\n";
+            #[cfg(unix)]
+            let script = "system(\"sh -c \\\"echo once>>count.txt && exit 3\\\"\")\n\
+                 print(\"status-\" + system_status().to_str())\n\
+                 print(\"after-\" + \"call\")\n";
+            let run = ash(&sb, &["--script-engine", "av", "-s"], Some(script));
             assert_eq!(
                 run.stdout, b"status-3\nafter-call\n",
                 "stderr: {}",
@@ -1122,15 +1122,17 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 vec!["engine=av entry=stdin outcome=run/av.error"]
             );
 
-            // R-39: an external command's redirect target (the shell opens
-            // it) and an external command's stdin redirect (a read).
-            let outside = sb._root.join("outside_zz.txt");
-            fs::write(&outside, "outside\n").expect("the outside file");
-            let cases: [(Vec<&str>, &str); 3] = [
-                (vec!["--read-only"], "cmd /c echo x > ext_out.txt"),
-                (vec!["--sandbox"], "cmd /c echo z > ..\\\\outside_zz2.txt"),
-                (vec!["--sandbox"], "cmd /c findstr x < ..\\\\outside_zz.txt"),
-            ];
+            // R-39 / R-44 / R-48 / R-49 / R-45 / R-53 / R-54: Windows cmd.exe and
+            // Windows DOS device-name policy checks.
+            #[cfg(windows)]
+            {
+                let outside = sb._root.join("outside_zz.txt");
+                fs::write(&outside, "outside\n").expect("the outside file");
+                let cases: [(Vec<&str>, &str); 3] = [
+                    (vec!["--read-only"], "cmd /c echo x > ext_out.txt"),
+                    (vec!["--sandbox"], "cmd /c echo z > ..\\\\outside_zz2.txt"),
+                    (vec!["--sandbox"], "cmd /c findstr x < ..\\\\outside_zz.txt"),
+                ];
             for (flags, command) in cases {
                 let sandboxed = flags.contains(&"--sandbox");
                 let mut args = flags.clone();
@@ -1641,6 +1643,47 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
                 "stdout: {:?}",
                 read.stdout
             );
+            }
+            #[cfg(unix)]
+            {
+                let outside = sb._root.join("outside_zz.txt");
+                fs::write(&outside, "outside\n").expect("the outside file");
+                let cases: [(Vec<&str>, &str); 3] = [
+                    (vec!["--read-only"], "sh -c 'echo x' > ext_out.txt"),
+                    (vec!["--sandbox"], "sh -c 'echo z' > ../outside_zz2.txt"),
+                    (vec!["--sandbox"], "sh -c 'cat' < ../outside_zz.txt"),
+                ];
+                for (flags, command) in cases {
+                    let sandboxed = flags.contains(&"--sandbox");
+                    let mut args = flags.clone();
+                    if sandboxed {
+                        args.push(sb.cwd.to_str().expect("utf-8 cwd"));
+                    }
+                    args.extend(["--script-engine", "av", "-s"]);
+                    let before = sb.trace().len();
+                    let run = ash(
+                        &sb,
+                        &args,
+                        Some(&format!(
+                            "var out = system(\"{command}\")\nprint(\"after-\" + \"ext\")\n"
+                        )),
+                    );
+                    assert!(
+                        run.stdout.is_empty(),
+                        "{command}: nothing after the call runs: {:?}",
+                        run.stdout
+                    );
+                    assert_eq!(run.code, 1, "{command}: stderr: {}", run.stderr);
+                    assert!(
+                        run.stderr.contains("shell.denied"),
+                        "{command}: stderr: {}",
+                        run.stderr
+                    );
+                    assert_eq!(sb.trace().len(), before + 1, "{command}: {:?}", sb.trace());
+                }
+                assert!(!sb.cwd.join("ext_out.txt").exists());
+                assert!(!sb._root.join("outside_zz2.txt").exists());
+            }
         },
     );
 }
@@ -1653,6 +1696,7 @@ fn av_path_level_refusal_is_a_denial_and_ends_the_script() {
 /// check. Each shape is refused under all three restrictions, and two controls
 /// show the legs bite: with no flag the same line writes outside, and a
 /// redirect the shell opens itself inside the root still works.
+#[cfg(windows)]
 #[test]
 fn av_empty_quoted_target_on_a_single_command_is_refused() {
     timed(
@@ -1814,10 +1858,14 @@ fn av_empty_quoted_target_on_a_single_command_is_refused() {
 fn av_long_host_calls_are_not_capped_at_two_seconds() {
     timed("av_long_host_calls_are_not_capped_at_two_seconds", || {
         let sb = Sandbox::new();
+        #[cfg(windows)]
+        let script = "system(\"ping -n 4 127.0.0.1\")\nprint(\"after-\" + \"long\")\n";
+        #[cfg(unix)]
+        let script = "system(\"sleep 3\")\nprint(\"after-\" + \"long\")\n";
         let run = ash(
             &sb,
             &["--script-engine", "av", "-s"],
-            Some("system(\"ping -n 4 127.0.0.1\")\nprint(\"after-\" + \"long\")\n"),
+            Some(script),
         );
         assert!(
             run.stdout.ends_with(b"after-long\n"),
