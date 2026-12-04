@@ -292,6 +292,11 @@ pub struct Shell {
     /// bodies). `None` (default) prints to stdout via `print_command_output`;
     /// a frontend (ash-gui-vue worker) injects a hook to capture it instead.
     output_hook: Option<Box<dyn OutputHook>>,
+    /// PLAN-097: when true, `format_output` snapshots the last structured
+    /// `Atom` into `last_structured_atom` so `AgentSession` can attach typed
+    /// JSON alongside text output without disrupting text pipelines.
+    capture_structured_atom: bool,
+    last_structured_atom: std::sync::Mutex<Option<ash_core::pipeline::Atom>>,
 }
 
 /// PLAN-081 (R3): structured path-scoped denial — keeps the human message
@@ -629,6 +634,8 @@ impl Shell {
             render_hook: None, // Plan 037 M2.1: no structured renderer by default
             pager_hook: None,  // Plan 037 M2.2: no interactive pager by default
             output_hook: None, // Plan 040 M3: no script-output sink by default
+            capture_structured_atom: false,
+            last_structured_atom: std::sync::Mutex::new(None),
         };
 
         // Pre-warm syntect syntax/theme caches in the background so the
@@ -645,6 +652,11 @@ impl Shell {
     pub fn execute(&mut self, input: &str) -> Result<Option<String>> {
         self.last_exit_code = 0; // reset; execute_inner may override
         self.last_denial = None; // Plan 072 M2: per-execute denial trace
+        if self.capture_structured_atom {
+            if let Ok(mut guard) = self.last_structured_atom.lock() {
+                *guard = None;
+            }
+        }
 
         // Cleanup temp files from previous process substitution
         for path in self.temp_files_for_cleanup.drain(..) {
@@ -1539,6 +1551,15 @@ impl Shell {
     /// Structured data (file lists, etc.) gets rendered as a ratatui table
     /// with borders. Everything else falls back to plain text.
     fn format_output(&self, pipeline: AtomPipeline) -> String {
+        if self.capture_structured_atom {
+            if let AtomPipeline::Atom(ref atom) = pipeline {
+                if atom.is_structured() {
+                    if let Ok(mut guard) = self.last_structured_atom.lock() {
+                        *guard = Some(atom.clone());
+                    }
+                }
+            }
+        }
         // Plan 007: agent mode (--json) serializes the terminal pipeline
         // to JSON instead of the human-readable table.
         if self.json_output {
@@ -2075,6 +2096,25 @@ impl Shell {
     /// frontend (as `command-output` events) instead of the worker's stdout.
     pub fn set_output_hook(&mut self, hook: Box<dyn OutputHook>) {
         self.output_hook = Some(hook);
+    }
+
+    /// PLAN-097: enable/disable capturing the final structured `Atom` for
+    /// `AgentSession` Envelope v2 responses.
+    pub fn set_capture_structured_atom(&mut self, enabled: bool) {
+        self.capture_structured_atom = enabled;
+        if !enabled {
+            if let Ok(mut guard) = self.last_structured_atom.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    /// PLAN-097: take and clear the last captured structured `Atom`.
+    pub fn take_last_structured_atom(&self) -> Option<ash_core::pipeline::Atom> {
+        self.last_structured_atom
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 
     /// Plan 040 M3: route command output to the injected `OutputHook` if set,

@@ -139,6 +139,16 @@ fn main() -> Result<()> {
                 // security policy.
                 return auto_shell::ai::ask::run_with_script_engine(&ask_args, policy, script_engine);
             }
+            // PLAN-097: `ash agent <run|check|read-output|describe-tools|describe-policy|serve>`
+            "agent" => {
+                let agent_args = strip_global_agent_flags(&args[i + 1..]);
+                let shell = prepare_shell(script_engine, std::mem::take(&mut policy));
+                let code = auto_shell::agent::run_cli(&agent_args, shell)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
             "--json" | "--result-json" => {
                 // Already handled by the global pre-scan; skip here.
                 i += 1;
@@ -242,6 +252,7 @@ fn main() -> Result<()> {
                 println!("  ash -c <cmd>      Execute a single command");
                 println!("  ash -s            Read script from stdin");
                 println!("  ash -l, --login   Start as login shell");
+                println!("  ash agent <sub>   Agent runtime (run|check|read-output|describe-tools|describe-policy|serve)");
                 println!();
                 println!("  On first start, ash creates ~/.ashrc with example functions.");
                 println!("  Edit it to define your own functions (like .bashrc).");
@@ -371,6 +382,30 @@ fn script_engine_flag(args: &[String]) -> Result<ScriptEngine, String> {
 
 /// PLAN-084: the script's positional args (`$1`, `$@`) — the engine flag is
 /// a CLI option, never a script argument.
+/// Strip global security and `--script-engine` flags from args after `ash agent`
+/// so callers can place them either before or after `agent`.
+fn strip_global_agent_flags(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--allow" | "--deny" | "--audit" | "--sandbox" | "--writable"
+            | "--policy-file" | "--script-engine" => {
+                i += 2;
+            }
+            "--no-exec" | "--no-network" | "--dry-run" | "--read-only" | "--json"
+            | "--result-json" | "--bash-compat" | "--private" => {
+                i += 1;
+            }
+            _ => {
+                out.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 fn without_script_engine_flag(args: &[String]) -> Vec<String> {
     match args.iter().position(|a| a == "--script-engine") {
         None => args.to_vec(),

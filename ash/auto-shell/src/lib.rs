@@ -18,6 +18,7 @@ pub use ash_core as core;
 // frontend/ itself was removed in M2.2 when its terminal-dependent contents
 // moved to the ash-tui crate).
 pub mod abbr;
+pub mod agent;
 pub mod ai;
 
 // Legacy modules (will migrate into ash-core or frontend over time)
