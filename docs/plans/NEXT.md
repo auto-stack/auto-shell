@@ -6,7 +6,7 @@
 
 - 下一个可用编号:**093**
 - 近期在册:
-  - 092 环境覆盖层、通用变量、线程安全环境表与完整作业控制（设计 042 Phase 3B）— [进行中](092-overlays-universal-vars-and-job-control.md)
+  - 092 环境覆盖层、通用变量、线程安全环境表与完整作业控制（设计 042 Phase 3B）— [已归档](archive/092-overlays-universal-vars-and-job-control.md)
   - 091 Nushell 级结构化数据引擎、全懒流式管道与流分离（设计 042 Phase 3A）— [已归档](archive/091-nushell-structured-engine-and-lazy-pipeline.md)
   - 090 SQLite 结构化历史、外部补全协议与管道字段补全（设计 042 Phase 2B）— [已归档](archive/090-sqlite-history-and-smart-completions.md)
   - 089 Fish 级实时交互与现代终端协议（设计 042 Phase 2A）— [已归档](archive/089-fish-interactive-ux-and-terminal-protocols.md)

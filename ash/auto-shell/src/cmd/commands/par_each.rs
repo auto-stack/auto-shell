@@ -3,7 +3,7 @@
 use crate::cmd::commands::each::render_item_template;
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::{Command, PipelineData, ShellContext, Signature};
-use ash_core::cmd::external::execute_external_complete;
+use ash_core::cmd::external::execute_external_complete_with_env;
 use ash_core::pipeline::operators::get_field;
 use ash_core::pipeline::{AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
@@ -72,6 +72,7 @@ impl Command for ParEachCommand {
         };
 
         let cwd = shell.pwd();
+        let proc_env = shell.process_env();
         let is_template = expr.contains('{') && expr.contains('}');
         let field = expr.strip_prefix('.').unwrap_or(expr);
 
@@ -90,7 +91,7 @@ impl Command for ParEachCommand {
                         }
                     };
                     let (stdout, stderr, exit_code) =
-                        match execute_external_complete(&cmd_str, &cwd) {
+                        match execute_external_complete_with_env(&cmd_str, &cwd, &proc_env) {
                             Ok(res) => res,
                             Err(e) => (String::new(), format!("{e}"), 1),
                         };

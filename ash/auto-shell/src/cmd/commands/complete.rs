@@ -2,7 +2,7 @@
 
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::{Command, PipelineData, ShellContext, Signature};
-use ash_core::cmd::external::execute_external_complete;
+use ash_core::cmd::external::execute_external_complete_with_env;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Obj, Value};
 use miette::Result;
@@ -56,7 +56,7 @@ impl Command for CompleteCommand {
                 .collect::<Vec<_>>()
                 .join(" ");
 
-            match execute_external_complete(&cmd_line, &shell.pwd()) {
+            match execute_external_complete_with_env(&cmd_line, &shell.pwd(), &shell.process_env()) {
                 Ok(res) => res,
                 Err(e) => {
                     // Fall back to shell execution for builtins/auto commands

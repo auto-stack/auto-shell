@@ -298,6 +298,10 @@ pub trait ShellContext {
     fn history_session_id(&self) -> Option<i64> {
         None
     }
+    /// PLAN-092: session-scoped child process environment deltas.
+    fn process_env(&self) -> ash_core::cmd::external::ProcessEnv {
+        ash_core::cmd::external::ProcessEnv::default()
+    }
 }
 
 /// Trait that all shell commands must implement

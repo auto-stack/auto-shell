@@ -174,6 +174,10 @@ pub struct Shell {
     previous_dir: Option<PathBuf>,
     registry: CommandRegistry,
     last_exit_code: i32, // $? — exit code of the last command
+    last_pipestatus: Vec<i32>, // $PIPESTATUS — per-stage exit codes of the last pipeline
+    pending_pipe_statuses: Vec<(Option<std::sync::Arc<std::sync::Mutex<Option<std::process::ExitStatus>>>>, i32)>,
+    overlays: ash_core::shell::overlay::OverlayManager,
+    universal_vars: crate::universal_vars::UniversalVars,
     jobs: JobManager,    // Background/suspended job control
     aliases: HashMap<String, String>, // Plan 302 Step 1.4: alias map
     dir_stack: Vec<PathBuf>,           // Plan 302 Step 3.5: directory stack
@@ -423,6 +427,9 @@ impl ShellContext for Shell {
     fn history_session_id(&self) -> Option<i64> {
         self.history_session_id
     }
+    fn process_env(&self) -> ash_core::cmd::external::ProcessEnv {
+        Shell::process_env(self)
+    }
 }
 
 impl Shell {
@@ -561,6 +568,10 @@ impl Shell {
             previous_dir: None,
             registry,
             last_exit_code: 0,
+            last_pipestatus: vec![0],
+            pending_pipe_statuses: Vec::new(),
+            overlays: ash_core::shell::overlay::OverlayManager::new(),
+            universal_vars: crate::universal_vars::UniversalVars::default_store(),
             jobs: JobManager::new(),
             aliases: HashMap::new(),
             dir_stack: Vec::new(),
@@ -635,6 +646,9 @@ impl Shell {
         if result.is_err() && self.last_exit_code == 0 {
             self.last_exit_code = 1;
         }
+        if self.last_pipestatus.is_empty() {
+            self.last_pipestatus = vec![self.last_exit_code];
+        }
         // Fire precmd hook (after command execution, before returning)
         self.fire_hook("precmd", &[&self.last_exit_code.to_string()]);
         result
@@ -678,6 +692,27 @@ impl Shell {
     /// Get the exit code of the last executed command.
     pub fn last_exit_code(&self) -> i32 {
         self.last_exit_code
+    }
+
+    /// Get per-stage exit codes of the last pipeline (`$PIPESTATUS`).
+    pub fn last_pipestatus(&self) -> &[i32] {
+        &self.last_pipestatus
+    }
+
+    /// Override the Universal Variables backing file (used for isolated tests).
+    pub fn set_universal_vars_path(&mut self, path: PathBuf) {
+        self.universal_vars = crate::universal_vars::UniversalVars::open(path);
+    }
+
+    /// Build `ProcessEnv` from session `ShellVars` + exported universal variables.
+    pub fn process_env(&self) -> ash_core::cmd::external::ProcessEnv {
+        let (mut set, remove) = self.vars.env_deltas();
+        for (k, v) in self.universal_vars.exported_entries() {
+            if !remove.iter().any(|r| r == &k) && !set.iter().any(|(sk, _)| sk == &k) {
+                set.push((k, v));
+            }
+        }
+        ash_core::cmd::external::ProcessEnv { set, remove }
     }
 
     /// Plan 029 §7.2: the last executed command line (for AI context). `None`
@@ -956,9 +991,13 @@ impl Shell {
         if !parts.is_empty() {
             match parts[0] {
                 "jobs" => return self.cmd_jobs(),
-                "fg" => return self.cmd_fg(parts.get(1).and_then(|s| s.parse::<u32>().ok())),
-                "bg" => return self.cmd_bg(parts.get(1).and_then(|s| s.parse::<u32>().ok())),
+                "fg" => return self.cmd_fg(parse_job_id_arg(parts.get(1).copied())),
+                "bg" => return self.cmd_bg(parse_job_id_arg(parts.get(1).copied())),
+                "disown" => return self.cmd_disown(parse_job_id_arg(parts.get(1).copied())),
+                "wait" => return self.cmd_wait(parse_job_id_arg(parts.get(1).copied())),
                 "suspend" => return self.cmd_suspend(),
+                "overlay" => return self.cmd_overlay(&parts),
+                "env-conv" => return self.cmd_env_conv(&parts),
                 "alias" => return self.cmd_alias(trimmed),
                 "unalias" => return self.cmd_unalias(&parts),
                 "source" | "." => return self.cmd_source(&parts),
@@ -1266,15 +1305,16 @@ impl Shell {
         // channel installed, single external commands run piped and stream
         // lines to it (frontend live preview); the policy/exit-code/
         // suggestion logic below is shared with the normal path.
+        let proc_env = self.process_env();
         let result = if let Some(tx) = self.live_tail_tx.clone() {
-            external::execute_external_tailed(input, &self.current_dir, &tx)
+            external::execute_external_tailed_with_env(input, &self.current_dir, &tx, &proc_env)
         } else {
             // PLAN-084 T-03: under the `av` candidate's capture a command is
             // not run again through PowerShell or CMD once it ran — a Ctrl+C
             // that ended it cancels the run, and a non-zero exit is its
             // result — so its effects never happen twice. Every other caller
             // keeps the fallback as it was.
-            external::execute_external_if(input, &self.current_dir, false, &|direct| {
+            external::execute_external_if_with_env(input, &self.current_dir, false, &proc_env, &|direct| {
                 !(self.av_capture
                     && (crate::signal::run_cancelled()
                         || crate::shell::reported_exit_code(&direct.to_string()).is_some()))
@@ -1343,6 +1383,7 @@ impl Shell {
 
         let mut cmd = Command::new(cmd_name);
         cmd.args(args).current_dir(&self.current_dir);
+        self.process_env().apply_to(&mut cmd);
 
         // stdin redirect: < file
         if let Some(ref path) = redirect.stdin {
@@ -2006,9 +2047,40 @@ impl Shell {
         &mut self,
         stages: &[ash_core::parser::pipeline::PipeStage],
     ) -> Result<Option<String>> {
-        Ok(self
+        let out = self
             .execute_pipeline_stages_to_atom(stages)?
-            .map(|p| self.format_output(p)))
+            .map(|p| self.format_output(p));
+        self.resolve_pipestatus();
+        Ok(out)
+    }
+
+    fn resolve_pipestatus(&mut self) {
+        if self.pending_pipe_statuses.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_pipe_statuses);
+        let mut codes = Vec::with_capacity(pending.len());
+        for (handle_opt, fallback) in pending {
+            if let Some(handle) = handle_opt {
+                let mut code = None;
+                for _ in 0..40 {
+                    if let Ok(guard) = handle.lock() {
+                        if let Some(status) = guard.as_ref() {
+                            code = Some(status.code().unwrap_or(1));
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                codes.push(code.unwrap_or(fallback));
+            } else {
+                codes.push(fallback);
+            }
+        }
+        if !codes.is_empty() {
+            self.last_exit_code = *codes.last().unwrap_or(&0);
+            self.last_pipestatus = codes;
+        }
     }
 
     /// PLAN-082: the pipeline core of [`execute_pipeline_with_auto`], returning
@@ -2039,6 +2111,9 @@ impl Shell {
         if stages.is_empty() {
             return Ok(None);
         }
+
+        let proc_env = self.process_env();
+        self.pending_pipe_statuses.clear();
 
         // Start with empty AtomPipeline
         let mut input_pipeline: Option<AtomPipeline> = None;
@@ -2113,9 +2188,11 @@ impl Shell {
             // Plan 320: structured-pipeline DSL stage (filter/sort/select/...)?
             if let Some(op) = ash_core::parser::pipe_stages::parse_pipe_stage(cmd) {
                 // Accumulate the DSL op; it runs lazily when the chain flushes.
+                self.pending_pipe_statuses.push((None, 0));
                 pending_dsl_ops.push(op);
                 if is_last {
                     flush_dsl_ops!();
+                    self.resolve_pipestatus();
                     return Ok(input_pipeline);
                 }
                 continue;
@@ -2173,6 +2250,7 @@ impl Shell {
                         }
                         match registered_cmd.run_atom(&parsed_args, input, self) {
                             Ok(output) => {
+                                self.pending_pipe_statuses.push((None, 0));
                                 input_pipeline = Some(match out_stream {
                                     PipeKind::Stderr => AtomPipeline::Empty,
                                     PipeKind::Stdout | PipeKind::StdoutAndStderr => output,
@@ -2183,8 +2261,11 @@ impl Shell {
                                     && !is_last
                                 {
                                     self.last_exit_code = 1;
+                                    self.pending_pipe_statuses.push((None, 1));
                                     input_pipeline = Some(AtomPipeline::text(format!("{e}")));
                                 } else {
+                                    self.pending_pipe_statuses.push((None, 1));
+                                    self.resolve_pipestatus();
                                     return Err(e);
                                 }
                             }
@@ -2193,6 +2274,7 @@ impl Shell {
                     Err(e) => return Err(e),
                 }
                 if is_last {
+                    self.resolve_pipestatus();
                     return Ok(input_pipeline);
                 }
                 continue;
@@ -2220,8 +2302,14 @@ impl Shell {
                     .and_then(|p| p.into_external_stream())
                     .expect("just checked is_external_stream");
                 let raw_stdout = stream.into_raw_stdout();
-                let new_stream =
-                    external::spawn_external_chained(cmd, &self.current_dir, raw_stdout)?;
+                let new_stream = external::spawn_external_chained_with_env(
+                    cmd,
+                    &self.current_dir,
+                    raw_stdout,
+                    &proc_env,
+                )?;
+                self.pending_pipe_statuses
+                    .push((Some(new_stream.exit_status_handle()), 0));
                 input_pipeline = Some(AtomPipeline::ExternalStream(new_stream));
                 if is_last {
                     return Ok(input_pipeline);
@@ -2255,19 +2343,24 @@ impl Shell {
                         PipeKind::Stderr => StreamCapture::Stderr,
                         PipeKind::StdoutAndStderr => StreamCapture::Both,
                     };
-                    let stream = external::spawn_external_stream_with_mode(
+                    let stream = external::spawn_external_stream_with_mode_env(
                         cmd,
                         &self.current_dir,
                         Some(input),
                         capture,
+                        &proc_env,
                     )?;
+                    self.pending_pipe_statuses
+                        .push((Some(stream.exit_status_handle()), 0));
                     Some(AtomPipeline::ExternalStream(stream))
                 }
             } else {
                 // No pipeline input
                 if let Some(output) = builtin::execute_builtin(cmd, &self.current_dir)? {
+                    self.pending_pipe_statuses.push((None, 0));
                     Some(AtomPipeline::text(output))
                 } else if self.has_auto_function(cmd_name) {
+                    self.pending_pipe_statuses.push((None, 0));
                     let output = auto::execute_auto_function(self, cmd_name, args, None)?;
                     output.map(|s| AtomPipeline::text(s))
                 } else {
@@ -2277,12 +2370,15 @@ impl Shell {
                         PipeKind::Stderr => StreamCapture::Stderr,
                         PipeKind::StdoutAndStderr => StreamCapture::Both,
                     };
-                    let stream = external::spawn_external_stream_with_mode(
+                    let stream = external::spawn_external_stream_with_mode_env(
                         cmd,
                         &self.current_dir,
                         None,
                         capture,
+                        &proc_env,
                     )?;
+                    self.pending_pipe_statuses
+                        .push((Some(stream.exit_status_handle()), 0));
                     Some(AtomPipeline::ExternalStream(stream))
                 }
             };
@@ -4064,6 +4160,7 @@ impl Shell {
             .stdin(Stdio::piped())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
+        self.process_env().apply_to(&mut cmd);
 
         let mut child = cmd.spawn().into_diagnostic()?;
 
@@ -4879,8 +4976,11 @@ impl Shell {
 
     /// Render all environment variables as a two-column aligned table.
     fn format_env_table(&self) -> String {
-        // Source of truth is the live process env (set_env keeps it in sync).
-        let mut entries: Vec<(String, String)> = std::env::vars().collect();
+        let mut map = self.vars.effective_env();
+        for (k, v) in self.universal_vars.exported_entries() {
+            map.entry(k).or_insert(v);
+        }
+        let mut entries: Vec<(String, String)> = map.into_iter().collect();
         entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
 
         let name_w = entries.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(4).max(4);
@@ -5232,7 +5332,22 @@ impl Shell {
             "#" => return Some(self.last_command_args.len().to_string()),
             "PWD" => return Some(self.current_dir.to_string_lossy().to_string()),
             "OLDPWD" => return self.previous_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "PIPESTATUS" => {
+                return Some(
+                    self.last_pipestatus
+                        .iter()
+                        .map(|c| c.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
             _ => {}
+        }
+
+        if let Some(rest) = name.strip_prefix("PIPESTATUS[").and_then(|s| s.strip_suffix(']')) {
+            if let Ok(idx) = rest.parse::<usize>() {
+                return self.last_pipestatus.get(idx).map(|c| c.to_string());
+            }
         }
 
         // First check local shell variables
@@ -5240,8 +5355,13 @@ impl Shell {
             return Some(value.clone());
         }
 
-        // Then check environment variables
-        self.vars.get_env(name)
+        // Then check session environment variables
+        if let Some(value) = self.vars.get_env(name) {
+            return Some(value);
+        }
+
+        // Finally check cross-session Universal variables
+        self.universal_vars.get(name)
     }
 
     /// Check if a name is a registered Auto function
@@ -5300,19 +5420,80 @@ impl Shell {
                     miette::bail!("set: missing variable name");
                 }
 
+                // Fish-style universal variable flags: `set -U` / `set -Ux` / `set -xU` / `set --universal`
+                let mut is_universal = false;
+                let mut is_exported = false;
+                let mut idx = 1usize;
+                while idx < parts.len() {
+                    let tok = parts[idx];
+                    if tok == "--universal" || tok == "-U" {
+                        is_universal = true;
+                        idx += 1;
+                    } else if tok == "-Ux" || tok == "-xU" {
+                        is_universal = true;
+                        is_exported = true;
+                        idx += 1;
+                    } else if tok == "-x" || tok == "--export" {
+                        is_exported = true;
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+
+                if is_universal {
+                    if idx >= parts.len() {
+                        let entries = self.universal_vars.list();
+                        if entries.is_empty() {
+                            return Ok(Some("No universal variables set.\n".to_string()));
+                        }
+                        let mut out = String::new();
+                        for (k, entry) in entries {
+                            let scope = if entry.exported { "Ux" } else { "U" };
+                            out.push_str(&format!("-{scope} {k}={}\n", entry.value));
+                        }
+                        return Ok(Some(out));
+                    }
+                    let arg = parts[idx];
+                    let (name, value) = if let Some(eq_pos) = arg.find('=') {
+                        (arg[..eq_pos].to_string(), arg[eq_pos + 1..].to_string())
+                    } else if idx + 1 < parts.len() {
+                        (arg.to_string(), parts[idx + 1..].join(" "))
+                    } else {
+                        (arg.to_string(), String::new())
+                    };
+                    self.universal_vars.set(name, value, is_exported)?;
+                    return Ok(None);
+                }
+
+                if idx >= parts.len() {
+                    miette::bail!("set: missing variable name");
+                }
                 // Parse variable assignment: set name=value or set name value
-                let arg = parts[1];
+                let arg = parts[idx];
                 if let Some(eq_pos) = arg.find('=') {
                     let name = arg[..eq_pos].to_string();
                     let value = arg[eq_pos + 1..].to_string();
-                    self.vars.set_local(name, value);
-                } else if parts.len() >= 3 {
-                    let name = parts[1].to_string();
-                    let value = parts[2..].join(" ");
-                    self.vars.set_local(name, value);
+                    if is_exported {
+                        self.vars.set_env(name, value);
+                    } else {
+                        self.vars.set_local(name, value);
+                    }
+                } else if idx + 1 < parts.len() {
+                    let name = parts[idx].to_string();
+                    let value = parts[idx + 1..].join(" ");
+                    if is_exported {
+                        self.vars.set_env(name, value);
+                    } else {
+                        self.vars.set_local(name, value);
+                    }
                 } else {
-                    let name = parts[1].to_string();
-                    self.vars.set_local(name, String::new());
+                    let name = parts[idx].to_string();
+                    if is_exported {
+                        self.vars.set_env(name, String::new());
+                    } else {
+                        self.vars.set_local(name, String::new());
+                    }
                 }
 
                 Ok(None)
@@ -5345,6 +5526,14 @@ impl Shell {
             "unset" => {
                 if parts.len() < 2 {
                     miette::bail!("unset: missing variable name");
+                }
+
+                if matches!(parts[1], "-U" | "--universal") {
+                    let name = parts
+                        .get(2)
+                        .ok_or_else(|| miette::miette!("unset -U: missing variable name"))?;
+                    self.universal_vars.unset(name)?;
+                    return Ok(None);
                 }
 
                 let name = parts[1];
@@ -5501,7 +5690,8 @@ impl Shell {
         // those targets like the other dispatch paths'.
         self.check_redirect_targets(&expanded)?;
 
-        let child = external::spawn_external_background(&expanded, &self.current_dir)?;
+        let proc_env = self.process_env();
+        let child = external::spawn_external_background_with_env(&expanded, &self.current_dir, &proc_env)?;
         let id = self.jobs.add(expanded, child);
         eprintln!("[{}]  Running in background", id);
         Ok(None)
@@ -5579,6 +5769,148 @@ impl Shell {
     fn cmd_suspend(&mut self) -> Result<Option<String>> {
         Ok(Some("Use Ctrl+Z to suspend a running foreground command.".to_string()))
     }
+
+    /// `disown [N|%N]` builtin — detach job from shell & Windows Job Object.
+    fn cmd_disown(&mut self, job_id: Option<u32>) -> Result<Option<String>> {
+        let id = job_id
+            .or_else(|| self.jobs.last_job_id())
+            .ok_or_else(|| miette::miette!("disown: no current job"))?;
+        let cmd = self.jobs.disown(id)?;
+        Ok(Some(format!("[{}]  Disowned  {}", id, cmd)))
+    }
+
+    /// `wait [N|%N]` builtin — wait for a specific job or all background jobs.
+    fn cmd_wait(&mut self, job_id: Option<u32>) -> Result<Option<String>> {
+        let code = self.jobs.wait_job(job_id)?;
+        self.last_exit_code = code;
+        Ok(None)
+    }
+
+    /// `overlay use|hide|list` builtin — reversible environment overlays.
+    fn cmd_overlay(&mut self, parts: &[&str]) -> Result<Option<String>> {
+        use ash_core::shell::overlay::OverlayManager;
+        let sub = parts.get(1).copied().unwrap_or("list");
+        match sub {
+            "use" => {
+                let target = parts
+                    .get(2)
+                    .copied()
+                    .ok_or_else(|| miette::miette!("overlay use: missing file path or --inline"))?;
+                if target == "--inline" {
+                    let name = parts
+                        .get(3)
+                        .copied()
+                        .ok_or_else(|| miette::miette!("overlay use --inline: missing <name>"))?
+                        .to_string();
+                    let body = parts[4..].join("\n");
+                    let spec = OverlayManager::parse_overlay_text(&body);
+                    self.overlays
+                        .use_overlay(name, spec, &mut self.vars, &mut self.aliases)?;
+                    return Ok(None);
+                }
+                let mut custom_name: Option<String> = None;
+                let mut i = 3;
+                while i < parts.len() {
+                    if parts[i] == "--as" {
+                        if let Some(n) = parts.get(i + 1) {
+                            custom_name = Some((*n).to_string());
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                let path = self.resolve_path(target, false)?;
+                let content = std::fs::read_to_string(&path)
+                    .map_err(|e| miette::miette!("overlay use: {}: {}", target, e))?;
+                let spec = OverlayManager::parse_overlay_text(&content);
+                let name = custom_name.unwrap_or_else(|| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(target)
+                        .to_string()
+                });
+                self.overlays
+                    .use_overlay(name, spec, &mut self.vars, &mut self.aliases)?;
+                Ok(None)
+            }
+            "hide" => {
+                let name = parts.get(2).copied();
+                let hidden =
+                    self.overlays
+                        .hide_overlay(name, &mut self.vars, &mut self.aliases)?;
+                Ok(Some(format!("overlay '{}' hidden", hidden)))
+            }
+            "list" => {
+                let list = self.overlays.list();
+                if list.is_empty() {
+                    return Ok(Some("No active overlays.\n".to_string()));
+                }
+                let mut out = String::from("NAME      ACTIVE  ENV  ALIASES\n");
+                for info in list {
+                    out.push_str(&format!(
+                        "{:<8}  {:<6}  {:<3}  {}\n",
+                        info.name, info.active, info.env_count, info.alias_count
+                    ));
+                }
+                Ok(Some(out))
+            }
+            other => miette::bail!("overlay: unknown subcommand `{other}` (use|hide|list)"),
+        }
+    }
+
+    /// `env-conv list|add|remove|get` builtin — manage `ENV_CONVERSIONS`.
+    fn cmd_env_conv(&mut self, parts: &[&str]) -> Result<Option<String>> {
+        let sub = parts.get(1).copied().unwrap_or("list");
+        match sub {
+            "list" => {
+                let items = self.vars.list_env_conversions();
+                let mut out = String::from("KEY       SEP\n");
+                for (k, sep) in items {
+                    out.push_str(&format!("{:<8}  {:?}\n", k, sep));
+                }
+                Ok(Some(out))
+            }
+            "add" => {
+                let key = parts
+                    .get(2)
+                    .ok_or_else(|| miette::miette!("env-conv add: missing <KEY>"))?;
+                let sep = parts
+                    .get(3)
+                    .ok_or_else(|| miette::miette!("env-conv add: missing <SEP>"))?;
+                self.vars
+                    .set_env_conversion((*key).to_string(), (*sep).to_string());
+                Ok(None)
+            }
+            "remove" => {
+                let key = parts
+                    .get(2)
+                    .ok_or_else(|| miette::miette!("env-conv remove: missing <KEY>"))?;
+                self.vars.remove_env_conversion(key);
+                Ok(None)
+            }
+            "get" => {
+                let key = parts
+                    .get(2)
+                    .ok_or_else(|| miette::miette!("env-conv get: missing <KEY>"))?;
+                let val = self.vars.get_env_structured(key);
+                Ok(Some(val.to_string()))
+            }
+            other => miette::bail!("env-conv: unknown subcommand `{other}`"),
+        }
+    }
+
+    pub fn vars(&self) -> &ShellVars {
+        &self.vars
+    }
+
+    pub fn vars_mut(&mut self) -> &mut ShellVars {
+        &mut self.vars
+    }
+}
+
+fn parse_job_id_arg(arg: Option<&str>) -> Option<u32> {
+    arg.and_then(|s| s.strip_prefix('%').unwrap_or(s).parse::<u32>().ok())
 }
 
 /// Extract the exit code from an external command error message.
@@ -5677,7 +6009,7 @@ fn suggest_command(shell: &Shell, name: &str) -> Option<String> {
 
     // PATH executables (scan dirs for entries with same first char, bounded).
     if let Some(first_char) = name.chars().next() {
-        if let Ok(path_var) = std::env::var("PATH") {
+        if let Some(path_var) = shell.vars.get_env("PATH") {
             let sep = if cfg!(windows) { ';' } else { ':' };
             for dir in path_var.split(sep).take(10) {
                 // Only collect owned strings for PATH matches (lifetime).
