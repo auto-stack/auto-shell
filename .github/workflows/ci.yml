@@ -88,7 +88,7 @@ jobs:
         if: runner.os != 'Windows'
         env:
           ASH_PARITY_STRICT: "1"
-        run: cargo test --manifest-path ash/Cargo.toml -p auto-shell --test parity
+        run: cargo test --manifest-path ash/Cargo.toml -p ash --test parity
 
       # Plan 030 M0: verify feature isolation (pure engine builds without reedline)
       - name: Build auto-shell (no-default-features, pure engine)
