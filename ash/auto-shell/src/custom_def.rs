@@ -52,7 +52,8 @@ impl CustomDef {
         out
     }
 
-    /// Bind positional args (falling back to defaults) and expand `$param` / `${param}` in body.
+    /// Bind positional args (falling back to defaults) and expand `$param` / `${param}`
+    /// in a single pass with identifier-boundary checks (no cross-param re-expansion).
     pub fn expand_body(&self, args: &[String]) -> Result<String> {
         let mut map: HashMap<String, String> = HashMap::new();
         for (idx, param) in self.params.iter().enumerate() {
@@ -74,15 +75,43 @@ impl CustomDef {
             }
         }
 
-        let mut expanded = self.body.clone();
-        // Sort longest names first so `$min_size` is replaced before `$min`.
-        let mut pairs: Vec<(&String, &String)> = map.iter().collect();
-        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        for (k, v) in pairs {
-            expanded = expanded.replace(&format!("${{{k}}}"), v);
-            expanded = expanded.replace(&format!("${k}"), v);
+        let mut out = String::with_capacity(self.body.len());
+        let bytes = self.body.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    if let Some(rel_end) = self.body[i + 2..].find('}') {
+                        let name = &self.body[i + 2..i + 2 + rel_end];
+                        if let Some(val) = map.get(name) {
+                            out.push_str(val);
+                            i = i + 2 + rel_end + 1;
+                            continue;
+                        }
+                    }
+                } else {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                    {
+                        end += 1;
+                    }
+                    if end > start {
+                        let name = &self.body[start..end];
+                        if let Some(val) = map.get(name) {
+                            out.push_str(val);
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = self.body[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
-        Ok(expanded)
+        Ok(out)
     }
 }
 
@@ -161,16 +190,15 @@ fn parse_param_list(raw: &str) -> Vec<DefParam> {
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let items: Vec<&str> = if trimmed.contains(',') {
-        trimmed.split(',').collect()
+    let item_strings: Vec<String> = if trimmed.contains(',') {
+        trimmed.split(',').map(str::to_string).collect()
     } else if trimmed.contains(':') || trimmed.contains('=') {
-        // Single typed/defaulted parameter without comma, or split carefully:
         split_param_tokens(trimmed)
     } else {
-        trimmed.split_whitespace().collect()
+        trimmed.split_whitespace().map(str::to_string).collect()
     };
 
-    items
+    item_strings
         .into_iter()
         .filter_map(|item| {
             let s = item.trim();
@@ -198,14 +226,30 @@ fn parse_param_list(raw: &str) -> Vec<DefParam> {
         .collect()
 }
 
-fn split_param_tokens(s: &str) -> Vec<&str> {
-    // If there are no commas, keep `a: type = default` together as one param if only one `:`,
-    // otherwise split on whitespace around non-operator boundaries.
-    if s.matches(':').count() <= 1 && s.matches('=').count() <= 1 {
-        vec![s]
-    } else {
-        s.split(',').collect()
+fn split_param_tokens(s: &str) -> Vec<String> {
+    // Group space-separated typed/defaulted params like `a: int b: str = hi c`
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    let mut groups: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut cur = tokens[i].to_string();
+        i += 1;
+        if cur.ends_with(':') && i < tokens.len() {
+            cur.push(' ');
+            cur.push_str(tokens[i]);
+            i += 1;
+        }
+        if i < tokens.len() && tokens[i] == "=" {
+            cur.push_str(" = ");
+            i += 1;
+            if i < tokens.len() {
+                cur.push_str(tokens[i]);
+                i += 1;
+            }
+        }
+        groups.push(cur);
     }
+    groups
 }
 
 #[cfg(test)]

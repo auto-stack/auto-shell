@@ -146,8 +146,11 @@ fn run_date_subcommand(
                 .ok_or_else(|| miette::miette!("date format: format string is required"))?;
             let dt_str = input_to_datetime_str(input, rest.get(1))?;
             let dt = parse_datetime_str(&dt_str)?;
+            let mut formatted = String::new();
+            std::fmt::write(&mut formatted, format_args!("{}", dt.format(fmt)))
+                .map_err(|_| miette::miette!("date format: invalid format string '{}'", fmt))?;
             Ok(AtomPipeline::atom(
-                Value::str(&dt.format(fmt).to_string()),
+                Value::str(&formatted),
                 AtomType::Text,
             ))
         }
@@ -200,9 +203,19 @@ fn run_date_subcommand(
                 _ => {
                     let sign = if tz.starts_with('-') { -1 } else { 1 };
                     let digits = tz.trim_start_matches(['+', '-']).replace(':', "");
-                    if digits.len() == 4 {
-                        let h: i32 = digits[0..2].parse().unwrap_or(0);
-                        let m: i32 = digits[2..4].parse().unwrap_or(0);
+                    if digits.is_ascii()
+                        && digits.len() == 4
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        let h: i32 = digits[0..2].parse().map_err(|_| {
+                            miette::miette!("date to-timezone: invalid offset '{tz}'")
+                        })?;
+                        let m: i32 = digits[2..4].parse().map_err(|_| {
+                            miette::miette!("date to-timezone: invalid offset '{tz}'")
+                        })?;
+                        if h >= 24 || m >= 60 {
+                            miette::bail!("date to-timezone: offset out of range '{tz}'");
+                        }
                         let off = FixedOffset::east_opt(sign * (h * 3600 + m * 60))
                             .ok_or_else(|| miette::miette!("date to-timezone: invalid offset '{tz}'"))?;
                         dt.with_timezone(&off)

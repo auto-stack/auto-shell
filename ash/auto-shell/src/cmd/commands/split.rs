@@ -21,7 +21,6 @@ impl Command for SplitCommand {
             .flag_with_short("lines", 'l', "Lines per chunk (default: 1000)")
             .flag_with_short("number", 'n', "Split into N chunks")
             .flag_with_short("collapse-empty", 'c', "Collapse consecutive separators")
-            .passthrough_flags()
     }
 
     fn run(
@@ -35,7 +34,10 @@ impl Command for SplitCommand {
             let atom_out = self.run_atom(args, atom_in, shell)?;
             return Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out));
         }
-        let text = if let Some(path) = args.first() {
+        let file_arg = args.positionals.iter().find(|p| {
+            !((args.has_flag("lines") || args.has_flag("number")) && p.parse::<usize>().is_ok())
+        });
+        let text = if let Some(path) = file_arg {
             std::fs::read_to_string(Path::new(path)).into_diagnostic()?
         } else {
             get_text(input)?
@@ -74,7 +76,9 @@ impl Command for SplitCommand {
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
         match args.first() {
-            Some("column") => run_split_column(&args.positionals[1..], input),
+            Some("column") => {
+                run_split_column(&args.positionals[1..], args.has_flag("collapse-empty"), input)
+            }
             Some("row") => run_split_row(&args.positionals[1..], input),
             _ => {
                 let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
@@ -127,8 +131,12 @@ fn run_split_row(rest: &[String], input: AtomPipeline) -> Result<AtomPipeline> {
     ))
 }
 
-fn run_split_column(rest: &[String], input: AtomPipeline) -> Result<AtomPipeline> {
-    let mut collapse_empty = false;
+fn run_split_column(
+    rest: &[String],
+    collapse_flag: bool,
+    input: AtomPipeline,
+) -> Result<AtomPipeline> {
+    let mut collapse_empty = collapse_flag;
     let mut pos = Vec::new();
     for a in rest {
         if a == "--collapse-empty" || a == "-c" {

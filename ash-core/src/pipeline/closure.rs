@@ -47,7 +47,9 @@ pub fn is_truthy(v: &Value) -> bool {
         Value::Int(n) => *n != 0,
         Value::I64(n) => *n != 0,
         Value::Uint(n) => *n != 0,
-        Value::Float(f) => *f != 0.0 && !f.is_nan(),
+        Value::USize(n) => *n != 0,
+        Value::Byte(b) => *b != 0,
+        Value::Float(f) | Value::Double(f) => *f != 0.0 && !f.is_nan(),
         Value::Str(s) => !s.is_empty(),
         Value::Array(a) => !a.is_empty(),
         Value::Obj(o) => !o.is_empty(),
@@ -126,18 +128,17 @@ fn tokenize(input: &str) -> Result<Vec<Tok>> {
             i += 1;
             continue;
         }
-        // Two-char operators
+        // Two-char operators (match raw bytes so multi-byte UTF-8 never panics)
         if i + 1 < bytes.len() {
-            let two = &input[i..i + 2];
-            let matched = match two {
-                "==" => Some(Tok::EqEq),
-                "!=" => Some(Tok::NotEq),
-                "<=" => Some(Tok::Le),
-                ">=" => Some(Tok::Ge),
-                "=~" => Some(Tok::RegexMatch),
-                "!~" => Some(Tok::RegexNotMatch),
-                "&&" => Some(Tok::AndAnd),
-                "||" => Some(Tok::OrOr),
+            let matched = match &bytes[i..i + 2] {
+                b"==" => Some(Tok::EqEq),
+                b"!=" => Some(Tok::NotEq),
+                b"<=" => Some(Tok::Le),
+                b">=" => Some(Tok::Ge),
+                b"=~" => Some(Tok::RegexMatch),
+                b"!~" => Some(Tok::RegexNotMatch),
+                b"&&" => Some(Tok::AndAnd),
+                b"||" => Some(Tok::OrOr),
                 _ => None,
             };
             if let Some(t) = matched {
@@ -215,10 +216,12 @@ fn tokenize(input: &str) -> Result<Vec<Tok>> {
                 let quote = b;
                 i += 1;
                 let mut s = String::new();
+                let mut closed = false;
                 while i < bytes.len() {
                     let ch = input[i..].chars().next().unwrap();
                     if ch as u32 == quote as u32 {
                         i += 1;
+                        closed = true;
                         break;
                     }
                     if ch == '\\' && i + 1 < bytes.len() {
@@ -239,6 +242,9 @@ fn tokenize(input: &str) -> Result<Vec<Tok>> {
                         i += ch.len_utf8();
                     }
                 }
+                if !closed {
+                    miette::bail!("closure: unterminated string literal");
+                }
                 toks.push(Tok::Str(s));
             }
             b'.' => {
@@ -257,15 +263,33 @@ fn tokenize(input: &str) -> Result<Vec<Tok>> {
             }
             b'$' => {
                 i += 1;
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                if i < bytes.len() && bytes[i] == b'{' {
                     i += 1;
+                    let start = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let name = &input[start..i];
+                    if name.is_empty() || i >= bytes.len() || bytes[i] != b'}' {
+                        miette::bail!("closure: invalid '${{...}}' variable syntax");
+                    }
+                    i += 1;
+                    toks.push(Tok::Var(name.to_string()));
+                } else {
+                    let start = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                    {
+                        i += 1;
+                    }
+                    let name = &input[start..i];
+                    if name.is_empty() {
+                        miette::bail!("closure: unexpected '$'");
+                    }
+                    toks.push(Tok::Var(name.to_string()));
                 }
-                let name = &input[start..i];
-                if name.is_empty() {
-                    miette::bail!("closure: unexpected '$'");
-                }
-                toks.push(Tok::Var(name.to_string()));
             }
             c if c.is_ascii_digit() => {
                 let start = i;
@@ -334,6 +358,7 @@ struct Parser<'a> {
     pos: usize,
     bindings: &'a HashMap<String, Value>,
     implicit_it: Option<&'a Value>,
+    eval: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -359,79 +384,58 @@ impl<'a> Parser<'a> {
     fn parse_if(&mut self) -> Result<Value> {
         self.next(); // consume `if`
         let cond = self.parse_or()?;
-        let cond_true = is_truthy(&cond);
+        let prev_eval = self.eval;
+        let cond_true = prev_eval && is_truthy(&cond);
 
         let then_val = if matches!(self.peek(), Some(Tok::LBrace)) {
             self.next();
-            let v = if cond_true {
-                self.parse_expr()?
-            } else {
-                self.skip_until_rbrace()?;
-                Value::Nil
-            };
+            self.eval = cond_true;
+            let v = self.parse_expr();
+            self.eval = prev_eval;
+            let v = v?;
             if !matches!(self.next(), Some(Tok::RBrace)) {
                 miette::bail!("closure: expected '}}' after if branch");
             }
             v
         } else if matches!(self.peek(), Some(Tok::Ident(s)) if s == "then") {
             self.next();
-            self.parse_or()?
+            self.eval = cond_true;
+            let v = self.parse_or();
+            self.eval = prev_eval;
+            v?
         } else {
             miette::bail!("closure: expected '{{' or 'then' after if condition");
         };
 
         if matches!(self.peek(), Some(Tok::Ident(s)) if s == "else") {
             self.next();
-            let else_val = if matches!(self.peek(), Some(Tok::LBrace)) {
+            let take_else = prev_eval && !cond_true;
+            self.eval = take_else;
+            let else_res = if matches!(self.peek(), Some(Tok::LBrace)) {
                 self.next();
-                let v = if !cond_true {
-                    self.parse_expr()?
-                } else {
-                    self.skip_until_rbrace()?;
-                    Value::Nil
-                };
-                if !matches!(self.next(), Some(Tok::RBrace)) {
+                let v = self.parse_expr();
+                if v.is_ok() && !matches!(self.next(), Some(Tok::RBrace)) {
+                    self.eval = prev_eval;
                     miette::bail!("closure: expected '}}' after else branch");
                 }
                 v
             } else if matches!(self.peek(), Some(Tok::Ident(s)) if s == "if") {
-                if !cond_true {
-                    self.parse_if()?
-                } else {
-                    // Consume remaining tokens only if not taken? Parse safely.
-                    let _ = self.parse_if()?;
-                    Value::Nil
-                }
+                self.parse_if()
             } else {
-                self.parse_or()?
+                self.parse_or()
             };
-            Ok(if cond_true { then_val } else { else_val })
+            self.eval = prev_eval;
+            let else_val = else_res?;
+            Ok(if cond_true {
+                then_val
+            } else if take_else {
+                else_val
+            } else {
+                Value::Nil
+            })
         } else {
             Ok(if cond_true { then_val } else { Value::Nil })
         }
-    }
-
-    fn skip_until_rbrace(&mut self) -> Result<()> {
-        let mut depth = 1i32;
-        while let Some(t) = self.peek() {
-            match t {
-                Tok::LBrace => {
-                    depth += 1;
-                    self.next();
-                }
-                Tok::RBrace => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                    self.next();
-                }
-                _ => {
-                    self.next();
-                }
-            }
-        }
-        miette::bail!("closure: unclosed '{{'")
     }
 
     fn parse_or(&mut self) -> Result<Value> {
@@ -440,13 +444,20 @@ impl<'a> Parser<'a> {
             || matches!(self.peek(), Some(Tok::Ident(s)) if s == "or")
         {
             self.next();
-            if is_truthy(&left) {
-                // Short-circuit: still parse RHS to advance tokens cleanly.
-                let _ = self.parse_and()?;
+            let prev_eval = self.eval;
+            if prev_eval && is_truthy(&left) {
+                self.eval = false;
+                let r = self.parse_and();
+                self.eval = prev_eval;
+                r?;
                 left = Value::Bool(true);
             } else {
                 let right = self.parse_and()?;
-                left = Value::Bool(is_truthy(&right));
+                left = if prev_eval {
+                    Value::Bool(is_truthy(&right))
+                } else {
+                    Value::Nil
+                };
             }
         }
         Ok(left)
@@ -458,12 +469,20 @@ impl<'a> Parser<'a> {
             || matches!(self.peek(), Some(Tok::Ident(s)) if s == "and")
         {
             self.next();
-            if !is_truthy(&left) {
-                let _ = self.parse_cmp()?;
+            let prev_eval = self.eval;
+            if prev_eval && !is_truthy(&left) {
+                self.eval = false;
+                let r = self.parse_cmp();
+                self.eval = prev_eval;
+                r?;
                 left = Value::Bool(false);
             } else {
                 let right = self.parse_cmp()?;
-                left = Value::Bool(is_truthy(&right));
+                left = if prev_eval {
+                    Value::Bool(is_truthy(&right))
+                } else {
+                    Value::Nil
+                };
             }
         }
         Ok(left)
@@ -487,6 +506,9 @@ impl<'a> Parser<'a> {
         if let Some(op) = op {
             self.next();
             let right = self.parse_add()?;
+            if !self.eval {
+                return Ok(Value::Nil);
+            }
             Ok(Value::Bool(compare(&left, op, &right)))
         } else {
             Ok(left)
@@ -500,12 +522,12 @@ impl<'a> Parser<'a> {
                 Some(Tok::Plus) => {
                     self.next();
                     let right = self.parse_mul()?;
-                    left = add_values(left, right)?;
+                    left = if self.eval { add_values(left, right)? } else { Value::Nil };
                 }
                 Some(Tok::Minus) => {
                     self.next();
                     let right = self.parse_mul()?;
-                    left = sub_values(left, right)?;
+                    left = if self.eval { sub_values(left, right)? } else { Value::Nil };
                 }
                 _ => break,
             }
@@ -520,17 +542,17 @@ impl<'a> Parser<'a> {
                 Some(Tok::Star) => {
                     self.next();
                     let right = self.parse_unary()?;
-                    left = mul_values(left, right)?;
+                    left = if self.eval { mul_values(left, right)? } else { Value::Nil };
                 }
                 Some(Tok::Slash) => {
                     self.next();
                     let right = self.parse_unary()?;
-                    left = div_values(left, right)?;
+                    left = if self.eval { div_values(left, right)? } else { Value::Nil };
                 }
                 Some(Tok::Percent) => {
                     self.next();
                     let right = self.parse_unary()?;
-                    left = rem_values(left, right)?;
+                    left = if self.eval { rem_values(left, right)? } else { Value::Nil };
                 }
                 _ => break,
             }
@@ -543,20 +565,23 @@ impl<'a> Parser<'a> {
             Some(Tok::Bang) => {
                 self.next();
                 let v = self.parse_unary()?;
-                Ok(Value::Bool(!is_truthy(&v)))
+                Ok(if self.eval { Value::Bool(!is_truthy(&v)) } else { Value::Nil })
             }
             Some(Tok::Ident(s)) if s == "not" => {
                 self.next();
                 let v = self.parse_unary()?;
-                Ok(Value::Bool(!is_truthy(&v)))
+                Ok(if self.eval { Value::Bool(!is_truthy(&v)) } else { Value::Nil })
             }
             Some(Tok::Minus) => {
                 self.next();
                 let v = self.parse_unary()?;
+                if !self.eval {
+                    return Ok(Value::Nil);
+                }
                 match v {
                     Value::Int(n) => Ok(Value::I64(-(n as i64))),
-                    Value::I64(n) => Ok(Value::I64(-n)),
-                    Value::Float(f) => Ok(Value::Float(-f)),
+                    Value::I64(n) => Ok(Value::I64(n.saturating_neg())),
+                    Value::Float(f) | Value::Double(f) => Ok(Value::Float(-f)),
                     other => miette::bail!("closure: cannot negate {:?}", other),
                 }
             }
@@ -661,6 +686,9 @@ impl<'a> Parser<'a> {
                     if !matches!(self.next(), Some(Tok::RParen)) {
                         miette::bail!("closure: expected ')' after function call '{}'", ident);
                     }
+                    if !self.eval {
+                        return Ok(Value::Nil);
+                    }
                     return eval_builtin_fn(&ident, &args);
                 }
                 match ident.as_str() {
@@ -694,6 +722,7 @@ pub fn eval_expr(
         pos: 0,
         bindings,
         implicit_it,
+        eval: true,
     };
     let val = parser.parse_expr()?;
     if let Some(extra) = parser.peek() {
@@ -729,7 +758,9 @@ fn as_num(v: &Value) -> Option<(bool, i64, f64)> {
         Value::Int(n) => Some((false, *n as i64, *n as f64)),
         Value::I64(n) => Some((false, *n, *n as f64)),
         Value::Uint(n) => Some((false, *n as i64, *n as f64)),
-        Value::Float(f) => Some((true, *f as i64, *f)),
+        Value::USize(n) => Some((false, *n as i64, *n as f64)),
+        Value::Byte(n) => Some((false, *n as i64, *n as f64)),
+        Value::Float(f) | Value::Double(f) => Some((true, *f as i64, *f)),
         _ => None,
     }
 }
@@ -793,7 +824,9 @@ fn div_values(l: Value, r: Value) -> Result<Value> {
             if fl || fr {
                 Ok(Value::Float(f_l / f_r))
             } else {
-                Ok(Value::I64(il / ir))
+                il.checked_div(ir)
+                    .map(Value::I64)
+                    .ok_or_else(|| miette::miette!("closure: integer division overflow"))
             }
         }
         _ => miette::bail!("closure: cannot divide {:?} and {:?}", l, r),
@@ -806,7 +839,9 @@ fn rem_values(l: Value, r: Value) -> Result<Value> {
             if ir == 0 {
                 miette::bail!("closure: modulo by zero");
             }
-            Ok(Value::I64(il % ir))
+            il.checked_rem(ir)
+                .map(Value::I64)
+                .ok_or_else(|| miette::miette!("closure: integer remainder overflow"))
         }
         (Some((_, _, f_l)), Some((_, _, f_r))) => {
             if f_r == 0.0 {
@@ -906,7 +941,9 @@ fn eval_builtin_fn(name: &str, args: &[Value]) -> Result<Value> {
                 Value::Int(n) => Ok(Value::I64(*n as i64)),
                 Value::I64(n) => Ok(Value::I64(*n)),
                 Value::Uint(n) => Ok(Value::I64(*n as i64)),
-                Value::Float(f) => Ok(Value::I64(*f as i64)),
+                Value::USize(n) => Ok(Value::I64(*n as i64)),
+                Value::Byte(b) => Ok(Value::I64(*b as i64)),
+                Value::Float(f) | Value::Double(f) => Ok(Value::I64(*f as i64)),
                 Value::Bool(b) => Ok(Value::I64(if *b { 1 } else { 0 })),
                 Value::Str(s) => s
                     .trim()
@@ -922,7 +959,9 @@ fn eval_builtin_fn(name: &str, args: &[Value]) -> Result<Value> {
                 Value::Int(n) => Ok(Value::Float(*n as f64)),
                 Value::I64(n) => Ok(Value::Float(*n as f64)),
                 Value::Uint(n) => Ok(Value::Float(*n as f64)),
-                Value::Float(f) => Ok(Value::Float(*f)),
+                Value::USize(n) => Ok(Value::Float(*n as f64)),
+                Value::Byte(b) => Ok(Value::Float(*b as f64)),
+                Value::Float(f) | Value::Double(f) => Ok(Value::Float(*f)),
                 Value::Str(s) => s
                     .trim()
                     .parse::<f64>()
@@ -938,15 +977,15 @@ fn eval_builtin_fn(name: &str, args: &[Value]) -> Result<Value> {
             let v = args.first().ok_or_else(|| miette::miette!("abs() expects 1 arg"))?;
             match v {
                 Value::Int(n) => Ok(Value::I64((*n as i64).abs())),
-                Value::I64(n) => Ok(Value::I64(n.abs())),
-                Value::Float(f) => Ok(Value::Float(f.abs())),
+                Value::I64(n) => Ok(Value::I64(n.saturating_abs())),
+                Value::Float(f) | Value::Double(f) => Ok(Value::Float(f.abs())),
                 _ => miette::bail!("abs() expects number"),
             }
         }
         "round" => {
             let v = args.first().ok_or_else(|| miette::miette!("round() expects 1 arg"))?;
             match v {
-                Value::Float(f) => Ok(Value::I64(f.round() as i64)),
+                Value::Float(f) | Value::Double(f) => Ok(Value::I64(f.round() as i64)),
                 Value::Int(n) => Ok(Value::I64(*n as i64)),
                 Value::I64(n) => Ok(Value::I64(*n)),
                 _ => miette::bail!("round() expects number"),

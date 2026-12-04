@@ -971,7 +971,7 @@ impl Shell {
         if crate::cmd::builtin::is_legacy_builtin(cmd_name) {
             return false;
         }
-        if self.has_auto_function(cmd_name) {
+        if self.has_auto_function(cmd_name) || self.custom_defs.contains_key(cmd_name) {
             return false;
         }
         true
@@ -2803,22 +2803,70 @@ impl Shell {
         let mut var_name = String::new();
         let mut closure_stack: Vec<Vec<String>> = Vec::new();
         let mut brace_depth_non_closure: usize = 0;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut esc = false;
 
-        let flush_var = |name: &str, stack: &[Vec<String>], out: &mut String| {
+        let flush_var = |name: &str, braced: bool, stack: &[Vec<String>], out: &mut String| {
             let is_closure_param = !stack.is_empty()
                 && (matches!(name, "it" | "acc")
                     || stack.iter().any(|ps| ps.iter().any(|p| p == name)));
             if is_closure_param {
                 out.push('$');
-                out.push_str(name);
+                if braced {
+                    out.push('{');
+                    out.push_str(name);
+                    out.push('}');
+                } else {
+                    out.push_str(name);
+                }
             } else if let Some(value) = self.get_variable(name) {
                 out.push_str(&value);
             }
         };
 
         while let Some(c) = chars.next() {
-            if !in_var && !in_braced_var && c == '{' {
-                // Check if this `{` opens a closure `{ |params| ... }`
+            if in_braced_var {
+                if c == '}' {
+                    in_braced_var = false;
+                    flush_var(&var_name, true, &closure_stack, &mut result);
+                    var_name.clear();
+                } else {
+                    var_name.push(c);
+                }
+                continue;
+            }
+            if in_var {
+                if c.is_alphanumeric() || c == '_' {
+                    var_name.push(c);
+                    continue;
+                }
+                in_var = false;
+                flush_var(&var_name, false, &closure_stack, &mut result);
+                var_name.clear();
+                // Fall through so `c` (including `}` closing a closure) is processed normally!
+            }
+            if esc {
+                esc = false;
+                result.push(c);
+                continue;
+            }
+            if c == '\\' && in_dq {
+                esc = true;
+                result.push(c);
+                continue;
+            }
+            if c == '\'' && !in_dq {
+                in_sq = !in_sq;
+                result.push(c);
+                continue;
+            }
+            if c == '"' && !in_sq {
+                in_dq = !in_dq;
+                result.push(c);
+                continue;
+            }
+            if !in_sq && !in_dq && c == '{' {
                 let rest: String = chars.clone().collect();
                 let trimmed = rest.trim_start();
                 if let Some(after_pipe) = trimmed.strip_prefix('|') {
@@ -2838,7 +2886,7 @@ impl Shell {
                 result.push(c);
                 continue;
             }
-            if !in_var && !in_braced_var && c == '}' {
+            if !in_sq && !in_dq && c == '}' {
                 if brace_depth_non_closure > 0 {
                     brace_depth_non_closure -= 1;
                 } else if !closure_stack.is_empty() {
@@ -2848,13 +2896,7 @@ impl Shell {
                 continue;
             }
             if c == '$' {
-                if in_var {
-                    flush_var(&var_name, &closure_stack, &mut result);
-                    var_name.clear();
-                }
-
                 if let Some(&'{') = chars.peek() {
-                    // Start of ${name} syntax
                     chars.next(); // consume '{'
                     in_braced_var = true;
                     in_var = false;
@@ -2865,31 +2907,9 @@ impl Shell {
                         result.push_str(&value);
                     }
                 } else {
-                    // Start of $name syntax
                     in_var = true;
                     in_braced_var = false;
                     var_name.clear();
-                }
-            } else if in_braced_var {
-                if c == '}' {
-                    // End of ${name}
-                    in_braced_var = false;
-                    if let Some(value) = self.get_variable(&var_name) {
-                        result.push_str(&value);
-                    }
-                    var_name.clear();
-                } else {
-                    var_name.push(c);
-                }
-            } else if in_var {
-                // $name syntax - variable name ends at non-alphanumeric chars
-                if !c.is_alphanumeric() && c != '_' {
-                    in_var = false;
-                    flush_var(&var_name, &closure_stack, &mut result);
-                    var_name.clear();
-                    result.push(c);
-                } else {
-                    var_name.push(c);
                 }
             } else {
                 result.push(c);
@@ -2898,7 +2918,7 @@ impl Shell {
 
         // Handle variable at end of string
         if in_var {
-            flush_var(&var_name, &closure_stack, &mut result);
+            flush_var(&var_name, false, &closure_stack, &mut result);
         }
 
         result
@@ -5326,16 +5346,11 @@ impl Shell {
         self.custom_defs.keys().map(String::as_str).collect()
     }
 
-    /// Return completion signatures for all registered commands and user-defined `def` commands.
-    pub fn completion_signatures(&self) -> Vec<ash_core::completions::CompletionSignature> {
-        let mut sigs: Vec<ash_core::completions::CompletionSignature> = self
-            .registry
-            .params()
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        for (name, def) in &self.custom_defs {
-            sigs.push(ash_core::completions::CompletionSignature {
+    /// Return completion signatures for user-defined `def` commands only.
+    pub fn custom_def_signatures(&self) -> Vec<ash_core::completions::CompletionSignature> {
+        self.custom_defs
+            .iter()
+            .map(|(name, def)| ash_core::completions::CompletionSignature {
                 name: name.clone(),
                 description: def
                     .description
@@ -5356,8 +5371,19 @@ impl Shell {
                         is_option: false,
                     })
                     .collect(),
-            });
-        }
+            })
+            .collect()
+    }
+
+    /// Return completion signatures for all registered commands and user-defined `def` commands.
+    pub fn completion_signatures(&self) -> Vec<ash_core::completions::CompletionSignature> {
+        let mut sigs: Vec<ash_core::completions::CompletionSignature> = self
+            .registry
+            .params()
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        sigs.extend(self.custom_def_signatures());
         sigs
     }
 
@@ -5377,6 +5403,8 @@ impl Shell {
                 if shell_only {
                     return Ok(None);
                 }
+            } else {
+                self.custom_defs.remove(&parsed.name);
             }
         }
         // Parse: def name [params] { body }
@@ -6368,10 +6396,15 @@ fn expand_braces(input: &str) -> String {
             // Find the matching close brace on the same level.
             if let Some(close) = find_matching_brace(&chars, i) {
                 let inner: String = chars[i + 1..close].iter().collect();
-                // Check it looks like a brace list (has comma, no spaces in items, not a closure).
+                if inner.trim_start().starts_with('|') {
+                    // Closure `{ |...| ... }`: copy verbatim without expanding inner `{a:1,b:2}`.
+                    result.extend(&chars[i..=close]);
+                    i = close + 1;
+                    continue;
+                }
+                // Check it looks like a brace list (has comma, no spaces in items).
                 let options: Vec<&str> = inner.split(',').collect();
-                if !inner.trim_start().starts_with('|')
-                    && options.len() >= 2
+                if options.len() >= 2
                     && options
                         .iter()
                         .all(|o| !o.is_empty() && !o.chars().any(char::is_whitespace))

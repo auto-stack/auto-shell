@@ -2,7 +2,7 @@
 
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::{Command, PipelineData, ShellContext, Signature};
-use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
+use ash_core::pipeline::{AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
 use miette::{IntoDiagnostic, Result};
 use std::path::{Component, Path, PathBuf};
@@ -463,11 +463,14 @@ impl Command for FromSsvCommand {
         _shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
         let text = atom_to_text(input)?;
-        let min_spaces: usize = args
-            .get_option("minimum-spaces")
-            .and_then(|s| s.parse().ok())
-            .filter(|&n| n >= 1)
-            .unwrap_or(1);
+        let min_spaces: usize = match args.get_option("minimum-spaces") {
+            Some(s) => s
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| miette::miette!("from-ssv: invalid --minimum-spaces '{}'", s))?,
+            None => 1,
+        };
         let noheaders = args.has_flag("noheaders");
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         if lines.is_empty() {

@@ -136,9 +136,8 @@ impl Repl {
             shell_config.history_size,
         ));
 
-        // Create completer for Tab completion (with registry signatures)
-        let completion_sigs: Vec<CompletionSignature> =
-            shell.registry().params().into_iter().map(Into::into).collect();
+        // Create completer for Tab completion (with registry + custom def signatures)
+        let completion_sigs: Vec<CompletionSignature> = shell.completion_signatures();
 
         // Create CompletionProvider and register external command definitions
         let mut provider = CompletionProvider::new();
@@ -362,10 +361,16 @@ impl Repl {
             state.last_exit_code = Some(self.shell.last_exit_code());
             state.history = recent;
             state.aliases = self.shell.aliases().clone();
+            state.custom_signatures = self.shell.custom_def_signatures();
         }
         if let Ok(mut ctx) = self.highlight_ctx.write() {
             ctx.cwd = self.shell.pwd();
-            ctx.aliases = self.shell.aliases().keys().cloned().collect();
+            let mut cmds: std::collections::HashSet<String> =
+                self.shell.aliases().keys().cloned().collect();
+            for name in self.shell.custom_def_names() {
+                cmds.insert(name.to_string());
+            }
+            ctx.aliases = cmds;
             ctx.path_env = self.shell.get_env_var("PATH");
         }
     }

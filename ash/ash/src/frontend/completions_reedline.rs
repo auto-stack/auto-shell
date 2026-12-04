@@ -30,6 +30,8 @@ pub struct CompletionState {
     pub history: Vec<String>,
     /// Plan 032 M0.3: user aliases (snapshot of the shell's alias map).
     pub aliases: HashMap<String, String>,
+    /// PLAN-094: user-defined structured `def` command signatures.
+    pub custom_signatures: Vec<CompletionSignature>,
 }
 
 impl CompletionState {
@@ -40,6 +42,7 @@ impl CompletionState {
             last_exit_code: None,
             history: Vec::new(),
             aliases: HashMap::new(),
+            custom_signatures: Vec::new(),
         }
     }
 }
@@ -53,6 +56,7 @@ struct StateSnapshot {
     last_exit_code: Option<i32>,
     history: Vec<String>,
     aliases: HashMap<String, String>,
+    custom_signatures: Vec<CompletionSignature>,
 }
 
 impl StateSnapshot {
@@ -70,6 +74,7 @@ impl StateSnapshot {
             last_exit_code: s.last_exit_code,
             history: s.history.clone(),
             aliases: s.aliases.clone(),
+            custom_signatures: s.custom_signatures.clone(),
         }
     }
 }
@@ -82,6 +87,7 @@ impl Default for StateSnapshot {
             last_exit_code: None,
             history: Vec::new(),
             aliases: HashMap::new(),
+            custom_signatures: Vec::new(),
         }
     }
 }
@@ -208,10 +214,20 @@ impl Completer for ShellCompleter {
             aliases: snapshot.aliases,
         };
 
+        let combined_sigs;
+        let sigs: &[CompletionSignature] = if snapshot.custom_signatures.is_empty() {
+            &self.signatures
+        } else {
+            let mut v = self.signatures.clone();
+            v.extend(snapshot.custom_signatures);
+            combined_sigs = v;
+            &combined_sigs
+        };
+
         let completions = auto_shell::completions::engine::complete(
             line,
             pos,
-            &self.signatures,
+            sigs,
             &mut self.provider,
             &ctx,
         );

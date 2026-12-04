@@ -2,7 +2,7 @@
 
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::{Command, PipelineData, ShellContext, Signature};
-use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
+use ash_core::pipeline::{AtomPipeline, AtomType};
 use auto_val::{Array, Value};
 use miette::Result;
 
@@ -193,13 +193,17 @@ fn decode_hex(input: &str) -> Result<Vec<u8>> {
         .chars()
         .filter(|c| !c.is_whitespace() && *c != ':' && *c != '-')
         .collect();
+    if !cleaned.is_ascii() {
+        miette::bail!("bytes from-hex: invalid non-ASCII hex character");
+    }
     if cleaned.len() % 2 != 0 {
         miette::bail!("bytes from-hex: odd number of hex digits");
     }
     let mut out = Vec::with_capacity(cleaned.len() / 2);
-    for i in (0..cleaned.len()).step_by(2) {
-        let byte = u8::from_str_radix(&cleaned[i..i + 2], 16)
-            .map_err(|e| miette::miette!("bytes from-hex: invalid hex '{}': {}", &cleaned[i..i + 2], e))?;
+    for pair in cleaned.as_bytes().chunks_exact(2) {
+        let hex = std::str::from_utf8(pair).unwrap();
+        let byte = u8::from_str_radix(hex, 16)
+            .map_err(|e| miette::miette!("bytes from-hex: invalid hex '{}': {}", hex, e))?;
         out.push(byte);
     }
     Ok(out)
@@ -258,10 +262,12 @@ impl Command for RangeCommand {
         match input {
             AtomPipeline::Empty => {
                 let default_step = if start <= end { 1 } else { -1 };
-                let step: i64 = args
-                    .get_option("step")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(default_step);
+                let step: i64 = match args.get_option("step") {
+                    Some(s) => s
+                        .parse()
+                        .map_err(|_| miette::miette!("range: invalid --step '{}'", s))?,
+                    None => default_step,
+                };
                 if step == 0 {
                     miette::bail!("range: step cannot be 0");
                 }
@@ -271,7 +277,10 @@ impl Command for RangeCommand {
                     || (step < 0 && (cur > end || (inclusive && cur == end)))
                 {
                     items.push(Value::I64(cur));
-                    cur += step;
+                    match cur.checked_add(step) {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
                     if items.len() > 1_000_000 {
                         miette::bail!("range: generated sequence exceeds 1,000,000 items");
                     }
@@ -284,7 +293,7 @@ impl Command for RangeCommand {
             AtomPipeline::Atom(a) => match a.value {
                 Value::Array(arr) => {
                     let s_idx = start.max(0) as usize;
-                    let e_raw = if inclusive { end + 1 } else { end };
+                    let e_raw = if inclusive { end.saturating_add(1) } else { end };
                     let e_idx = (e_raw.max(0) as usize).min(arr.len());
                     let sliced: Vec<Value> = if s_idx < e_idx {
                         arr.iter().skip(s_idx).take(e_idx - s_idx).cloned().collect()
@@ -301,7 +310,7 @@ impl Command for RangeCommand {
             AtomPipeline::Stream(mut stream) => {
                 let items: Vec<Value> = stream.collect_remaining().into_iter().map(|a| a.value).collect();
                 let s_idx = start.max(0) as usize;
-                let e_raw = if inclusive { end + 1 } else { end };
+                let e_raw = if inclusive { end.saturating_add(1) } else { end };
                 let e_idx = (e_raw.max(0) as usize).min(items.len());
                 let sliced = if s_idx < e_idx {
                     items[s_idx..e_idx].to_vec()
@@ -316,7 +325,7 @@ impl Command for RangeCommand {
             AtomPipeline::Text(t) => {
                 let lines: Vec<Value> = t.lines().map(Value::str).collect();
                 let s_idx = start.max(0) as usize;
-                let e_raw = if inclusive { end + 1 } else { end };
+                let e_raw = if inclusive { end.saturating_add(1) } else { end };
                 let e_idx = (e_raw.max(0) as usize).min(lines.len());
                 let sliced = if s_idx < e_idx {
                     lines[s_idx..e_idx].to_vec()

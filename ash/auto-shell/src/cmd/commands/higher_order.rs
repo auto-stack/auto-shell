@@ -118,11 +118,14 @@ impl Command for WindowCommand {
             .and_then(|s| s.parse().ok())
             .filter(|&n| n > 0)
             .ok_or_else(|| miette::miette!("window: positive size is required"))?;
-        let stride: usize = args
-            .get_option("stride")
-            .and_then(|s| s.parse().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(1);
+        let stride: usize = match args.get_option("stride") {
+            Some(s) => s
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| miette::miette!("window: invalid --stride '{}'", s))?,
+            None => 1,
+        };
         let items = collect_items(input)?;
         let mut windows = Vec::new();
         let mut idx = 0;

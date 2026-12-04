@@ -52,9 +52,20 @@ pub fn parse_redirect(input: &str) -> (String, Option<Redirect>) {
     let mut chars = input.chars().peekable();
     let mut in_single_quote = false;
     let mut in_double_quote = false;
-    let mut brace_depth: i32 = 0;
+    let mut escape_next = false;
+    let mut brace_depth: usize = 0;
 
     while let Some(c) = chars.next() {
+        if escape_next {
+            escape_next = false;
+            clean.push(c);
+            continue;
+        }
+        if c == '\\' && in_double_quote {
+            escape_next = true;
+            clean.push(c);
+            continue;
+        }
         // Track quote state
         match c {
             '\'' if !in_double_quote => {

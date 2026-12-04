@@ -257,3 +257,70 @@ fn t04_structured_custom_def_pipeline_help_and_completion() {
         "expected 'big-items' in completions, got: {comps:?}"
     );
 }
+
+#[test]
+fn t05_review_regressions_short_circuit_utf8_boundaries_and_legacy_split() {
+    let mut shell = Shell::new();
+    shell.set_json_output(true);
+
+    // 1. Short-circuit `&&` and `if/else` never evaluate guarded division-by-zero
+    let out = shell
+        .execute("range 0..=2 | where { |x| $x > 0 && (10 / $x) > 4 }")
+        .unwrap()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v, serde_json::json!([1, 2]));
+
+    let out = shell
+        .execute("range 0..=2 | each { |x| if $x == 0 { 99 } else { 10 / $x } }")
+        .unwrap()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v, serde_json::json!([99, 10, 5]));
+
+    // 2. `par-each` propagates closure errors
+    assert!(shell.execute("range 1..=3 | par-each { |x| $x / 0 }").is_err());
+
+    // 3. UTF-8 / invalid inputs return Err cleanly instead of panicking
+    assert!(shell.execute("range 1..=2 | each { |r| r.名字 }").is_err());
+    assert!(shell.execute(r#"bytes from-hex "中中""#).is_err());
+    assert!(shell.execute(r#"date to-timezone "CEST""#).is_err());
+    assert!(shell.execute(r#"date format "%Q""#).is_err());
+
+    // 4. `{ |x| $x}` (no space before `}`), `${x}`, and inner `{a:1,b:2}` inside closure
+    let out = shell.execute("range 1..=2 | each { |x| $x}").unwrap().unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v, serde_json::json!([1, 2]));
+
+    let out = shell.execute("range 1..=2 | each { |x| ${x} + 1 }").unwrap().unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v, serde_json::json!([2, 3]));
+
+    let out = shell
+        .execute("range 1..=2 | each { |r| {a:1,b:2} }")
+        .unwrap()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v[0]["a"], 1);
+    assert_eq!(v[0]["b"], 2);
+
+    // 5. CustomDef parameter boundary & no cross-param re-expansion
+    let cd = auto_shell::custom_def::parse_def("def pair-sum [a, b] { echo $a $b }").unwrap();
+    assert_eq!(
+        cd.expand_body(&["$b".into(), "hello".into()]).unwrap(),
+        "echo $b hello"
+    );
+    shell
+        .execute("def prefix-boundary [a, acc] { echo $a $acc }")
+        .unwrap();
+    let out = shell.execute("prefix-boundary 1 2").unwrap().unwrap();
+    assert_eq!(out.trim().trim_matches('"'), "1 2\\n");
+
+    // 6. Legacy `split -l 2` works alongside `split column`
+    let out = shell
+        .execute(r#"echo "a\nb\nc" | split -l 2"#)
+        .unwrap()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 2);
+}

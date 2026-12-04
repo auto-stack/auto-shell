@@ -61,10 +61,21 @@ pub fn parse_chain(input: &str) -> Vec<ChainSegment> {
     let mut chars = input.chars().peekable();
     let mut in_single_quote = false;
     let mut in_double_quote = false;
-    let mut paren_depth: i32 = 0;
-    let mut brace_depth: i32 = 0;
+    let mut escape_next = false;
+    let mut paren_depth: usize = 0;
+    let mut brace_depth: usize = 0;
 
     while let Some(c) = chars.next() {
+        if escape_next {
+            escape_next = false;
+            current.push(c);
+            continue;
+        }
+        if c == '\\' && in_double_quote {
+            escape_next = true;
+            current.push(c);
+            continue;
+        }
         // Only look at operators when we're outside quotes, parens, and braces.
         let at_top_level =
             !in_single_quote && !in_double_quote && paren_depth == 0 && brace_depth == 0;
