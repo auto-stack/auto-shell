@@ -47,6 +47,8 @@ pub struct AshPrompt {
     mode_tag: String,
     /// PLAN-089: emit OSC 133 A/B prompt markers when enabled.
     osc133: bool,
+    /// PLAN-095: active `(running, stopped)` background/suspended job counts.
+    active_jobs: (usize, usize),
 }
 
 impl AshPrompt {
@@ -61,6 +63,7 @@ impl AshPrompt {
             )),
             mode_tag: "auto".to_string(),
             osc133: false,
+            active_jobs: (0, 0),
             config,
         };
 
@@ -89,6 +92,21 @@ impl AshPrompt {
     pub fn with_osc133(mut self, enabled: bool) -> Self {
         self.osc133 = enabled;
         self
+    }
+
+    /// PLAN-095: update active `(running, stopped)` job counts for right-prompt badge.
+    pub fn set_job_counts(&mut self, running: usize, stopped: usize) {
+        self.active_jobs = (running, stopped);
+    }
+
+    /// PLAN-095: format active job badge (`None` when both counts are 0).
+    pub fn format_job_badge(running: usize, stopped: usize) -> Option<String> {
+        match (running, stopped) {
+            (0, 0) => None,
+            (r, 0) => Some(format!("[{} bg]", r)),
+            (0, s) => Some(format!("[{} stopped]", s)),
+            (r, s) => Some(format!("[{} bg, {} stopped]", r, s)),
+        }
     }
 
     /// Add a module to the right prompt
@@ -182,7 +200,19 @@ impl AshPrompt {
                 ..Default::default()
             },
         );
-        std::iter::once(tag.to_ansi_string())
+        let job_badge = Self::format_job_badge(self.active_jobs.0, self.active_jobs.1).map(|b| {
+            crate::prompt::module::PromptSegment::new(
+                format!("{} ", b),
+                crate::prompt::module::SegmentStyle {
+                    fg: Some(nu_ansi_term::Color::Yellow),
+                    ..Default::default()
+                },
+            )
+            .to_ansi_string()
+        });
+        job_badge
+            .into_iter()
+            .chain(std::iter::once(tag.to_ansi_string()))
             .chain(segments.iter().map(|s| s.to_ansi_string()))
             .collect::<Vec<_>>()
             .join("")

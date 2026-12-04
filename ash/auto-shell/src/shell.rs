@@ -266,6 +266,9 @@ pub struct Shell {
     /// stdout/stderr and stream their lines to this channel (the frontend's
     /// live tail preview). Set/cleared around `execute()` by the REPL.
     live_tail_tx: Option<std::sync::mpsc::Sender<String>>,
+    /// PLAN-095: enabled by interactive REPL so foreground external commands
+    /// support Ctrl+Z suspension and `jobs`/`fg`/`bg` job control.
+    interactive_job_control: bool,
     /// Plan 011 (MS3-B): shell-host bridge for AutoLang system()/exit()/
     /// export(). Installed on the VM so natives can call back into this Shell.
     pub host: crate::host::ShellHostImpl,
@@ -619,6 +622,7 @@ impl Shell {
             av_unsupported: None,
             writable_roots_canon,
             live_tail_tx: None,
+            interactive_job_control: false,
             host: crate::host::ShellHostImpl::new(),
             is_pipeline_last: true, // standalone commands act as pipeline-final
             script_args: Vec::new(), // Plan 034 Bug 2: no script args by default
@@ -1014,7 +1018,7 @@ impl Shell {
                 "bg" => return self.cmd_bg(parse_job_id_arg(parts.get(1).copied())),
                 "disown" => return self.cmd_disown(parse_job_id_arg(parts.get(1).copied())),
                 "wait" => return self.cmd_wait(parse_job_id_arg(parts.get(1).copied())),
-                "suspend" => return self.cmd_suspend(),
+                "suspend" => return self.cmd_suspend(parse_job_id_arg(parts.get(1).copied())),
                 "overlay" => return self.cmd_overlay(&parts),
                 "env-conv" => return self.cmd_env_conv(&parts),
                 "alias" => return self.cmd_alias(trimmed),
@@ -1342,7 +1346,47 @@ impl Shell {
         // suggestion logic below is shared with the normal path.
         let proc_env = self.process_env();
         let result = if let Some(tx) = self.live_tail_tx.clone() {
-            external::execute_external_tailed_with_env(input, &self.current_dir, &tx, &proc_env)
+            if self.interactive_job_control {
+                match external::execute_external_tailed_suspendable_with_env(
+                    input,
+                    &self.current_dir,
+                    &tx,
+                    &proc_env,
+                    &crate::signal::take_suspend_request,
+                    &crate::signal::take_interrupt_request,
+                ) {
+                    external::TailedOutcome::Completed(res) => res,
+                    external::TailedOutcome::Suspended(child) => {
+                        let id = self.jobs.add_stopped(input.to_string(), child);
+                        eprintln!("\n[{}]  Stopped  {}", id, input);
+                        self.last_exit_code = 148;
+                        return Ok(None);
+                    }
+                }
+            } else {
+                external::execute_external_tailed_with_env(input, &self.current_dir, &tx, &proc_env)
+            }
+        } else if self.interactive_job_control && !self.av_capture {
+            let _guard = crate::signal::CtrlCGuard::new();
+            match external::execute_external_foreground_with_env(
+                input,
+                &self.current_dir,
+                &proc_env,
+                true,
+                &crate::signal::take_suspend_request,
+            ) {
+                Ok(external::ForegroundOutcome::Exited(0)) => Ok(None),
+                Ok(external::ForegroundOutcome::Exited(code)) => {
+                    Err(miette::miette!("Command failed with exit code: {}", code))
+                }
+                Ok(external::ForegroundOutcome::Suspended(child)) => {
+                    let id = self.jobs.add_stopped(input.to_string(), child);
+                    eprintln!("\n[{}]  Stopped  {}", id, input);
+                    self.last_exit_code = 148;
+                    return Ok(None);
+                }
+                Err(e) => Err(e),
+            }
         } else {
             // PLAN-084 T-03: under the `av` candidate's capture a command is
             // not run again through PowerShell or CMD once it ran — a Ctrl+C
@@ -1606,6 +1650,39 @@ impl Shell {
     /// blocked inside the engine.
     pub fn set_live_tail(&mut self, tx: Option<std::sync::mpsc::Sender<String>>) {
         self.live_tail_tx = tx;
+    }
+
+    /// PLAN-095: enable/disable interactive job control (`Ctrl+Z` suspension
+    /// of foreground external commands). Enabled by the REPL; disabled in
+    /// non-interactive/script/agent contexts.
+    pub fn set_interactive_job_control(&mut self, enabled: bool) {
+        self.interactive_job_control = enabled;
+    }
+
+    /// PLAN-095: execute an interactive fullscreen external command (e.g.
+    /// `vim`, `less`, `ssh`) with inherited stdio and Unix `SIGTSTP`
+    /// suspension support (without stealing Windows `Ctrl+Z` EOF).
+    pub fn execute_interactive_external(&mut self, line: &str) -> Result<i32> {
+        let proc_env = self.process_env();
+        let _guard = crate::signal::CtrlCGuard::new();
+        match crate::core::cmd::external::execute_external_foreground_with_env(
+            line,
+            &self.current_dir,
+            &proc_env,
+            false,
+            &crate::signal::take_suspend_request,
+        )? {
+            crate::core::cmd::external::ForegroundOutcome::Exited(code) => {
+                self.last_exit_code = code;
+                Ok(code)
+            }
+            crate::core::cmd::external::ForegroundOutcome::Suspended(child) => {
+                let id = self.jobs.add_stopped(line.to_string(), child);
+                eprintln!("\n[{}]  Stopped  {}", id, line);
+                self.last_exit_code = 148;
+                Ok(148)
+            }
+        }
     }
 
     /// Execute a command in bash-compatible capture mode and return its
@@ -5849,15 +5926,31 @@ impl Shell {
         &mut self.jobs
     }
 
+    /// PLAN-095: return `(running, stopped)` background/suspended job counts.
+    pub fn job_counts(&self) -> (usize, usize) {
+        self.jobs.counts()
+    }
+
+    /// PLAN-095: reap newly-finished background jobs and return formatted
+    /// notification lines (`[id]  Done    cmd` / `[id]  Exit N  cmd`).
+    pub fn reap_job_notifications(&mut self) -> Vec<String> {
+        let finished = self.jobs.reap_finished();
+        finished
+            .into_iter()
+            .map(|(id, cmd, code)| {
+                if code == 0 {
+                    format!("[{}]  Done    {}", id, cmd)
+                } else {
+                    format!("[{}]  Exit {} {}", id, code, cmd)
+                }
+            })
+            .collect()
+    }
+
     /// Reap finished background jobs and print notifications.
     fn reap_jobs(&mut self) {
-        let finished = self.jobs.reap_finished();
-        for (id, cmd, code) in &finished {
-            if *code == 0 {
-                eprintln!("[{}]  Done    {}", id, cmd);
-            } else {
-                eprintln!("[{}]  Exit {} {}", id, code, cmd);
-            }
+        for note in self.reap_job_notifications() {
+            eprintln!("{}", note);
         }
     }
 
@@ -5914,29 +6007,27 @@ impl Shell {
             .or_else(|| self.jobs.last_job_id())
             .ok_or_else(|| miette::miette!("fg: no current job"))?;
 
-        // If stopped, resume it first
-        let job = self.jobs.get_mut(id)
-            .ok_or_else(|| miette::miette!("fg: job {} not found", id))?;
-
-        if job.state == crate::job::JobState::Stopped {
-            crate::job::JobManager::resume_job(&mut self.jobs, id)?;
-        }
-
-        // Remove from job manager so we can take ownership of the Child
-        let mut job = self.jobs.remove(id)
-            .ok_or_else(|| miette::miette!("fg: job {} not found", id))?;
-
-        let cmd_str = job.command.clone();
+        let mut fg = self.jobs.take_for_foreground(id)?;
+        let cmd_str = fg.command.clone();
         eprintln!("[{}]  Foreground  {}", id, cmd_str);
 
-        // Wait for it to finish
+        // Wait for it to finish or be suspended again via Ctrl+Z
         let _guard = crate::signal::CtrlCGuard::new();
-        match job.child.wait() {
-            Ok(status) => {
-                self.last_exit_code = status.code().unwrap_or(-1);
-                if !status.success() {
-                    // Don't error — just set exit code
-                }
+        let child = fg.child;
+        match crate::core::cmd::external::wait_foreground_child(
+            child,
+            true,
+            &crate::signal::take_suspend_request,
+        ) {
+            Ok(crate::core::cmd::external::ForegroundOutcome::Exited(code)) => {
+                self.last_exit_code = code;
+                Ok(None)
+            }
+            Ok(crate::core::cmd::external::ForegroundOutcome::Suspended(child)) => {
+                fg.child = child;
+                self.jobs.reinsert_stopped_job(fg);
+                eprintln!("\n[{}]  Stopped  {}", id, cmd_str);
+                self.last_exit_code = 148;
                 Ok(None)
             }
             Err(e) => {
@@ -5968,12 +6059,20 @@ impl Shell {
         Ok(None)
     }
 
-    /// `suspend` builtin — no-op hint. Real suspend happens via Ctrl+Z in the
-    /// frontend (TODO: REPL wait-loop with waitpid WUNTRACED on Unix, console
-    /// input monitoring on Windows). The suspend/resume infrastructure is in
-    /// `job.rs` (`JobManager::suspend_job` / `resume_job`).
-    fn cmd_suspend(&mut self) -> Result<Option<String>> {
-        Ok(Some("Use Ctrl+Z to suspend a running foreground command.".to_string()))
+    /// `suspend [N|%N]` builtin — suspend a running background job, or show Ctrl+Z hint.
+    fn cmd_suspend(&mut self, job_id: Option<u32>) -> Result<Option<String>> {
+        if let Some(id) = job_id {
+            self.jobs.suspend_job(id)?;
+            let cmd = self
+                .jobs
+                .get_mut(id)
+                .map(|j| j.command.clone())
+                .unwrap_or_default();
+            return Ok(Some(format!("[{}]  Stopped  {}", id, cmd)));
+        }
+        Ok(Some(
+            "Use Ctrl+Z to suspend a running foreground command, or `suspend <job_id>` for a background job.".to_string(),
+        ))
     }
 
     /// `disown [N|%N]` builtin — detach job from shell & Windows Job Object.

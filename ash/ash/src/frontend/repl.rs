@@ -1101,14 +1101,34 @@ impl Repl {
                         b.push(line);
                     }
                 }
-                // Swallow key events (incl. Ctrl+C) so raw-mode bytes don't
-                // leak into the next reedline read_line.
+                // Forward Ctrl+Z (suspend) / Ctrl+C (interrupt) while swallowing other
+                // key events so raw-mode bytes don't leak into the next reedline read_line.
                 while ratatui_crossterm::crossterm::event::poll(
                     std::time::Duration::from_millis(0),
                 )
                 .unwrap_or(false)
                 {
-                    let _ = ratatui_crossterm::crossterm::event::read();
+                    if let Ok(ratatui_crossterm::crossterm::event::Event::Key(k)) =
+                        ratatui_crossterm::crossterm::event::read()
+                    {
+                        if k.kind == ratatui_crossterm::crossterm::event::KeyEventKind::Press
+                            && k.modifiers.contains(
+                                ratatui_crossterm::crossterm::event::KeyModifiers::CONTROL,
+                            )
+                        {
+                            match k.code {
+                                ratatui_crossterm::crossterm::event::KeyCode::Char('z')
+                                | ratatui_crossterm::crossterm::event::KeyCode::Char('Z') => {
+                                    auto_shell::signal::request_suspend();
+                                }
+                                ratatui_crossterm::crossterm::event::KeyCode::Char('c')
+                                | ratatui_crossterm::crossterm::event::KeyCode::Char('C') => {
+                                    auto_shell::signal::request_interrupt();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
                 let _ = tail_cmd::draw_tail_frame(&mut terminal, &buffer, &label, render_start);
                 match rx.recv_timeout(std::time::Duration::from_millis(80)) {
@@ -1132,9 +1152,13 @@ impl Repl {
 
         // Run through the engine — policy checks, history, exit-code and
         // did-you-mean all apply exactly as on the normal path.
+        auto_shell::signal::clear_suspend_request();
+        auto_shell::signal::clear_interrupt_request();
         self.shell.set_live_tail(Some(tx.clone()));
         let result = self.shell.execute(command);
         self.shell.set_live_tail(None);
+        auto_shell::signal::clear_suspend_request();
+        auto_shell::signal::clear_interrupt_request();
         drop(tx); // closes the channel → render thread exits and freezes.
 
         let _ = render.join();
@@ -1250,8 +1274,11 @@ impl Repl {
 
     /// Run the REPL loop
     pub fn run(&mut self) -> Result<()> {
-        // One-time Ctrl+C handler init (protects ASH during commands)
+        // One-time Ctrl+C & job control handler init (protects ASH during commands)
         auto_shell::signal::init();
+        auto_shell::signal::init_job_control();
+        self.shell.set_interactive_job_control(true);
+        let mut warned_active_jobs = false;
 
         // Plan 322: start with the mode-aware symbol (`>`) instead of the
         // pre-322 config default (`❯`), so the prompt looks the same before
@@ -1266,6 +1293,13 @@ impl Repl {
         auto_shell::prompt::context::on_directory_changed(self.shell.pwd());
 
         loop {
+            // PLAN-095: reap finished background jobs and update right-prompt badge.
+            for note in self.shell.reap_job_notifications() {
+                eprintln!("{note}");
+            }
+            let (running_jobs, stopped_jobs) = self.shell.job_counts();
+            self.prompt.set_job_counts(running_jobs, stopped_jobs);
+
             // Plan 070: the AutoScript lock opens the editor box — any path
             // that leaves the lock set (F2 press, F2-exits-chat) enters it
             // here instead of showing an inline `▌#` prompt. Single-shot:
@@ -1403,13 +1437,25 @@ impl Repl {
 
                     // Handle exit command
                     if line == "exit" || line == "quit" || line == "q" {
+                        for note in self.shell.reap_job_notifications() {
+                            eprintln!("{note}");
+                        }
+                        let (r, s) = self.shell.job_counts();
+                        if r + s > 0 && !warned_active_jobs {
+                            eprintln!(
+                                "There are active jobs ({r} running, {s} stopped). Run 'jobs' to inspect, or exit again to quit."
+                            );
+                            warned_active_jobs = true;
+                            continue;
+                        }
                         println!("Goodbye!");
                         break;
                     }
+                    warned_active_jobs = false;
 
                     // Handle interactive commands (vim, less, ssh, etc.)
-                    // These need full terminal control — just execute directly
-                    // with inherited stdio, bypassing the shell's pipeline system.
+                    // These need full terminal control — execute with inherited stdio
+                    // through Shell so Unix SIGTSTP suspension is tracked as a job.
                     if ash_core::cmd::interactive::is_interactive_command(&line) {
                         if self.osc133_enabled {
                             print!("{}", crate::term::osc133::OSC_COMMAND_EXECUTED);
@@ -1417,16 +1463,15 @@ impl Repl {
                         }
                         let cmd_cwd = self.shell.pwd().to_string_lossy().into_owned();
                         let cmd_start = std::time::Instant::now();
-                        let result = ash_core::cmd::external::execute_external(
-                            &line,
-                            &self.shell.pwd(),
-                            false, // inherit stdio, not capture
-                        );
+                        let result = self.shell.execute_interactive_external(&line);
                         let elapsed = cmd_start.elapsed();
-                        let exit_code = if result.is_ok() { 0 } else { 1 };
-                        if let Err(e) = result {
-                            eprintln!("Error: {}", e);
-                        }
+                        let exit_code = match result {
+                            Ok(code) => code,
+                            Err(e) => {
+                                eprintln!("Error: {}", e);
+                                1
+                            }
+                        };
                         let _ = self.line_editor.update_last_command_context(&|mut item| {
                             item.cwd = Some(cmd_cwd.clone());
                             item.exit_status = Some(exit_code as i64);
@@ -1498,6 +1543,17 @@ impl Repl {
                     }
                 }
                 Ok(Signal::CtrlD) => {
+                    for note in self.shell.reap_job_notifications() {
+                        eprintln!("{note}");
+                    }
+                    let (r, s) = self.shell.job_counts();
+                    if r + s > 0 && !warned_active_jobs {
+                        eprintln!(
+                            "\nThere are active jobs ({r} running, {s} stopped). Run 'jobs' to inspect, or press Ctrl+D again to quit."
+                        );
+                        warned_active_jobs = true;
+                        continue;
+                    }
                     println!();
                     println!("Goodbye!");
                     break;

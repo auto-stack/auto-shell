@@ -30,6 +30,17 @@ pub struct Job {
     job_object: Option<platform::WindowsJobObject>,
 }
 
+/// A job removed from the manager for foreground execution (PLAN-095).
+/// Preserves its original `id` and platform handle so a subsequent Ctrl+Z
+/// can re-insert it under the same job ID.
+pub struct ForegroundJob {
+    pub id: u32,
+    pub command: String,
+    pub child: Child,
+    #[cfg(windows)]
+    job_object: Option<platform::WindowsJobObject>,
+}
+
 /// Manages all background and stopped jobs.
 pub struct JobManager {
     jobs: HashMap<u32, Job>,
@@ -62,6 +73,104 @@ impl JobManager {
             },
         );
         id
+    }
+
+    /// Register an already-suspended child process as a `Stopped` job (PLAN-095).
+    pub fn add_stopped(&mut self, command: String, mut child: Child) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        #[cfg(windows)]
+        let job_object = platform::WindowsJobObject::attach(&child);
+        #[cfg(windows)]
+        {
+            if let Some(ref jo) = job_object {
+                let _ = platform::suspend_pids(&jo.process_ids());
+            } else {
+                let _ = platform::suspend_child(&mut child);
+            }
+        }
+        #[cfg(unix)]
+        let _ = platform::suspend_child(&mut child);
+
+        self.jobs.insert(
+            id,
+            Job {
+                id,
+                command,
+                child,
+                state: JobState::Stopped,
+                #[cfg(windows)]
+                job_object,
+            },
+        );
+        id
+    }
+
+    /// Take a job out of the manager for foreground execution, resuming it if stopped (PLAN-095).
+    pub fn take_for_foreground(&mut self, id: u32) -> Result<ForegroundJob> {
+        let state = self
+            .jobs
+            .get(&id)
+            .ok_or_else(|| miette!("fg: job {} not found", id))?
+            .state
+            .clone();
+        if state == JobState::Stopped {
+            self.resume_job(id)?;
+        }
+        let job = self
+            .jobs
+            .remove(&id)
+            .ok_or_else(|| miette!("fg: job {} not found", id))?;
+        Ok(ForegroundJob {
+            id: job.id,
+            command: job.command,
+            child: job.child,
+            #[cfg(windows)]
+            job_object: job.job_object,
+        })
+    }
+
+    /// Re-insert a foregrounded job as `Stopped` under its original job ID (PLAN-095).
+    pub fn reinsert_stopped_job(&mut self, mut fg: ForegroundJob) {
+        #[cfg(windows)]
+        {
+            if fg.job_object.is_none() {
+                fg.job_object = platform::WindowsJobObject::attach(&fg.child);
+            }
+            if let Some(ref jo) = fg.job_object {
+                let _ = platform::suspend_pids(&jo.process_ids());
+            } else {
+                let _ = platform::suspend_child(&mut fg.child);
+            }
+        }
+        #[cfg(unix)]
+        let _ = platform::suspend_child(&mut fg.child);
+
+        self.jobs.insert(
+            fg.id,
+            Job {
+                id: fg.id,
+                command: fg.command,
+                child: fg.child,
+                state: JobState::Stopped,
+                #[cfg(windows)]
+                job_object: fg.job_object,
+            },
+        );
+    }
+
+    /// Count active `(running, stopped)` jobs (PLAN-095).
+    pub fn counts(&self) -> (usize, usize) {
+        let mut running = 0usize;
+        let mut stopped = 0usize;
+        for job in self.jobs.values() {
+            match job.state {
+                JobState::Running => running += 1,
+                JobState::Stopped => stopped += 1,
+                JobState::Done => {}
+            }
+        }
+        (running, stopped)
     }
 
     /// Get a mutable reference to a job by ID.
@@ -148,9 +257,18 @@ impl JobManager {
 
     /// Suspend a running job (platform-specific).
     pub fn suspend_job(&mut self, id: u32) -> Result<()> {
-        let job = self.jobs.get_mut(&id).ok_or_else(|| miette!("fg: job {} not found", id))?;
+        let job = self.jobs.get_mut(&id).ok_or_else(|| miette!("suspend: job {} not found", id))?;
         if job.state != JobState::Running {
             miette::bail!("job {} is not running", id);
+        }
+        #[cfg(windows)]
+        if let Some(ref jo) = job.job_object {
+            let pids = jo.process_ids();
+            if !pids.is_empty() {
+                platform::suspend_pids(&pids)?;
+                job.state = JobState::Stopped;
+                return Ok(());
+            }
         }
         platform::suspend_child(&mut job.child)?;
         job.state = JobState::Stopped;
@@ -162,6 +280,15 @@ impl JobManager {
         let job = self.jobs.get_mut(&id).ok_or_else(|| miette!("bg: job {} not found", id))?;
         if job.state != JobState::Stopped {
             miette::bail!("job {} is not stopped", id);
+        }
+        #[cfg(windows)]
+        if let Some(ref jo) = job.job_object {
+            let pids = jo.process_ids();
+            if !pids.is_empty() {
+                platform::resume_pids(&pids)?;
+                job.state = JobState::Running;
+                return Ok(());
+            }
         }
         platform::resume_child(&mut job.child)?;
         job.state = JobState::Running;
@@ -369,6 +496,49 @@ mod platform {
                 unsafe { TerminateJobObject(self.handle, 1) };
             }
         }
+
+        /// Query all process IDs currently belonging to this Windows Job Object.
+        pub fn process_ids(&self) -> Vec<u32> {
+            const JOB_OBJECT_BASIC_PROCESS_ID_LIST: u32 = 3;
+            #[repr(C)]
+            struct JobObjectBasicProcessIdList {
+                number_of_assigned_processes: u32,
+                number_of_process_ids_in_list: u32,
+                process_id_list: [usize; 64],
+            }
+            extern "system" {
+                fn QueryInformationJobObject(
+                    hJob: *mut std::ffi::c_void,
+                    JobObjectInformationClass: u32,
+                    lpJobObjectInformation: *mut std::ffi::c_void,
+                    cbJobObjectInformationLength: u32,
+                    lpReturnLength: *mut u32,
+                ) -> i32;
+            }
+            if self.handle.is_null() {
+                return Vec::new();
+            }
+            let mut list: JobObjectBasicProcessIdList = unsafe { std::mem::zeroed() };
+            let mut ret_len = 0u32;
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                    (&mut list as *mut JobObjectBasicProcessIdList).cast(),
+                    std::mem::size_of::<JobObjectBasicProcessIdList>() as u32,
+                    &mut ret_len,
+                )
+            };
+            if ok == 0 {
+                return Vec::new();
+            }
+            let count = (list.number_of_process_ids_in_list as usize).min(64);
+            list.process_id_list[..count]
+                .iter()
+                .map(|&pid| pid as u32)
+                .filter(|&pid| pid != 0)
+                .collect()
+        }
     }
 
     #[cfg(windows)]
@@ -384,31 +554,22 @@ mod platform {
         }
     }
 
-    /// Suspend all threads of a child process.
+    /// Suspend all threads of a list of process IDs (Windows).
     #[cfg(windows)]
-    pub fn suspend_child(child: &mut Child) -> Result<()> {
-        use std::os::windows::io::AsRawHandle;
-        let _handle = child.as_raw_handle();
-
-        // Use Windows SuspendThread via raw FFI
+    pub fn suspend_pids(pids: &[u32]) -> Result<()> {
+        if pids.is_empty() {
+            return Ok(());
+        }
         extern "system" {
             fn OpenThread(dwDesiredAccess: u32, bInheritHandle: i32, dwThreadId: u32) -> *mut std::ffi::c_void;
             fn SuspendThread(hThread: *mut std::ffi::c_void) -> u32;
             fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
-        }
-
-        const THREAD_SUSPEND_RESUME: u32 = 0x0002;
-
-        // Get process ID and enumerate threads
-        let pid = child.id();
-
-        // Take a snapshot of all threads in the system
-        extern "system" {
             fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> *mut std::ffi::c_void;
         }
+        const THREAD_SUSPEND_RESUME: u32 = 0x0002;
         const TH32CS_SNAPTHREAD: u32 = 0x00000004;
-
         #[repr(C)]
+        #[allow(non_snake_case)]
         struct ThreadEntry {
             dwSize: u32,
             cntUsage: u32,
@@ -418,35 +579,21 @@ mod platform {
             tpDeltaPri: i32,
             dwFlags: u32,
         }
-
         extern "system" {
             fn Thread32First(hSnapshot: *mut std::ffi::c_void, lpte: *mut ThreadEntry) -> i32;
             fn Thread32Next(hSnapshot: *mut std::ffi::c_void, lpte: *mut ThreadEntry) -> i32;
         }
-
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snapshot.is_null() {
             miette::bail!("failed to create thread snapshot");
         }
-
-        let mut entry = ThreadEntry {
-            dwSize: std::mem::size_of::<ThreadEntry>() as u32,
-            cntUsage: 0,
-            th32ThreadID: 0,
-            th32OwnerProcessID: 0,
-            tpBasePri: 0,
-            tpDeltaPri: 0,
-            dwFlags: 0,
-        };
-
+        let mut entry: ThreadEntry = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<ThreadEntry>() as u32;
         let mut suspended = 0u32;
-        let ok = unsafe { Thread32First(snapshot, &mut entry) };
-        if ok != 0 {
+        if unsafe { Thread32First(snapshot, &mut entry) } != 0 {
             loop {
-                if entry.th32OwnerProcessID == pid && entry.th32ThreadID != 0 {
-                    let thread = unsafe {
-                        OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID)
-                    };
+                if pids.contains(&entry.th32OwnerProcessID) && entry.th32ThreadID != 0 {
+                    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
                     if !thread.is_null() {
                         unsafe {
                             SuspendThread(thread);
@@ -461,29 +608,29 @@ mod platform {
                 }
             }
         }
-
         unsafe { CloseHandle(snapshot) };
-
         if suspended == 0 {
-            miette::bail!("no threads found for process {}", pid);
+            miette::bail!("no threads found for processes {:?}", pids);
         }
         Ok(())
     }
 
-    /// Resume all threads of a child process.
+    /// Resume all threads of a list of process IDs (Windows).
     #[cfg(windows)]
-    pub fn resume_child(child: &mut Child) -> Result<()> {
+    pub fn resume_pids(pids: &[u32]) -> Result<()> {
+        if pids.is_empty() {
+            return Ok(());
+        }
         extern "system" {
             fn OpenThread(dwDesiredAccess: u32, bInheritHandle: i32, dwThreadId: u32) -> *mut std::ffi::c_void;
             fn ResumeThread(hThread: *mut std::ffi::c_void) -> u32;
             fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
             fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> *mut std::ffi::c_void;
         }
-
         const THREAD_SUSPEND_RESUME: u32 = 0x0002;
         const TH32CS_SNAPTHREAD: u32 = 0x00000004;
-
         #[repr(C)]
+        #[allow(non_snake_case)]
         struct ThreadEntry {
             dwSize: u32,
             cntUsage: u32,
@@ -493,42 +640,25 @@ mod platform {
             tpDeltaPri: i32,
             dwFlags: u32,
         }
-
         extern "system" {
             fn Thread32First(hSnapshot: *mut std::ffi::c_void, lpte: *mut ThreadEntry) -> i32;
             fn Thread32Next(hSnapshot: *mut std::ffi::c_void, lpte: *mut ThreadEntry) -> i32;
         }
-
-        let pid = child.id();
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snapshot.is_null() {
             miette::bail!("failed to create thread snapshot");
         }
-
-        let mut entry = ThreadEntry {
-            dwSize: std::mem::size_of::<ThreadEntry>() as u32,
-            cntUsage: 0,
-            th32ThreadID: 0,
-            th32OwnerProcessID: 0,
-            tpBasePri: 0,
-            tpDeltaPri: 0,
-            dwFlags: 0,
-        };
-
-        let mut _resumed = 0u32;
-        let ok = unsafe { Thread32First(snapshot, &mut entry) };
-        if ok != 0 {
+        let mut entry: ThreadEntry = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<ThreadEntry>() as u32;
+        if unsafe { Thread32First(snapshot, &mut entry) } != 0 {
             loop {
-                if entry.th32OwnerProcessID == pid && entry.th32ThreadID != 0 {
-                    let thread = unsafe {
-                        OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID)
-                    };
+                if pids.contains(&entry.th32OwnerProcessID) && entry.th32ThreadID != 0 {
+                    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
                     if !thread.is_null() {
                         unsafe {
                             ResumeThread(thread);
                             CloseHandle(thread);
                         }
-                        _resumed += 1;
                     }
                 }
                 entry.dwSize = std::mem::size_of::<ThreadEntry>() as u32;
@@ -537,14 +667,40 @@ mod platform {
                 }
             }
         }
-
         unsafe { CloseHandle(snapshot) };
         Ok(())
+    }
+
+    /// Suspend all threads of a child process.
+    #[cfg(windows)]
+    pub fn suspend_child(child: &mut Child) -> Result<()> {
+        suspend_pids(&[child.id()])
+    }
+
+    /// Resume all threads of a child process.
+    #[cfg(windows)]
+    pub fn resume_child(child: &mut Child) -> Result<()> {
+        resume_pids(&[child.id()])
     }
 
     /// Suspend a child process group (Unix: send SIGSTOP to -pgid, fallback to pid).
     #[cfg(unix)]
     pub fn suspend_child(child: &mut Child) -> Result<()> {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const SIGSTOP: i32 = 17;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
         const SIGSTOP: i32 = 19;
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;
@@ -565,6 +721,21 @@ mod platform {
     /// Resume a child process group (Unix: send SIGCONT to -pgid, fallback to pid).
     #[cfg(unix)]
     pub fn resume_child(child: &mut Child) -> Result<()> {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const SIGCONT: i32 = 19;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
         const SIGCONT: i32 = 18;
         extern "C" {
             fn kill(pid: i32, sig: i32) -> i32;

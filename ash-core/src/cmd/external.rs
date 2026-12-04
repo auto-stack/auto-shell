@@ -1018,6 +1018,524 @@ fn libc_restore_sigint() {
     }
 }
 
+/// Outcome of waiting on a foreground external process (PLAN-095).
+#[derive(Debug)]
+pub enum ForegroundOutcome {
+    /// Process exited normally or via signal with the given exit code.
+    Exited(i32),
+    /// Process was suspended (Ctrl+Z / SIGTSTP) and is still alive.
+    Suspended(Child),
+}
+
+/// Outcome of a suspendable tailed external execution (PLAN-095).
+#[derive(Debug)]
+pub enum TailedOutcome {
+    /// Process finished (or was interrupted) with a normal command result.
+    Completed(Result<Option<String>>),
+    /// Process was suspended via Ctrl+Z while streaming output.
+    Suspended(Child),
+}
+
+/// Apply foreground child setup: restore SIGINT/SIGTSTP/SIGTTIN/SIGTTOU to SIG_DFL
+/// and place the child into its own process group (`setpgid(0, 0)`).
+#[cfg(unix)]
+fn prepare_foreground_child(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+    }
+    const SIG_DFL: usize = 0;
+    const SIGINT: i32 = 2;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    const SIGTSTP: i32 = 18;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    const SIGTSTP: i32 = 20;
+    const SIGTTIN: i32 = 21;
+    const SIGTTOU: i32 = 22;
+    unsafe {
+        cmd.pre_exec(move || {
+            setpgid(0, 0);
+            signal(SIGINT, SIG_DFL);
+            signal(SIGTSTP, SIG_DFL);
+            signal(SIGTTIN, SIG_DFL);
+            signal(SIGTTOU, SIG_DFL);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(windows)]
+fn prepare_foreground_child(_cmd: &mut std::process::Command) {}
+
+#[cfg(unix)]
+fn suspend_child_process(child: &Child) -> Result<()> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    const SIGSTOP: i32 = 17;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    const SIGSTOP: i32 = 19;
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let pid = child.id() as i32;
+    let ret = unsafe { kill(-pid, SIGSTOP) };
+    let ret = if ret != 0 {
+        unsafe { kill(pid, SIGSTOP) }
+    } else {
+        ret
+    };
+    if ret != 0 {
+        miette::bail!("failed to suspend process {}", child.id());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn suspend_process_threads(pid: u32) -> Result<()> {
+    extern "system" {
+        fn OpenThread(
+            dwDesiredAccess: u32,
+            bInheritHandle: i32,
+            dwThreadId: u32,
+        ) -> *mut std::ffi::c_void;
+        fn SuspendThread(hThread: *mut std::ffi::c_void) -> u32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        fn CreateToolhelp32Snapshot(dwFlags: u32, th32ProcessID: u32) -> *mut std::ffi::c_void;
+    }
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const TH32CS_SNAPTHREAD: u32 = 0x00000004;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ThreadEntry {
+        dwSize: u32,
+        cntUsage: u32,
+        th32ThreadID: u32,
+        th32OwnerProcessID: u32,
+        tpBasePri: i32,
+        tpDeltaPri: i32,
+        dwFlags: u32,
+    }
+
+    extern "system" {
+        fn Thread32First(hSnapshot: *mut std::ffi::c_void, lpte: *mut ThreadEntry) -> i32;
+        fn Thread32Next(hSnapshot: *mut std::ffi::c_void, lpte: *mut ThreadEntry) -> i32;
+    }
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() {
+        miette::bail!("failed to create thread snapshot");
+    }
+
+    let mut entry = ThreadEntry {
+        dwSize: std::mem::size_of::<ThreadEntry>() as u32,
+        cntUsage: 0,
+        th32ThreadID: 0,
+        th32OwnerProcessID: 0,
+        tpBasePri: 0,
+        tpDeltaPri: 0,
+        dwFlags: 0,
+    };
+
+    let mut suspended = 0u32;
+    if unsafe { Thread32First(snapshot, &mut entry) } != 0 {
+        loop {
+            if entry.th32OwnerProcessID == pid && entry.th32ThreadID != 0 {
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if !thread.is_null() {
+                    unsafe {
+                        SuspendThread(thread);
+                        CloseHandle(thread);
+                    }
+                    suspended += 1;
+                }
+            }
+            entry.dwSize = std::mem::size_of::<ThreadEntry>() as u32;
+            if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snapshot) };
+    if suspended == 0 {
+        miette::bail!("no threads found for process {}", pid);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn poll_console_ctrl_z() -> bool {
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const KEY_EVENT: u16 = 0x0001;
+    const VK_Z: u16 = 0x5A;
+    const RIGHT_CTRL_PRESSED: u32 = 0x0004;
+    const LEFT_CTRL_PRESSED: u32 = 0x0008;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    union KeyChar {
+        unicode_char: u16,
+        ascii_char: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct KeyEventRecord {
+        b_key_down: i32,
+        w_repeat_count: u16,
+        w_virtual_key_code: u16,
+        w_virtual_scan_code: u16,
+        u_char: KeyChar,
+        dw_control_key_state: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    union EventUnion {
+        key_event: KeyEventRecord,
+        padding: [u32; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct InputRecord {
+        event_type: u16,
+        _pad: u16,
+        event: EventUnion,
+    }
+
+    extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+        fn GetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, lpMode: *mut u32) -> i32;
+        fn PeekConsoleInputW(
+            hConsoleInput: *mut std::ffi::c_void,
+            lpBuffer: *mut InputRecord,
+            nLength: u32,
+            lpNumberOfEventsRead: *mut u32,
+        ) -> i32;
+        fn ReadConsoleInputW(
+            hConsoleInput: *mut std::ffi::c_void,
+            lpBuffer: *mut InputRecord,
+            nLength: u32,
+            lpNumberOfEventsRead: *mut u32,
+        ) -> i32;
+    }
+
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == (-1isize as *mut std::ffi::c_void) {
+        return false;
+    }
+    let mut mode = 0u32;
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return false;
+    }
+
+    let mut buf: [InputRecord; 16] = unsafe { std::mem::zeroed() };
+    let mut read = 0u32;
+    if unsafe { PeekConsoleInputW(handle, buf.as_mut_ptr(), 16, &mut read) } == 0 || read == 0 {
+        return false;
+    }
+
+    for i in 0..(read as usize) {
+        let rec = buf[i];
+        if rec.event_type == KEY_EVENT {
+            let ke = unsafe { rec.event.key_event };
+            let ctrl = (ke.dw_control_key_state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0;
+            if ke.b_key_down != 0 && ke.w_virtual_key_code == VK_Z && ctrl {
+                // Consume events up to and including this Ctrl+Z key-down
+                let mut discard: [InputRecord; 16] = unsafe { std::mem::zeroed() };
+                let mut discarded = 0u32;
+                let _ = unsafe {
+                    ReadConsoleInputW(handle, discard.as_mut_ptr(), (i + 1) as u32, &mut discarded)
+                };
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Wait on a foreground child process, supporting real Ctrl+Z suspension (PLAN-095).
+pub fn wait_foreground_child(
+    mut child: Child,
+    monitor_ctrl_z: bool,
+    poll_external_suspend: &dyn Fn() -> bool,
+) -> Result<ForegroundOutcome> {
+    #[cfg(unix)]
+    {
+        let _ = monitor_ctrl_z;
+        const WUNTRACED: i32 = 2;
+        const EINTR: i32 = 4;
+        extern "C" {
+            fn isatty(fd: i32) -> i32;
+            fn getpgrp() -> i32;
+            fn tcsetpgrp(fd: i32, pgrp: i32) -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        }
+        struct TerminalFgGuard {
+            shell_pgid: i32,
+            active: bool,
+        }
+        impl Drop for TerminalFgGuard {
+            fn drop(&mut self) {
+                if self.active {
+                    unsafe {
+                        tcsetpgrp(0, self.shell_pgid);
+                    }
+                }
+            }
+        }
+        let pid = child.id() as i32;
+        let tty = unsafe { isatty(0) != 0 };
+        let shell_pgid = if tty { unsafe { getpgrp() } } else { 0 };
+        let _tty_guard = if tty {
+            let ok = unsafe { tcsetpgrp(0, pid) == 0 };
+            TerminalFgGuard {
+                shell_pgid,
+                active: ok,
+            }
+        } else {
+            TerminalFgGuard {
+                shell_pgid: 0,
+                active: false,
+            }
+        };
+
+        loop {
+            if poll_external_suspend() {
+                let _ = suspend_child_process(&child);
+                return Ok(ForegroundOutcome::Suspended(child));
+            }
+            let mut status: i32 = 0;
+            let ret = unsafe { waitpid(pid, &mut status, WUNTRACED) };
+            if ret < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(EINTR) {
+                    continue;
+                }
+                return Err(miette!("waitpid failed: {}", err));
+            }
+            // WIFSTOPPED(status): (status & 0xff) == 0x7f
+            if (status & 0xff) == 0x7f {
+                return Ok(ForegroundOutcome::Suspended(child));
+            }
+            // WIFEXITED(status): (status & 0x7f) == 0
+            if (status & 0x7f) == 0 {
+                return Ok(ForegroundOutcome::Exited((status >> 8) & 0xff));
+            }
+            // WIFSIGNALED(status)
+            return Ok(ForegroundOutcome::Exited(128 + (status & 0x7f)));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        loop {
+            if let Some(status) = child.try_wait().into_diagnostic()? {
+                return Ok(ForegroundOutcome::Exited(status.code().unwrap_or(-1)));
+            }
+            if poll_external_suspend() || (monitor_ctrl_z && poll_console_ctrl_z()) {
+                let _ = suspend_process_threads(child.id());
+                return Ok(ForegroundOutcome::Suspended(child));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+}
+
+/// Execute a foreground external command with real Ctrl+Z suspension support (PLAN-095).
+pub fn execute_external_foreground_with_env(
+    input: &str,
+    current_dir: &Path,
+    env: &ProcessEnv,
+    monitor_ctrl_z: bool,
+    poll_external_suspend: &dyn Fn() -> bool,
+) -> Result<ForegroundOutcome> {
+    let parts = parse_command(input);
+    if parts.is_empty() {
+        return Ok(ForegroundOutcome::Exited(0));
+    }
+    let cmd_name = &parts[0];
+    let args = &parts[1..];
+
+    let mut cmd = Command::new(cmd_name);
+    cmd.args(args).current_dir(current_dir);
+    env.apply_to(&mut cmd);
+    prepare_foreground_child(&mut cmd);
+
+    match cmd.spawn() {
+        Ok(child) => wait_foreground_child(child, monitor_ctrl_z, poll_external_suspend),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(windows)]
+            {
+                let ps_cmd = build_powershell_command(cmd_name, args);
+                let mut fb = Command::new("powershell");
+                fb.args(["-NoProfile", "-Command", &ps_cmd])
+                    .current_dir(current_dir);
+                env.apply_to(&mut fb);
+                prepare_foreground_child(&mut fb);
+                let child = fb.spawn().map_err(not_started)?;
+                return wait_foreground_child(child, monitor_ctrl_z, poll_external_suspend);
+            }
+            #[cfg(unix)]
+            {
+                for shell in &["sh", "bash", "zsh"] {
+                    let shell_cmd = build_posix_command(cmd_name, args);
+                    let mut fb = Command::new(shell);
+                    fb.arg("-c").arg(&shell_cmd).current_dir(current_dir);
+                    env.apply_to(&mut fb);
+                    prepare_foreground_child(&mut fb);
+                    if let Ok(child) = fb.spawn() {
+                        return wait_foreground_child(child, monitor_ctrl_z, poll_external_suspend);
+                    }
+                }
+                Err(not_started(e))
+            }
+        }
+        Err(e) => Err(not_started(e)),
+    }
+}
+
+/// Suspendable variant of `execute_external_tailed_with_env` for REPL tail mode (PLAN-095).
+pub fn execute_external_tailed_suspendable_with_env(
+    input: &str,
+    current_dir: &Path,
+    tx: &std::sync::mpsc::Sender<String>,
+    env: &ProcessEnv,
+    poll_suspend: &dyn Fn() -> bool,
+    poll_interrupt: &dyn Fn() -> bool,
+) -> TailedOutcome {
+    let parts = parse_command(input);
+    if parts.is_empty() {
+        return TailedOutcome::Completed(Ok(None));
+    }
+    let cmd_name = &parts[0];
+    let args = &parts[1..];
+
+    let mut cmd = Command::new(cmd_name);
+    cmd.args(args)
+        .current_dir(current_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    env.apply_to(&mut cmd);
+    prepare_foreground_child(&mut cmd);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            #[cfg(windows)]
+            {
+                if let Ok(ps_result) =
+                    try_execute_powershell(cmd_name, args, current_dir, false, env)
+                {
+                    return TailedOutcome::Completed(Ok(ps_result));
+                }
+            }
+            #[cfg(unix)]
+            {
+                for shell in &["sh", "bash", "zsh"] {
+                    if let Ok(shell_result) =
+                        try_execute_with_shell(cmd_name, args, current_dir, shell, false, env)
+                    {
+                        return TailedOutcome::Completed(Ok(shell_result));
+                    }
+                }
+            }
+            return TailedOutcome::Completed(Err(miette!("command not found: {}", cmd_name)));
+        }
+    };
+
+    // Reader threads keep draining until EOF even if `tx` is dropped (e.g. after suspend),
+    // preventing `BrokenPipe` when the child is later resumed with `bg`/`fg`.
+    let read_pipe = |rd: Option<Box<dyn Read + Send>>, tx: std::sync::mpsc::Sender<String>| {
+        std::thread::spawn(move || {
+            let mut collected = String::new();
+            if let Some(rd) = rd {
+                for line in DecodedLines::new(BufReader::new(rd)).map_while(Result::ok) {
+                    let _ = tx.send(line.clone());
+                    collected.push_str(&line);
+                    collected.push('\n');
+                }
+            }
+            collected
+        })
+    };
+    let stdout_handle = read_pipe(
+        child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        tx.clone(),
+    );
+    let stderr_handle = read_pipe(
+        child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
+        tx.clone(),
+    );
+
+    loop {
+        if poll_interrupt() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return TailedOutcome::Completed(Err(miette!("Command interrupted (Ctrl+C)")));
+        }
+        if poll_suspend() {
+            #[cfg(unix)]
+            let _ = suspend_child_process(&child);
+            #[cfg(windows)]
+            let _ = suspend_process_threads(child.id());
+            return TailedOutcome::Suspended(child);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let stdout_text = stdout_handle.join().unwrap_or_default();
+                let stderr_text = stderr_handle.join().unwrap_or_default();
+                if status.success() {
+                    let combined = format!("{stdout_text}{stderr_text}");
+                    let trimmed = combined.trim();
+                    if trimmed.is_empty() {
+                        return TailedOutcome::Completed(Ok(None));
+                    } else {
+                        return TailedOutcome::Completed(Ok(Some(trimmed.to_string())));
+                    }
+                } else {
+                    return TailedOutcome::Completed(Err(miette!(
+                        "Command failed: {}",
+                        stderr_text.trim()
+                    )));
+                }
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => {
+                return TailedOutcome::Completed(Err(miette!("wait failed: {}", e)));
+            }
+        }
+    }
+}
+
 /// Apply SIGINT restoration pre_exec hook to a Command on Unix.
 #[cfg(unix)]
 fn restore_sigint_in_child(cmd: &mut std::process::Command) {

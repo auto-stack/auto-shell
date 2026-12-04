@@ -14,6 +14,7 @@ pub mod commands;
 pub mod subprocess;
 // `commands_less.rs` is the original `less`/`more` implementation (crossterm),
 // moved verbatim; `commands` re-exports it and adds `color`.
+mod commands_explore;
 mod commands_less;
 pub mod completions_reedline;
 /// Plan 070: the bottom-dynamic script editor modal (ratatui Inline viewport).

@@ -208,3 +208,73 @@ mod platform {
 }
 
 pub use platform::{init, CtrlCGuard};
+
+// ── Foreground Ctrl+Z / Ctrl+C job control requests (PLAN-095) ──────────
+
+static SUSPEND_REQUESTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Request suspension (Ctrl+Z) of the currently executing foreground child.
+pub fn request_suspend() {
+    SUSPEND_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Atomically consume a pending suspend request.
+pub fn take_suspend_request() -> bool {
+    SUSPEND_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// Clear any pending suspend request.
+pub fn clear_suspend_request() {
+    SUSPEND_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+/// Request interruption (Ctrl+C) of the currently executing tailed child.
+pub fn request_interrupt() {
+    INTERRUPT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// Atomically consume a pending interrupt request.
+pub fn take_interrupt_request() -> bool {
+    INTERRUPT_REQUESTED.swap(false, Ordering::SeqCst)
+}
+
+/// Clear any pending interrupt request.
+pub fn clear_interrupt_request() {
+    INTERRUPT_REQUESTED.store(false, Ordering::SeqCst);
+}
+
+/// Initialize interactive job control signals (Unix: ignore SIGTSTP/SIGTTIN/SIGTTOU
+/// in the shell process so background/foreground tty handoffs never suspend ASH).
+pub fn init_job_control() {
+    #[cfg(unix)]
+    {
+        const SIG_IGN: usize = 1;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        const SIGTSTP: i32 = 18;
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )))]
+        const SIGTSTP: i32 = 20;
+        const SIGTTIN: i32 = 21;
+        const SIGTTOU: i32 = 22;
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        unsafe {
+            signal(SIGTSTP, SIG_IGN);
+            signal(SIGTTIN, SIG_IGN);
+            signal(SIGTTOU, SIG_IGN);
+        }
+    }
+}

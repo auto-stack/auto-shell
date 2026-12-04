@@ -12,6 +12,11 @@ mod less {
     pub use crate::frontend::commands_less::*;
 }
 
+mod explore {
+    pub use crate::frontend::commands_explore::*;
+}
+
+pub use explore::ExploreCommand;
 pub use less::{LessCommand, MoreCommand};
 
 use crate::term::color::{detect_color_depth, resolve_fg, ColorDepth};
@@ -146,5 +151,6 @@ pub fn terminal_commands() -> Vec<Box<dyn Command>> {
         Box::new(LessCommand),
         Box::new(MoreCommand),
         Box::new(ColorCommand),
+        Box::new(ExploreCommand),
     ]
 }
