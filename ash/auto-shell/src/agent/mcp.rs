@@ -46,7 +46,8 @@ fn mcp_tools_list() -> Value {
                         "idle_timeout_ms": { "type": "integer", "description": "Optional output-idle timeout in ms" },
                         "max_output_bytes": { "type": "integer", "description": "Optional inline stdout byte budget" },
                         "max_lines": { "type": "integer", "description": "Optional inline stdout line budget" },
-                        "stdin_data": { "type": "string", "description": "Optional stdin payload for external commands" }
+                        "stdin_data": { "type": "string", "description": "Optional stdin payload for external commands" },
+                        "track_side_effects": { "type": "boolean", "description": "Optional flag to track created/modified/deleted files in cwd" }
                     },
                     "required": ["command"]
                 }
@@ -184,6 +185,58 @@ fn mcp_tools_list() -> Value {
                     },
                     "required": ["job_id"]
                 }
+            },
+            {
+                "name": "ash_checkpoint_create",
+                "description": "Create a transactional workspace snapshot (GitTree zero-index-pollution or DirCopy).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string", "description": "Optional human-readable label" },
+                        "root": { "type": "string", "description": "Optional root directory (defaults to session cwd)" }
+                    }
+                }
+            },
+            {
+                "name": "ash_checkpoint_list",
+                "description": "List all saved checkpoints in this session's checkpoint store.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
+                }
+            },
+            {
+                "name": "ash_checkpoint_diff",
+                "description": "Diff a saved checkpoint against the current filesystem state.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "checkpoint_id": { "type": "string", "description": "Checkpoint ID returned by ash_checkpoint_create" }
+                    },
+                    "required": ["checkpoint_id"]
+                }
+            },
+            {
+                "name": "ash_checkpoint_restore",
+                "description": "Restore files to a saved checkpoint state (subject to SecurityPolicy).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "checkpoint_id": { "type": "string", "description": "Checkpoint ID returned by ash_checkpoint_create" }
+                    },
+                    "required": ["checkpoint_id"]
+                }
+            },
+            {
+                "name": "ash_checkpoint_drop",
+                "description": "Delete a saved checkpoint snapshot from disk.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "checkpoint_id": { "type": "string", "description": "Checkpoint ID returned by ash_checkpoint_create" }
+                    },
+                    "required": ["checkpoint_id"]
+                }
             }
         ]
     })
@@ -211,6 +264,7 @@ fn call_tool(session: &mut AgentSession, name: &str, args: &Value) -> std::resul
                     .get("stdin_data")
                     .and_then(|v| v.as_str())
                     .map(String::from),
+                track_side_effects: args.get("track_side_effects").and_then(|v| v.as_bool()),
             };
             let res = session.run(cmd, Some(overrides));
             let is_err = !matches!(res.status, super::envelope::AgentStatus::Success);
@@ -357,6 +411,60 @@ fn call_tool(session: &mut AgentSession, name: &str, args: &Value) -> std::resul
                 Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
             }
         }
+        "ash_checkpoint_create" => {
+            let label = args.get("label").and_then(|v| v.as_str());
+            let root = args
+                .get("root")
+                .and_then(|v| v.as_str())
+                .map(std::path::PathBuf::from);
+            match session.checkpoint_create(label, root.as_deref()) {
+                Ok(info) => {
+                    let val = serde_json::to_value(&info).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_checkpoint_list" => match session.checkpoint_list() {
+            Ok(list) => Ok((json!({ "checkpoints": list }), false)),
+            Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+        },
+        "ash_checkpoint_diff" => {
+            let cp_id = args
+                .get("checkpoint_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'checkpoint_id'".to_string()))?;
+            match session.checkpoint_diff(cp_id) {
+                Ok(diff) => {
+                    let val = serde_json::to_value(&diff).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_checkpoint_restore" => {
+            let cp_id = args
+                .get("checkpoint_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'checkpoint_id'".to_string()))?;
+            match session.checkpoint_restore(cp_id) {
+                Ok(res) => {
+                    let val = serde_json::to_value(&res).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_checkpoint_drop" => {
+            let cp_id = args
+                .get("checkpoint_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'checkpoint_id'".to_string()))?;
+            match session.checkpoint_drop(cp_id) {
+                Ok(()) => Ok((json!({ "dropped": true, "checkpoint_id": cp_id }), false)),
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
         other => Err((-32602, format!("unknown tool: {other}"))),
     }
 }
@@ -477,6 +585,26 @@ pub fn handle_jsonrpc_message(session: &mut AgentSession, line: &str) -> Option<
             Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
         },
         "ash/job_kill" => match call_tool(session, "ash_job_kill", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/checkpoint_create" => match call_tool(session, "ash_checkpoint_create", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/checkpoint_list" => match call_tool(session, "ash_checkpoint_list", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/checkpoint_diff" => match call_tool(session, "ash_checkpoint_diff", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/checkpoint_restore" => match call_tool(session, "ash_checkpoint_restore", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/checkpoint_drop" => match call_tool(session, "ash_checkpoint_drop", &params) {
             Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
             Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
         },

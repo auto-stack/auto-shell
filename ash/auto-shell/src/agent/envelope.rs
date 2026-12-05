@@ -72,6 +72,19 @@ pub struct BinarySummary {
     pub sha256: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideEffects {
+    pub created: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+impl SideEffects {
+    pub fn is_empty(&self) -> bool {
+        self.created.is_empty() && self.modified.is_empty() && self.deleted.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentRunResult {
     pub schema_version: String,
@@ -86,6 +99,8 @@ pub struct AgentRunResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub binary_output: Option<BinarySummary>,
     pub output_handle: Option<OutputHandle>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side_effects: Option<SideEffects>,
     pub denial: Option<DenialInfo>,
     pub timing: TimingInfo,
     pub command_echo: String,

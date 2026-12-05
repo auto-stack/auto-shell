@@ -4,8 +4,9 @@
 > **约定**:立项时先读本文件取下一个可用编号,写计划文件的同时把本文件 +1
 > 并在同一次提交里入库;归档(移入 archive/)不改号。
 
-- 下一个可用编号:**099**
+- 下一个可用编号:**100**
 - 近期在册:
+  - 099 Phase 4A / 方向二：事务检查点（Git 零污染快照 + 非 Git 目录快照 `create/list/diff/restore/drop`）与 Envelope v2 `side_effects` 追踪 — [已归档](archive/099-agent-checkpoints-and-side-effects.md)
   - 098 Phase 1B / 方向二：一等后台作业句柄（`job_start/tail/wait/send/kill`）、二进制输出摘要（SHA-256）与脱敏/CLI 加固 — [已归档](archive/098-agent-managed-jobs-and-binary-hygiene.md)
   - 097 Phase 1A / 方向二：`ash agent` CLI、信封 v2、Spill-to-File 分页、AST 预检、防卡死脱敏与 Stdio MCP 持久会话 — [已归档](archive/097-agent-runtime-envelope-spill-and-mcp.md)
   - 096 Phase 0B / 方向一收官：`Command` 倒置、剩余文件命令流式沙箱加固与 `shell.rs` 模块化拆分 — [已归档](archive/096-phase0b-atom-primary-streaming-and-shell-split.md)
