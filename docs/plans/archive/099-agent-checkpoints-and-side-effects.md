@@ -1,8 +1,13 @@
 # PLAN-099: Phase 4A / 方向二 —— 事务检查点（`checkpoint create/list/diff/restore/drop`）与 Envelope v2 `side_effects` 追踪
 
-- **状态**: 进行中 (2026-12-05)
+- **状态**: 已完成并归档 (2026-12-05)
 - **分支**: `plan-099`
 - **工作区**: `.worktrees/plan-099`
+- **最终测试结果**:
+  - `ash-core --lib`: 411 passed; 0 failed
+  - `auto-shell` (`phase4a_checkpoints_and_side_effects` 5/5, `phase1b_agent_jobs_and_hygiene` 5/5, `phase1a_agent_runtime` 6/6, `phase0a_hardening` 3/3, `phase0b_streaming_and_sandbox` 3/3, `phase3a_engine` 6/6, `phase3b_shell` 4/4, `phase3c_closures_and_types` 6/6, `phase3d_job_control` 2/2): 40 passed; 0 failed
+  - `ash` (`phase1a_agent_cli_mcp` 4/4, `phase3d_explore_and_prompt` 3/3, `ace_script` 27/27, `command_result` 4/4): 38 passed; 0 failed
+  - 独立复审 (`Independent Plan Reviewer`): **PASS**（零 Critical/High/Medium 阻塞项）
 - **目标**: 落地设计 042 方向二（翼 B：AI Agent 确定性执行引擎）能力 9（事务性 Shell）：
   1. **Envelope v2 `SideEffects` (`ash/auto-shell/src/agent/envelope.rs`)**：
      - 新增 `SideEffects { created, modified, deleted }` 及 `#[serde(skip_serializing_if = "Option::is_none")] pub side_effects: Option<SideEffects>`。
