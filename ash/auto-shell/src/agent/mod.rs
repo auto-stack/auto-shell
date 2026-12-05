@@ -5,6 +5,7 @@
 //! redaction, and a persistent Stdio JSON-RPC 2.0 / MCP server.
 
 pub mod check;
+pub mod checkpoint;
 pub mod describe;
 pub mod envelope;
 pub mod exec;
@@ -12,7 +13,7 @@ pub mod jobs;
 pub mod mcp;
 pub mod spill;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,9 +23,13 @@ use crate::shell::{OutputHook, Shell};
 
 use self::check::check_command;
 use self::describe::{describe_policy, describe_tools};
+use self::checkpoint::{
+    capture_dir_snapshot, diff_snapshots, CheckpointDiffResult, CheckpointInfo,
+    CheckpointRestoreResult, CheckpointStore,
+};
 use self::envelope::{
     atom_to_structured_payload, AgentOutcome, AgentRunResult, AgentStatus, BinarySummary,
-    CheckDecision, CheckResult, ReadOutputResult, TimingInfo, AGENT_SCHEMA_VERSION,
+    CheckDecision, CheckResult, ReadOutputResult, SideEffects, TimingInfo, AGENT_SCHEMA_VERSION,
 };
 use self::exec::{run_external_agent_command, ExternalExecOptions, NON_INTERACTIVE_ENV};
 use self::jobs::{AgentJobManager, JobInfo, JobTailResult, JobWaitResult};
@@ -59,6 +64,8 @@ pub struct AgentConfig {
     pub isolate_env: bool,
     pub pass_env: Vec<String>,
     pub spill_dir: Option<PathBuf>,
+    pub checkpoint_dir: Option<PathBuf>,
+    pub track_side_effects: bool,
 }
 
 impl Default for AgentConfig {
@@ -74,6 +81,8 @@ impl Default for AgentConfig {
             isolate_env: true,
             pass_env: Vec::new(),
             spill_dir: None,
+            checkpoint_dir: None,
+            track_side_effects: false,
         }
     }
 }
@@ -85,6 +94,7 @@ pub struct RunOverrides {
     pub max_output_bytes: Option<usize>,
     pub max_lines: Option<usize>,
     pub stdin_data: Option<String>,
+    pub track_side_effects: Option<bool>,
 }
 
 /// Persistent stateful Agent session wrapping a `Shell` and `OutputSpillStore`.
@@ -92,6 +102,7 @@ pub struct AgentSession {
     pub shell: Shell,
     pub config: AgentConfig,
     pub spill_store: OutputSpillStore,
+    pub checkpoints: CheckpointStore,
     pub jobs: AgentJobManager,
     script_output_buf: Arc<Mutex<String>>,
 }
@@ -112,11 +123,16 @@ impl AgentSession {
             Some(dir) => OutputSpillStore::new(dir.clone()),
             None => OutputSpillStore::default_temp(),
         };
+        let checkpoints = match &config.checkpoint_dir {
+            Some(dir) => CheckpointStore::new(dir.clone()),
+            None => CheckpointStore::default_for_spill(spill_store.base_dir()),
+        };
 
         Self {
             shell,
             config,
             spill_store,
+            checkpoints,
             jobs: AgentJobManager::new(),
             script_output_buf,
         }
@@ -170,6 +186,32 @@ impl AgentSession {
         self.jobs.kill(job_id)
     }
 
+    pub fn checkpoint_create(
+        &self,
+        label: Option<&str>,
+        root: Option<&Path>,
+    ) -> Result<CheckpointInfo> {
+        let cwd = self.shell.pwd();
+        let target = root.unwrap_or(&cwd);
+        self.checkpoints.create(target, label)
+    }
+
+    pub fn checkpoint_list(&self) -> Result<Vec<CheckpointInfo>> {
+        self.checkpoints.list()
+    }
+
+    pub fn checkpoint_diff(&self, checkpoint_id: &str) -> Result<CheckpointDiffResult> {
+        self.checkpoints.diff(checkpoint_id)
+    }
+
+    pub fn checkpoint_restore(&self, checkpoint_id: &str) -> Result<CheckpointRestoreResult> {
+        self.checkpoints.restore(checkpoint_id, &self.shell.policy)
+    }
+
+    pub fn checkpoint_drop(&self, checkpoint_id: &str) -> Result<()> {
+        self.checkpoints.drop_checkpoint(checkpoint_id)
+    }
+
     /// Execute a command/pipeline in this persistent session, returning Envelope v2.
     pub fn run(&mut self, command: &str, overrides: Option<RunOverrides>) -> AgentRunResult {
         let start = Instant::now();
@@ -189,6 +231,7 @@ impl AgentSession {
                 structured: None,
                 binary_output: None,
                 output_handle: None,
+                side_effects: None,
                 denial: None,
                 timing: TimingInfo {
                     wall_ms: start.elapsed().as_millis() as u64,
@@ -217,6 +260,7 @@ impl AgentSession {
                 structured: None,
                 binary_output: None,
                 output_handle: None,
+                side_effects: None,
                 denial: first_denial,
                 timing: TimingInfo {
                     wall_ms: start.elapsed().as_millis() as u64,
@@ -228,6 +272,18 @@ impl AgentSession {
         let ov = overrides.unwrap_or_default();
         let max_bytes = ov.max_output_bytes.unwrap_or(self.config.max_output_bytes);
         let max_lines = ov.max_lines.unwrap_or(self.config.max_lines);
+        let track_se = ov
+            .track_side_effects
+            .unwrap_or(self.config.track_side_effects);
+        let before_root = self.shell.pwd();
+        let before_snap = if track_se {
+            Some(capture_dir_snapshot(
+                &before_root,
+                Some(self.spill_store.base_dir()),
+            ))
+        } else {
+            None
+        };
 
         // 2. Check if this is a single direct external command -> use anti-hang executor
         let mut raw_stdout = String::new();
@@ -305,6 +361,11 @@ impl AgentSession {
             }
         }
 
+        let side_effects = before_snap.map(|before| {
+            let after = capture_dir_snapshot(&before_root, Some(self.spill_store.base_dir()));
+            diff_snapshots(&before, &after)
+        });
+
         self.finalize_result(
             start,
             trimmed,
@@ -315,6 +376,7 @@ impl AgentSession {
             raw_stderr,
             structured,
             binary_output,
+            side_effects,
             max_bytes,
             max_lines,
         )
@@ -361,6 +423,7 @@ impl AgentSession {
             raw_stderr,
             None,
             None,
+            None,
             self.config.max_output_bytes,
             self.config.max_lines,
         )
@@ -378,6 +441,7 @@ impl AgentSession {
         raw_stderr: String,
         structured: Option<self::envelope::StructuredPayload>,
         binary_output: Option<BinarySummary>,
+        side_effects: Option<SideEffects>,
         max_bytes: usize,
         max_lines: usize,
     ) -> AgentRunResult {
@@ -422,6 +486,7 @@ impl AgentSession {
             structured,
             binary_output,
             output_handle,
+            side_effects,
             denial: None,
             timing: TimingInfo {
                 wall_ms: start.elapsed().as_millis() as u64,
@@ -447,6 +512,19 @@ fn parse_int_flag<T: std::str::FromStr>(
     })
 }
 
+fn parse_str_flag<'a>(
+    subcmd: &str,
+    flag: &str,
+    rest: &'a [String],
+    idx: usize,
+) -> std::result::Result<&'a str, i32> {
+    let Some(val) = rest.get(idx + 1) else {
+        eprintln!("ash agent {subcmd}: missing value for {flag}");
+        return Err(2);
+    };
+    Ok(val.as_str())
+}
+
 /// CLI entrypoint for `ash agent <subcommand>`.
 pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
     let sub = args.first().map(String::as_str).unwrap_or("");
@@ -457,8 +535,11 @@ pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
             let mut format = "compact";
             let mut i = 0;
             while i < rest.len() {
-                if rest[i] == "--format" && i + 1 < rest.len() {
-                    format = rest[i + 1].as_str();
+                if rest[i] == "--format" {
+                    match parse_str_flag("describe-tools", "--format", rest, i) {
+                        Ok(v) => format = v,
+                        Err(code) => return Ok(code),
+                    }
                     i += 2;
                 } else {
                     i += 1;
@@ -500,12 +581,18 @@ pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
                         }
                         i += 2;
                     }
-                    "--grep" if i + 1 < rest.len() => {
-                        grep = Some(rest[i + 1].clone());
+                    "--grep" => {
+                        match parse_str_flag("read-output", "--grep", rest, i) {
+                            Ok(v) => grep = Some(v.to_string()),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
-                    "--spill-dir" if i + 1 < rest.len() => {
-                        spill_dir = Some(PathBuf::from(&rest[i + 1]));
+                    "--spill-dir" => {
+                        match parse_str_flag("read-output", "--spill-dir", rest, i) {
+                            Ok(v) => spill_dir = Some(PathBuf::from(v)),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
                     other if output_id.is_none() && !other.starts_with('-') => {
@@ -569,13 +656,23 @@ pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
                         }
                         i += 2;
                     }
-                    "--pass-env" if i + 1 < rest.len() => {
-                        cfg.pass_env.push(rest[i + 1].clone());
+                    "--pass-env" => {
+                        match parse_str_flag("run", "--pass-env", rest, i) {
+                            Ok(v) => cfg.pass_env.push(v.to_string()),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
-                    "--spill-dir" if i + 1 < rest.len() => {
-                        cfg.spill_dir = Some(PathBuf::from(&rest[i + 1]));
+                    "--spill-dir" => {
+                        match parse_str_flag("run", "--spill-dir", rest, i) {
+                            Ok(v) => cfg.spill_dir = Some(PathBuf::from(v)),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
+                    }
+                    "--track-side-effects" => {
+                        cfg.track_side_effects = true;
+                        i += 1;
                     }
                     "--no-redact" => {
                         cfg.redact_secrets = false;
@@ -600,17 +697,149 @@ pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
                 AgentStatus::Denied | AgentStatus::Failed => res.exit_code.unwrap_or(1).max(1),
             })
         }
+        "checkpoint" => {
+            let action = rest.first().map(String::as_str).unwrap_or("");
+            let cp_rest = if rest.is_empty() { &[][..] } else { &rest[1..] };
+            let mut label: Option<String> = None;
+            let mut root: Option<PathBuf> = None;
+            let mut checkpoint_dir: Option<PathBuf> = None;
+            let mut cp_id: Option<String> = None;
+            let mut i = 0;
+            while i < cp_rest.len() {
+                match cp_rest[i].as_str() {
+                    "--label" => {
+                        match parse_str_flag("checkpoint", "--label", cp_rest, i) {
+                            Ok(v) => label = Some(v.to_string()),
+                            Err(code) => return Ok(code),
+                        }
+                        i += 2;
+                    }
+                    "--root" => {
+                        match parse_str_flag("checkpoint", "--root", cp_rest, i) {
+                            Ok(v) => root = Some(PathBuf::from(v)),
+                            Err(code) => return Ok(code),
+                        }
+                        i += 2;
+                    }
+                    "--checkpoint-dir" => {
+                        match parse_str_flag("checkpoint", "--checkpoint-dir", cp_rest, i) {
+                            Ok(v) => checkpoint_dir = Some(PathBuf::from(v)),
+                            Err(code) => return Ok(code),
+                        }
+                        i += 2;
+                    }
+                    other if cp_id.is_none() && !other.starts_with('-') => {
+                        cp_id = Some(other.to_string());
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            let mut cfg = AgentConfig::default();
+            cfg.checkpoint_dir = checkpoint_dir;
+            let session = AgentSession::new(shell, cfg);
+            match action {
+                "create" => match session.checkpoint_create(label.as_deref(), root.as_deref()) {
+                    Ok(info) => {
+                        println!("{}", serde_json::to_string(&info).unwrap());
+                        Ok(0)
+                    }
+                    Err(e) => {
+                        eprintln!("ash agent checkpoint create: {e}");
+                        Ok(1)
+                    }
+                },
+                "list" => match session.checkpoint_list() {
+                    Ok(list) => {
+                        println!("{}", serde_json::to_string(&list).unwrap());
+                        Ok(0)
+                    }
+                    Err(e) => {
+                        eprintln!("ash agent checkpoint list: {e}");
+                        Ok(1)
+                    }
+                },
+                "diff" => {
+                    let Some(id) = cp_id else {
+                        eprintln!("ash agent checkpoint diff: missing <checkpoint_id>");
+                        return Ok(2);
+                    };
+                    match session.checkpoint_diff(&id) {
+                        Ok(diff) => {
+                            println!("{}", serde_json::to_string(&diff).unwrap());
+                            Ok(0)
+                        }
+                        Err(e) => {
+                            eprintln!("ash agent checkpoint diff: {e}");
+                            Ok(1)
+                        }
+                    }
+                }
+                "restore" => {
+                    let Some(id) = cp_id else {
+                        eprintln!("ash agent checkpoint restore: missing <checkpoint_id>");
+                        return Ok(2);
+                    };
+                    match session.checkpoint_restore(&id) {
+                        Ok(res) => {
+                            println!("{}", serde_json::to_string(&res).unwrap());
+                            Ok(0)
+                        }
+                        Err(e) => {
+                            eprintln!("ash agent checkpoint restore: {e}");
+                            Ok(1)
+                        }
+                    }
+                }
+                "drop" => {
+                    let Some(id) = cp_id else {
+                        eprintln!("ash agent checkpoint drop: missing <checkpoint_id>");
+                        return Ok(2);
+                    };
+                    match session.checkpoint_drop(&id) {
+                        Ok(()) => {
+                            println!(
+                                "{}",
+                                serde_json::json!({ "dropped": true, "checkpoint_id": id })
+                            );
+                            Ok(0)
+                        }
+                        Err(e) => {
+                            eprintln!("ash agent checkpoint drop: {e}");
+                            Ok(1)
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("ash agent checkpoint: expected <create|list|diff|restore|drop>");
+                    Ok(2)
+                }
+            }
+        }
         "serve" => {
             let mut cfg = AgentConfig::default();
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "--spill-dir" if i + 1 < rest.len() => {
-                        cfg.spill_dir = Some(PathBuf::from(&rest[i + 1]));
+                    "--spill-dir" => {
+                        match parse_str_flag("serve", "--spill-dir", rest, i) {
+                            Ok(v) => cfg.spill_dir = Some(PathBuf::from(v)),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
-                    "--pass-env" if i + 1 < rest.len() => {
-                        cfg.pass_env.push(rest[i + 1].clone());
+                    "--pass-env" => {
+                        match parse_str_flag("serve", "--pass-env", rest, i) {
+                            Ok(v) => cfg.pass_env.push(v.to_string()),
+                            Err(code) => return Ok(code),
+                        }
+                        i += 2;
+                    }
+                    "--checkpoint-dir" => {
+                        match parse_str_flag("serve", "--checkpoint-dir", rest, i) {
+                            Ok(v) => cfg.checkpoint_dir = Some(PathBuf::from(v)),
+                            Err(code) => return Ok(code),
+                        }
                         i += 2;
                     }
                     _ => i += 1,
@@ -625,12 +854,14 @@ pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
             println!();
             println!("SUBCOMMANDS:");
             println!("  run <cmd>              Execute command and emit Envelope v2 JSON");
+            println!("                         (--track-side-effects to record created/modified/deleted)");
             println!("  check <cmd>            AST static pre-check against SecurityPolicy");
             println!("  read-output <id>       Paginate/grep spilled command output");
+            println!("  checkpoint <op>        Manage snapshots (create|list|diff|restore|drop)");
             println!("  describe-tools         Export registered command schemas (compact|mcp)");
             println!("  describe-policy        Export redacted SecurityPolicy summary");
             println!("  serve                  Run persistent Stdio JSON-RPC 2.0 / MCP server");
-            println!("                         (includes ash_job_start/list/status/tail/wait/send/kill)");
+            println!("                         (includes ash_job_* and ash_checkpoint_* tools)");
             Ok(0)
         }
         other => {

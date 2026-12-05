@@ -221,3 +221,85 @@ fn cli_agent_serve_mcp_background_job_wait_and_kill() {
     let status = child.wait().unwrap();
     assert!(status.success(), "ash agent serve should exit 0 on EOF");
 }
+
+
+#[test]
+fn cli_agent_checkpoint_roundtrip() {
+    let bin = env!("CARGO_BIN_EXE_ash");
+    let base = std::env::temp_dir().join(format!("ash-099-cli-{}", std::process::id()));
+    let work = base.join("work");
+    let cp_dir = base.join("cp_store");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("note.txt"), "initial").unwrap();
+
+    let work_str = work.to_string_lossy().to_string();
+    let cp_str = cp_dir.to_string_lossy().to_string();
+
+    let create = Command::new(bin)
+        .args([
+            "agent",
+            "checkpoint",
+            "create",
+            "--root",
+            &work_str,
+            "--checkpoint-dir",
+            &cp_str,
+            "--label",
+            "cli-test",
+        ])
+        .output()
+        .unwrap();
+    assert!(create.status.success(), "checkpoint create failed");
+    let created: serde_json::Value = serde_json::from_slice(&create.stdout).unwrap();
+    let cp_id = created["checkpoint_id"].as_str().unwrap().to_string();
+
+    std::fs::write(work.join("note.txt"), "mutated").unwrap();
+
+    let diff = Command::new(bin)
+        .args([
+            "agent",
+            "checkpoint",
+            "diff",
+            &cp_id,
+            "--checkpoint-dir",
+            &cp_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(diff.status.success());
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(diff_json["changed"], true);
+
+    let restore = Command::new(bin)
+        .args([
+            "agent",
+            "checkpoint",
+            "restore",
+            &cp_id,
+            "--checkpoint-dir",
+            &cp_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(restore.status.success());
+    assert_eq!(
+        std::fs::read_to_string(work.join("note.txt")).unwrap(),
+        "initial"
+    );
+
+    let drop_out = Command::new(bin)
+        .args([
+            "agent",
+            "checkpoint",
+            "drop",
+            &cp_id,
+            "--checkpoint-dir",
+            &cp_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(drop_out.status.success());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
