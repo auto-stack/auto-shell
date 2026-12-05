@@ -8,6 +8,11 @@ use std::io::{BufRead, BufReader, Write};
 use miette::{IntoDiagnostic, Result};
 use serde_json::{json, Value};
 
+use crate::cmd::commands::patch::apply_patch;
+use crate::cmd::commands::search::run_search_structured;
+use crate::cmd::commands::tree::run_tree_structured;
+use crate::cmd::ShellContext;
+
 use super::describe::{describe_policy, describe_tools};
 use super::{AgentSession, RunOverrides};
 
@@ -237,6 +242,52 @@ fn mcp_tools_list() -> Value {
                     },
                     "required": ["checkpoint_id"]
                 }
+            },
+            {
+                "name": "ash_search",
+                "description": "Cross-platform .gitignore-aware code search returning structured matches.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Regex or fixed-string search pattern" },
+                        "path": { "type": "string", "description": "Optional directory or file path (defaults to cwd)" },
+                        "glob": { "type": "string", "description": "Optional file glob filter (e.g. *.rs)" },
+                        "ignore_case": { "type": "boolean", "description": "Case-insensitive matching" },
+                        "fixed_strings": { "type": "boolean", "description": "Treat pattern as literal text" },
+                        "max_results": { "type": "integer", "description": "Maximum matches (default 200)" },
+                        "no_ignore": { "type": "boolean", "description": "Disable .gitignore filtering" }
+                    },
+                    "required": ["pattern"]
+                }
+            },
+            {
+                "name": "ash_tree",
+                "description": "Cross-platform .gitignore-aware directory tree with depth and entry budgets.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Optional directory path (defaults to cwd)" },
+                        "depth": { "type": "integer", "description": "Maximum directory depth (default 4)" },
+                        "max_entries": { "type": "integer", "description": "Maximum entries (default 200)" },
+                        "all": { "type": "boolean", "description": "Include hidden entries (except .git)" },
+                        "no_ignore": { "type": "boolean", "description": "Disable .gitignore filtering" }
+                    }
+                }
+            },
+            {
+                "name": "ash_patch",
+                "description": "Deterministic file search-and-replace guarded by SecurityPolicy.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file": { "type": "string", "description": "Target file path" },
+                        "old": { "type": "string", "description": "Exact text to replace" },
+                        "new": { "type": "string", "description": "Replacement text" },
+                        "all": { "type": "boolean", "description": "Replace all occurrences instead of requiring unique match" },
+                        "dry_run": { "type": "boolean", "description": "Validate without writing changes" }
+                    },
+                    "required": ["file", "old", "new"]
+                }
             }
         ]
     })
@@ -465,6 +516,94 @@ fn call_tool(session: &mut AgentSession, name: &str, args: &Value) -> std::resul
                 Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
             }
         }
+        "ash_search" => {
+            let pattern = args
+                .get("pattern")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'pattern'".to_string()))?;
+            let path_arg = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let glob_filter = args.get("glob").and_then(|v| v.as_str());
+            let ignore_case = args.get("ignore_case").and_then(|v| v.as_bool()).unwrap_or(false);
+            let fixed_strings = args.get("fixed_strings").and_then(|v| v.as_bool()).unwrap_or(false);
+            let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let no_ignore = args.get("no_ignore").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            if let Err(e) = session.shell.policy.check("search", &[], false) {
+                return Ok((json!({ "error": format!("{e}") }), true));
+            }
+            let resolved = match ShellContext::resolve_path(&session.shell, path_arg, false) {
+                Ok(p) => p,
+                Err(e) => return Ok((json!({ "error": format!("{e}") }), true)),
+            };
+            match run_search_structured(
+                &resolved,
+                pattern,
+                glob_filter,
+                ignore_case,
+                fixed_strings,
+                max_results,
+                !no_ignore,
+            ) {
+                Ok(out) => {
+                    let val = serde_json::to_value(&out).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_tree" => {
+            let path_arg = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+            let max_entries = args.get("max_entries").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let show_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let no_ignore = args.get("no_ignore").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            if let Err(e) = session.shell.policy.check("tree", &[], false) {
+                return Ok((json!({ "error": format!("{e}") }), true));
+            }
+            let resolved = match ShellContext::resolve_path(&session.shell, path_arg, false) {
+                Ok(p) => p,
+                Err(e) => return Ok((json!({ "error": format!("{e}") }), true)),
+            };
+            match run_tree_structured(&resolved, depth, max_entries, show_all, !no_ignore) {
+                Ok(out) => {
+                    let val = serde_json::to_value(&out).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
+        "ash_patch" => {
+            let file_arg = args
+                .get("file")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'file'".to_string()))?;
+            let old = args
+                .get("old")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'old'".to_string()))?;
+            let new = args
+                .get("new")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| (-32602, "missing string parameter 'new'".to_string()))?;
+            let replace_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            if let Err(e) = session.shell.policy.check("patch", &[], false) {
+                return Ok((json!({ "error": format!("{e}") }), true));
+            }
+            let resolved = match ShellContext::resolve_path(&session.shell, file_arg, true) {
+                Ok(p) => p,
+                Err(e) => return Ok((json!({ "error": format!("{e}") }), true)),
+            };
+            match apply_patch(&resolved, old, new, replace_all, dry_run) {
+                Ok(res) => {
+                    let val = serde_json::to_value(&res).map_err(|e| (-32603, e.to_string()))?;
+                    Ok((val, false))
+                }
+                Err(e) => Ok((json!({ "error": format!("{e}") }), true)),
+            }
+        }
         other => Err((-32602, format!("unknown tool: {other}"))),
     }
 }
@@ -605,6 +744,18 @@ pub fn handle_jsonrpc_message(session: &mut AgentSession, line: &str) -> Option<
             Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
         },
         "ash/checkpoint_drop" => match call_tool(session, "ash_checkpoint_drop", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/search" => match call_tool(session, "ash_search", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/tree" => match call_tool(session, "ash_tree", &params) {
+            Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
+            Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
+        },
+        "ash/patch" => match call_tool(session, "ash_patch", &params) {
             Ok((val, _)) => Some(jsonrpc_ok(req_id, val)),
             Err((code, msg)) => Some(jsonrpc_err(req_id, code, msg)),
         },

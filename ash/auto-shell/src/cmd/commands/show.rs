@@ -75,6 +75,95 @@ fn extension_of(path: &Path) -> Option<String> {
         .map(|e| e.to_ascii_lowercase())
 }
 
+/// Parse a 1-based inclusive line range spec (`10..20`, `10..=20`, `10..`, `..20`, `15`).
+pub fn parse_line_range(spec: &str) -> Result<(usize, Option<usize>)> {
+    let s = spec.trim();
+    if s.is_empty() {
+        miette::bail!("show: --lines range cannot be empty");
+    }
+    if let Some((left, right)) = s.split_once("..=") {
+        let start = if left.trim().is_empty() {
+            1
+        } else {
+            left.trim()
+                .parse::<usize>()
+                .map_err(|_| miette::miette!("show: invalid start line in '{spec}'"))?
+                .max(1)
+        };
+        let end = if right.trim().is_empty() {
+            None
+        } else {
+            Some(
+                right
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| miette::miette!("show: invalid end line in '{spec}'"))?,
+            )
+        };
+        if let Some(e) = end {
+            if e < start {
+                miette::bail!("show: end line {e} is less than start line {start}");
+            }
+        }
+        return Ok((start, end));
+    }
+    if let Some((left, right)) = s.split_once("..") {
+        let start = if left.trim().is_empty() {
+            1
+        } else {
+            left.trim()
+                .parse::<usize>()
+                .map_err(|_| miette::miette!("show: invalid start line in '{spec}'"))?
+                .max(1)
+        };
+        let end = if right.trim().is_empty() {
+            None
+        } else {
+            Some(
+                right
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| miette::miette!("show: invalid end line in '{spec}'"))?,
+            )
+        };
+        if let Some(e) = end {
+            if e < start {
+                miette::bail!("show: end line {e} is less than start line {start}");
+            }
+        }
+        return Ok((start, end));
+    }
+    let single = s
+        .parse::<usize>()
+        .map_err(|_| miette::miette!("show: invalid line number '{spec}'"))?
+        .max(1);
+    Ok((single, Some(single)))
+}
+
+/// Slice 1-based inclusive line range and optionally prefix line numbers.
+pub fn slice_lines(text: &str, range: Option<(usize, Option<usize>)>, numbered: bool) -> String {
+    let (start, end) = range.unwrap_or((1, None));
+    let mut out = String::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        if line_no < start {
+            continue;
+        }
+        if let Some(max_line) = end {
+            if line_no > max_line {
+                break;
+            }
+        }
+        if numbered {
+            out.push_str(&format!("{line_no:>4} | {line}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub struct ShowCommand;
 
 impl Command for ShowCommand {
@@ -89,6 +178,16 @@ impl Command for ShowCommand {
                 "as",
                 'a',
                 "Force a format: json | csv | text (default: infer from extension)",
+            )
+            .option_with_short(
+                "lines",
+                'L',
+                "1-based inclusive line range (e.g. 10..20, 10..=20, 10.., ..20, 15)",
+            )
+            .flag_with_short(
+                "number",
+                'n',
+                "Prefix output lines with 1-based line numbers",
             )
             .flag_with_short(
                 "pager",
@@ -136,6 +235,16 @@ impl Command for ShowCommand {
             }
         };
 
+        let range = match args.get_option("lines") {
+            Some(spec) => Some(parse_line_range(spec)?),
+            None => None,
+        };
+        let numbered = args.has_flag("number");
+        if range.is_some() || numbered {
+            let sliced = slice_lines(&text, range, numbered);
+            return Ok(PipelineData::from_text(sliced));
+        }
+
         let fmt = resolve_format(args, ext_hint.as_deref());
         let want_pager = args.has_flag("pager");
 
@@ -177,6 +286,13 @@ impl Command for ShowCommand {
         input: ash_core::pipeline::AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<ash_core::pipeline::AtomPipeline> {
+        // When --lines or --number is requested, return exact line-sliced text directly.
+        if args.get_option("lines").is_some() || args.has_flag("number") {
+            let legacy_in = atom_to_pipeline_data(input);
+            let legacy_out = self.run(args, legacy_in, shell)?;
+            return Ok(pipeline_data_to_atom(legacy_out));
+        }
+
         // ── Streaming path for code files in a pipeline ──
         //
         // When `show file.rs` is NOT the last command (e.g. `show file.rs |

@@ -81,5 +81,9 @@ pub fn describe_policy(shell: &Shell) -> Value {
     json!({
         "schema_version": AGENT_SCHEMA_VERSION,
         "policy": shell.policy.summarize(),
+        "os_sandbox": super::sandbox::probe_os_sandbox(
+            &shell.policy,
+            &super::sandbox::SandboxLimits::default(),
+        ),
     })
 }
