@@ -269,16 +269,43 @@ fn probe_linux_landlock_abi() -> i64 {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn apply_unix_pre_exec_sandbox(policy: Option<&SecurityPolicy>, limits: &SandboxLimits) {
-    apply_rlimits(limits);
-    if !limits.enforce_os_sandbox {
-        return;
+#[cfg(unix)]
+pub(crate) struct PreparedUnixSandbox {
+    limits: SandboxLimits,
+    enable_landlock: bool,
+    rw_paths: Vec<std::ffi::CString>,
+}
+
+#[cfg(unix)]
+pub(crate) fn prepare_unix_sandbox(
+    policy: Option<&SecurityPolicy>,
+    limits: &SandboxLimits,
+) -> PreparedUnixSandbox {
+    let mut enable_landlock = false;
+    let mut rw_paths = Vec::new();
+    if limits.enforce_os_sandbox {
+        if let Some(pol) = policy {
+            if pol.read_only || pol.sandbox_dir.is_some() || !pol.writable_roots.is_empty() {
+                enable_landlock = true;
+                for wr in effective_writable_roots(pol) {
+                    if let Ok(cstr) = std::ffi::CString::new(wr.as_os_str().as_encoded_bytes()) {
+                        rw_paths.push(cstr);
+                    }
+                }
+            }
+        }
     }
-    let Some(policy) = policy else {
-        return;
-    };
-    if !policy.read_only && policy.sandbox_dir.is_none() && policy.writable_roots.is_empty() {
+    PreparedUnixSandbox {
+        limits: limits.clone(),
+        enable_landlock,
+        rw_paths,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn apply_unix_pre_exec_sandbox(prepared: &PreparedUnixSandbox) {
+    apply_rlimits(&prepared.limits);
+    if !prepared.enable_landlock {
         return;
     }
 
@@ -318,6 +345,7 @@ pub(crate) fn apply_unix_pre_exec_sandbox(policy: Option<&SecurityPolicy>, limit
     }
     const O_PATH: i32 = 0o10000000;
     const O_CLOEXEC: i32 = 0o2000000;
+    const ROOT_PATH: &[u8] = b"/\0";
 
     unsafe {
         if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
@@ -336,11 +364,8 @@ pub(crate) fn apply_unix_pre_exec_sandbox(policy: Option<&SecurityPolicy>, limit
             return;
         }
 
-        let add_path_rule = |path: &std::path::Path, access: u64| {
-            let Ok(cstr) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-                return;
-            };
-            let fd = open(cstr.as_ptr(), O_PATH | O_CLOEXEC);
+        let add_raw_rule = |path_ptr: *const i8, access: u64| {
+            let fd = open(path_ptr, O_PATH | O_CLOEXEC);
             if fd >= 0 {
                 let rule = LandlockPathBeneathAttr {
                     allowed_access: access,
@@ -357,9 +382,9 @@ pub(crate) fn apply_unix_pre_exec_sandbox(policy: Option<&SecurityPolicy>, limit
             }
         };
 
-        add_path_rule(std::path::Path::new("/"), ACCESS_FS_READ);
-        for wr in effective_writable_roots(policy) {
-            add_path_rule(&wr, ACCESS_FS_ALL);
+        add_raw_rule(ROOT_PATH.as_ptr().cast(), ACCESS_FS_READ);
+        for wr in &prepared.rw_paths {
+            add_raw_rule(wr.as_ptr(), ACCESS_FS_ALL);
         }
 
         let _ = syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32);
@@ -368,9 +393,6 @@ pub(crate) fn apply_unix_pre_exec_sandbox(policy: Option<&SecurityPolicy>, limit
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-pub(crate) fn apply_unix_pre_exec_sandbox(
-    _policy: Option<&SecurityPolicy>,
-    limits: &SandboxLimits,
-) {
-    apply_rlimits(limits);
+pub(crate) fn apply_unix_pre_exec_sandbox(prepared: &PreparedUnixSandbox) {
+    apply_rlimits(&prepared.limits);
 }

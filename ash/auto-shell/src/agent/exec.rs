@@ -170,7 +170,7 @@ impl ProcessTreeGuard {
         info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if let Some(mem) = limits.max_memory_bytes {
             info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-            info.job_memory_limit = mem as usize;
+            info.job_memory_limit = usize::try_from(mem).unwrap_or(usize::MAX);
         }
         if let Some(procs) = limits.max_processes {
             if procs >= 1 {
@@ -378,14 +378,11 @@ pub fn run_external_agent_command(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let policy_clone = opts.policy.clone();
-        let limits_clone = opts.limits.clone();
+        let prepared_unix =
+            super::sandbox::prepare_unix_sandbox(opts.policy.as_ref(), &opts.limits);
         unsafe {
             cmd.pre_exec(move || {
-                super::sandbox::apply_unix_pre_exec_sandbox(
-                    policy_clone.as_ref(),
-                    &limits_clone,
-                );
+                super::sandbox::apply_unix_pre_exec_sandbox(&prepared_unix);
                 Ok(())
             });
         }

@@ -330,7 +330,6 @@ impl Command for TreeCommand {
                 Ok(AtomPipeline::from_atom(Atom::new(val, AtomType::Table)))
             }
             PipelineData::Text(t) => Ok(AtomPipeline::text(t)),
-            _ => Ok(AtomPipeline::empty()),
         }
     }
 }

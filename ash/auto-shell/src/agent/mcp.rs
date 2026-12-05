@@ -528,6 +528,9 @@ fn call_tool(session: &mut AgentSession, name: &str, args: &Value) -> std::resul
             let max_results = args.get("max_results").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
             let no_ignore = args.get("no_ignore").and_then(|v| v.as_bool()).unwrap_or(false);
 
+            if let Err(e) = session.shell.policy.check("search", &[], false) {
+                return Ok((json!({ "error": format!("{e}") }), true));
+            }
             let resolved = match ShellContext::resolve_path(&session.shell, path_arg, false) {
                 Ok(p) => p,
                 Err(e) => return Ok((json!({ "error": format!("{e}") }), true)),
@@ -555,6 +558,9 @@ fn call_tool(session: &mut AgentSession, name: &str, args: &Value) -> std::resul
             let show_all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
             let no_ignore = args.get("no_ignore").and_then(|v| v.as_bool()).unwrap_or(false);
 
+            if let Err(e) = session.shell.policy.check("tree", &[], false) {
+                return Ok((json!({ "error": format!("{e}") }), true));
+            }
             let resolved = match ShellContext::resolve_path(&session.shell, path_arg, false) {
                 Ok(p) => p,
                 Err(e) => return Ok((json!({ "error": format!("{e}") }), true)),
