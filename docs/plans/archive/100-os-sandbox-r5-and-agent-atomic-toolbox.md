@@ -1,8 +1,13 @@
 # PLAN-100: Phase 4B / 方向二 —— OS 级内核沙箱加固（R5）与跨平台 Agent 原子工具箱（`show --lines` / `tree` / `search` / `patch`）
 
-- **状态**: 进行中 (2026-12-05)
+- **状态**: 已完成并归档 (2026-12-05)
 - **分支**: `plan-100`
 - **工作区**: `.worktrees/plan-100`
+- **最终测试结果**:
+  - `ash-core --lib`: 411 passed; 0 failed
+  - `auto-shell`（含 `phase4b_sandbox_and_atomic_tools` 5/5、`phase4a_checkpoints_and_side_effects` 5/5、`phase1b_agent_jobs_and_hygiene` 5/5、`phase1a_agent_runtime` 6/6、`phase0a`–`3d`）：45 passed; 0 failed
+  - `ash` (`phase1a_agent_cli_mcp` 4/4, `phase3d_explore_and_prompt` 3/3, `ace_script` 27/27, `command_result` 4/4): 38 passed; 0 failed
+  - 独立复审 (`Independent Plan Reviewer`): 首次 `NEEDS_FIX`（1 Medium + 1 Low 警告）已全部修复并复测通过（21/21 passed，零新增警告）
 - **目标**: 落地设计 042 方向二（翼 B：AI Agent 确定性执行引擎）能力 5（OS 级内核沙箱 R5）与能力 10（跨平台 Agent 原子工具箱），并完成 PLAN-099 复审低优先级改进项：
   1. **OS 级内核沙箱加固 R5 (`agent/sandbox.rs`, `agent/exec.rs`, `agent/describe.rs`, `ash-core/src/security.rs`)**：
      - Windows：升级 `ProcessTreeGuard::attach_with_limits` 支持 Job Object 内存限额（`JOB_OBJECT_LIMIT_JOB_MEMORY`）与活动进程数限额（`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`），保留 `KILL_ON_JOB_CLOSE` 与失败回退保障。

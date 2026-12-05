@@ -264,7 +264,7 @@ ash 的**独特定位**：以“一核双翼”架构，成为唯一同时具备
 
 ### 当前主要差距（详见 [设计 042](../designs/042-next-stage-shell-and-agent-runtime.md)）
 - **方向一（人类交互终端翼 + 共享内核 Phase 0A/0B & Phase 2-3）已全部完成**：`Command::run_atom` 主契约倒置、全部文件命令流式与沙箱加固、`shell.rs` 模块化拆分及 CI 全量门禁已就位；仅余长期的 `pipeline_convert.rs` 彻底拆除与根 workspace 合并可随后续演进顺带收口。
-- **Agent 执行层（翼 B，替代 bash/pwsh）**：Phase 1A/1B 及 Phase 4A 已通过 PLAN-097/098/099 落地（`ash agent` CLI、结构化信封 v2、Token-Aware Spill-to-File 分页、AST 风险分级预检、双超时防卡死+整树强杀、凭据脱敏+环境变量隔离、Stdio MCP 持久会话、一等后台作业句柄 `ash_job_start/list/status/tail/wait/send/kill`、二进制输出 SHA-256 摘要、Git 零污染/非 Git 事务检查点 `checkpoint` 及 `side_effects` 追踪）；后续待推进 Phase 4 剩余项（OS 级内核沙箱 R5、Agent 原子工具箱与独立分发）。
+- **Agent 执行层（翼 B，替代 bash/pwsh）**：Phase 1A/1B 与 Phase 4A/4B 核心运行时及跨平台工具箱已通过 PLAN-097/098/099/100 全部落地（`ash agent` CLI、结构化信封 v2、Token-Aware Spill-to-File 分页、AST 风险分级预检、双超时防卡死+整树强杀、凭据脱敏+环境变量隔离、Stdio MCP 持久会话、一等后台作业句柄 `ash_job_*`、二进制输出 SHA-256 摘要、Git 零污染/非 Git 事务检查点 `checkpoint`、`side_effects` 追踪、OS 级内核沙箱 R5 及 `show --lines`/`tree`/`search`/`patch` 原子工具）；仅余长期的生态独立分发（`cargo install`/Homebrew/Scoop/Winget）与可选 `ash agent checkpoint` 更细粒度优化可按需演进。
 
 ---
 
