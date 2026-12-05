@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 
 use ash_core::cmd::encoding::decode_external_bytes;
 use ash_core::cmd::external::ProcessEnv;
+use ash_core::security::SecurityPolicy;
 
 use super::envelope::{AgentOutcome, BinarySummary};
+use super::sandbox::SandboxLimits;
 use super::spill::{is_binary_bytes, summarize_binary};
 
 /// Maximum raw bytes buffered per external invocation before stopping growth (16 MiB).
@@ -59,6 +61,8 @@ pub struct ExternalExecOptions {
     pub isolate_env: bool,
     pub pass_env: Vec<String>,
     pub stdin_data: Option<String>,
+    pub limits: SandboxLimits,
+    pub policy: Option<SecurityPolicy>,
 }
 
 impl Default for ExternalExecOptions {
@@ -69,6 +73,8 @@ impl Default for ExternalExecOptions {
             isolate_env: true,
             pass_env: Vec::new(),
             stdin_data: None,
+            limits: SandboxLimits::default(),
+            policy: None,
         }
     }
 }
@@ -96,8 +102,14 @@ unsafe impl Send for ProcessTreeGuard {}
 #[cfg(windows)]
 impl ProcessTreeGuard {
     pub(crate) fn attach(child: &Child) -> Self {
+        Self::attach_with_limits(child, &SandboxLimits::default())
+    }
+
+    pub(crate) fn attach_with_limits(child: &Child, limits: &SandboxLimits) -> Self {
         use std::os::windows::io::AsRawHandle;
         const JOB_OBJECT_EXTENDED_LIMIT_INFO: u32 = 9;
+        const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0008;
+        const JOB_OBJECT_LIMIT_JOB_MEMORY: u32 = 0x0200;
         const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
         #[repr(C)]
@@ -156,7 +168,17 @@ impl ProcessTreeGuard {
         }
         let mut info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
         info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok_info = unsafe {
+        if let Some(mem) = limits.max_memory_bytes {
+            info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.job_memory_limit = mem as usize;
+        }
+        if let Some(procs) = limits.max_processes {
+            if procs >= 1 {
+                info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                info.basic_limit_information.active_process_limit = procs;
+            }
+        }
+        let mut ok_info = unsafe {
             SetInformationJobObject(
                 handle,
                 JOB_OBJECT_EXTENDED_LIMIT_INFO,
@@ -164,6 +186,20 @@ impl ProcessTreeGuard {
                 std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
             )
         };
+        if ok_info == 0
+            && info.basic_limit_information.limit_flags != JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        {
+            info = unsafe { std::mem::zeroed() };
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            ok_info = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    (&info as *const JobObjectExtendedLimitInformation).cast(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+        }
         let ok_assign =
             unsafe { AssignProcessToJobObject(handle, child.as_raw_handle() as *mut _) };
         if ok_info == 0 || ok_assign == 0 {
@@ -204,6 +240,10 @@ pub(crate) struct ProcessTreeGuard;
 #[cfg(unix)]
 impl ProcessTreeGuard {
     pub(crate) fn attach(_child: &Child) -> Self {
+        Self
+    }
+
+    pub(crate) fn attach_with_limits(_child: &Child, _limits: &SandboxLimits) -> Self {
         Self
     }
 
@@ -304,14 +344,53 @@ pub fn run_external_agent_command(
     opts: &ExternalExecOptions,
     cancel: Option<&AtomicBool>,
 ) -> ExternalExecOutput {
+    #[cfg(target_os = "macos")]
+    let (eff_program, eff_args): (String, Vec<String>) = {
+        let needs_sbpl = opts.limits.enforce_os_sandbox
+            && opts.policy.as_ref().is_some_and(|p| {
+                p.read_only
+                    || p.no_network
+                    || p.sandbox_dir.is_some()
+                    || !p.writable_roots.is_empty()
+            })
+            && Path::new("/usr/bin/sandbox-exec").exists();
+        if needs_sbpl {
+            let profile = super::sandbox::build_seatbelt_profile(opts.policy.as_ref().unwrap());
+            let mut wrapped = vec!["-p".to_string(), profile, "--".to_string(), program.to_string()];
+            wrapped.extend(args.iter().cloned());
+            ("/usr/bin/sandbox-exec".to_string(), wrapped)
+        } else {
+            (program.to_string(), args.to_vec())
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (eff_program, eff_args) = (program.to_string(), args.to_vec());
+
     let mut cmd = configure_agent_command(
-        program,
-        args,
+        &eff_program,
+        &eff_args,
         cwd,
         proc_env,
         opts.isolate_env,
         &opts.pass_env,
     );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let policy_clone = opts.policy.clone();
+        let limits_clone = opts.limits.clone();
+        unsafe {
+            cmd.pre_exec(move || {
+                super::sandbox::apply_unix_pre_exec_sandbox(
+                    policy_clone.as_ref(),
+                    &limits_clone,
+                );
+                Ok(())
+            });
+        }
+    }
+
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     if opts.stdin_data.is_some() {
@@ -355,7 +434,7 @@ pub fn run_external_agent_command(
         }
     }
 
-    let tree_guard = ProcessTreeGuard::attach(&child);
+    let tree_guard = ProcessTreeGuard::attach_with_limits(&child, &opts.limits);
     let child_pid = child.id();
     let start = Instant::now();
     let last_activity_ms = Arc::new(AtomicU64::new(0));

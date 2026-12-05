@@ -35,7 +35,7 @@ pub const NETWORK_COMMANDS: &[&str] =
 /// (command-name level, Plan 008) blocks these. Path-level write interception
 /// is deferred to Plan 009 (`Shell::resolve_path` with `for_write`).
 pub const WRITE_COMMANDS: &[&str] =
-    &["rm", "mv", "cp", "mkdir", "touch", "ln", "tee", "truncate", "chmod", "chown"];
+    &["rm", "mv", "cp", "mkdir", "touch", "ln", "tee", "truncate", "chmod", "chown", "patch"];
 
 /// A centralized security policy. Stored on `Shell` and consulted before every
 /// command spawn/dispatch. All fields default to "off" — a freshly-constructed

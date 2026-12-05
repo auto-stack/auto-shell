@@ -479,6 +479,9 @@ impl Shell {
             reg.register(Box::new(commands::tail::TailCommand));
             reg.register(Box::new(commands::touch::TouchCommand));
             reg.register(Box::new(commands::find::FindCommand));
+            reg.register(Box::new(commands::tree::TreeCommand));
+            reg.register(Box::new(commands::search::SearchCommand));
+            reg.register(Box::new(commands::patch::PatchCommand));
             reg.register(Box::new(commands::glob::GlobCommand));
             reg.register(Box::new(commands::stat::StatCommand));
             reg.register(Box::new(commands::du::DuCommand));

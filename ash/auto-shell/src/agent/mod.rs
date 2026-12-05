@@ -11,6 +11,7 @@ pub mod envelope;
 pub mod exec;
 pub mod jobs;
 pub mod mcp;
+pub mod sandbox;
 pub mod spill;
 
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ use self::envelope::{
 };
 use self::exec::{run_external_agent_command, ExternalExecOptions, NON_INTERACTIVE_ENV};
 use self::jobs::{AgentJobManager, JobInfo, JobTailResult, JobWaitResult};
+use self::sandbox::SandboxLimits;
 use self::spill::{clean_output, redact_secrets, OutputSpillStore};
 
 /// In-memory OutputHook installed during `AgentSession` so script/host `>` prints
@@ -66,6 +68,7 @@ pub struct AgentConfig {
     pub spill_dir: Option<PathBuf>,
     pub checkpoint_dir: Option<PathBuf>,
     pub track_side_effects: bool,
+    pub sandbox_limits: SandboxLimits,
 }
 
 impl Default for AgentConfig {
@@ -83,6 +86,7 @@ impl Default for AgentConfig {
             spill_dir: None,
             checkpoint_dir: None,
             track_side_effects: false,
+            sandbox_limits: SandboxLimits::default(),
         }
     }
 }
@@ -277,10 +281,7 @@ impl AgentSession {
             .unwrap_or(self.config.track_side_effects);
         let before_root = self.shell.pwd();
         let before_snap = if track_se {
-            Some(capture_dir_snapshot(
-                &before_root,
-                Some(self.spill_store.base_dir()),
-            ))
+            capture_dir_snapshot(&before_root, Some(self.spill_store.base_dir()))
         } else {
             None
         };
@@ -308,6 +309,8 @@ impl AgentSession {
                 isolate_env: self.config.isolate_env,
                 pass_env: self.config.pass_env.clone(),
                 stdin_data: ov.stdin_data,
+                limits: self.config.sandbox_limits.clone(),
+                policy: Some(self.shell.policy.clone()),
             };
             let exec_out = run_external_agent_command(
                 program,
@@ -361,9 +364,9 @@ impl AgentSession {
             }
         }
 
-        let side_effects = before_snap.map(|before| {
-            let after = capture_dir_snapshot(&before_root, Some(self.spill_store.base_dir()));
-            diff_snapshots(&before, &after)
+        let side_effects = before_snap.and_then(|before| {
+            capture_dir_snapshot(&before_root, Some(self.spill_store.base_dir()))
+                .map(|after| diff_snapshots(&before, &after))
         });
 
         self.finalize_result(
@@ -673,6 +676,20 @@ pub fn run_cli(args: &[String], shell: Shell) -> Result<i32> {
                     "--track-side-effects" => {
                         cfg.track_side_effects = true;
                         i += 1;
+                    }
+                    "--max-memory-mb" => {
+                        match parse_int_flag::<u64>("run", "--max-memory-mb", rest, i) {
+                            Ok(mb) => cfg.sandbox_limits.max_memory_bytes = Some(mb.saturating_mul(1024 * 1024)),
+                            Err(code) => return Ok(code),
+                        }
+                        i += 2;
+                    }
+                    "--max-processes" => {
+                        match parse_int_flag::<u32>("run", "--max-processes", rest, i) {
+                            Ok(n) => cfg.sandbox_limits.max_processes = Some(n),
+                            Err(code) => return Ok(code),
+                        }
+                        i += 2;
                     }
                     "--no-redact" => {
                         cfg.redact_secrets = false;

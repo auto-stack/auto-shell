@@ -271,11 +271,17 @@ impl Drop for TempIndexGuard {
 fn git_write_temp_tree(root: &Path, base_dir: &Path) -> Result<(String, usize)> {
     let tmp = TempIndexGuard::new(base_dir);
 
-    let add_out = git_cmd(root)
-        .env("GIT_INDEX_FILE", &tmp.path)
-        .args(["add", "-A"])
-        .output()
-        .into_diagnostic()?;
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    let mut add_cmd = git_cmd(root);
+    add_cmd.env("GIT_INDEX_FILE", &tmp.path).args(["add", "-A"]);
+    if let Ok(rel_base) = canon_base.strip_prefix(&canon_root) {
+        let norm = normalize_rel_path(rel_base);
+        if !norm.is_empty() {
+            add_cmd.args(["--", ".", &format!(":!{norm}")]);
+        }
+    }
+    let add_out = add_cmd.output().into_diagnostic()?;
     if !add_out.status.success() {
         miette::bail!(
             "git add -A failed: {}",
@@ -699,16 +705,12 @@ pub struct DirectorySnapshot {
     entries: BTreeMap<String, FastFingerprint>,
 }
 
-pub fn capture_dir_snapshot(root: &Path, skip_dir: Option<&Path>) -> DirectorySnapshot {
+pub fn capture_dir_snapshot(root: &Path, skip_dir: Option<&Path>) -> Option<DirectorySnapshot> {
     let mut skips = Vec::new();
     if let Some(s) = skip_dir {
         skips.push(s.to_path_buf());
     }
-    let Ok(files) = collect_dir_files(root, &skips, MAX_FAST_TRACK_FILES) else {
-        return DirectorySnapshot {
-            entries: BTreeMap::new(),
-        };
-    };
+    let files = collect_dir_files(root, &skips, MAX_FAST_TRACK_FILES).ok()?;
     let mut entries = BTreeMap::new();
     for (rel, path) in files {
         let Ok(meta) = fs::metadata(&path) else {
@@ -735,7 +737,7 @@ pub fn capture_dir_snapshot(root: &Path, skip_dir: Option<&Path>) -> DirectorySn
             },
         );
     }
-    DirectorySnapshot { entries }
+    Some(DirectorySnapshot { entries })
 }
 
 pub fn diff_snapshots(before: &DirectorySnapshot, after: &DirectorySnapshot) -> SideEffects {
