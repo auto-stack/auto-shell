@@ -61,6 +61,7 @@ impl ScriptEntry {
 }
 
 /// Observe the old runtime itself, including calls outside script-file dispatch.
+#[allow(dead_code)]
 pub(crate) fn trace_autovm(event: &str) {
     use std::io::Write;
 

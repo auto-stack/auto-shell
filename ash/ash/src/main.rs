@@ -263,7 +263,7 @@ fn main() -> Result<()> {
                 println!("  --bash-compat     Render structured commands (ls/grep/wc/ps) as");
                 println!("                    bash-style plain text instead of a table");
                 println!("  --private         Start interactive REPL with in-memory private history");
-                println!("  --script-engine <name>  Script and REPL engine: av or autovm");
+                println!("  --script-engine <name>  Script and REPL engine: av (autovm is retired)");
                 println!(
                     "                    Default on this platform: {}",
                     default_cli_script_engine().as_str()
