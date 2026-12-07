@@ -269,7 +269,11 @@ impl AgentSession {
                 timing: TimingInfo {
                     wall_ms: start.elapsed().as_millis() as u64,
                 },
-                command_echo: trimmed.to_string(),
+                command_echo: if self.config.redact_secrets {
+                    redact_secrets(trimmed)
+                } else {
+                    trimmed.to_string()
+                },
             };
         }
 
@@ -450,9 +454,11 @@ impl AgentSession {
     ) -> AgentRunResult {
         let mut stdout = clean_output(&raw_stdout, self.config.strip_ansi);
         let mut stderr = clean_output(&raw_stderr, self.config.strip_ansi);
+        let mut command_echo = command_echo.to_string();
         if self.config.redact_secrets {
             stdout = redact_secrets(&stdout);
             stderr = redact_secrets(&stderr);
+            command_echo = redact_secrets(&command_echo);
         }
 
         let line_count = stdout.lines().count();
@@ -494,7 +500,7 @@ impl AgentSession {
             timing: TimingInfo {
                 wall_ms: start.elapsed().as_millis() as u64,
             },
-            command_echo: command_echo.to_string(),
+            command_echo,
         }
     }
 }

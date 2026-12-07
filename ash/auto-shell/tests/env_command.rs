@@ -167,3 +167,20 @@ fn env_prefix_quoted_value() {
     std::env::remove_var("ASH_IT_Q");
 }
 
+#[test]
+fn env_export_chain_and_or_fallback() {
+    let mut shell = Shell::new();
+    std::env::remove_var("ASH_CHAIN_ENV_TEST");
+    let out = shell
+        .execute_for_agent("export ASH_CHAIN_ENV_TEST=xyz987 && env", false, true)
+        .unwrap()
+        .unwrap_or_default();
+    assert!(out.contains("ASH_CHAIN_ENV_TEST"), "missing var in env table: {out}");
+    assert!(out.contains("xyz987"), "missing value in env table: {out}");
+    std::env::remove_var("ASH_CHAIN_ENV_TEST");
+
+    let or_out = shell.execute_for_agent("false || echo fallback_ok", false, true).unwrap();
+    assert_eq!(shell.last_exit_code(), 0);
+    assert!(or_out.as_deref().unwrap_or("").contains("fallback_ok"));
+}
+

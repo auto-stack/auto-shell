@@ -8,6 +8,7 @@ impl Shell {
         let mut last_success = true;
         let mut final_output: Option<String> = None;
         let mut prev_op: Option<ChainOp> = None;
+        let mut last_err: Option<miette::Report> = None;
 
         for (pipe_stages, next_op) in groups {
             let skip = match prev_op {
@@ -20,17 +21,46 @@ impl Shell {
                 continue;
             }
 
-            let output = if pipe_stages.len() == 1 {
-                self.execute_single_command(&pipe_stages[0].command)?
+            self.last_exit_code = 0;
+            let res = if pipe_stages.len() == 1 {
+                self.execute_simple_command(&pipe_stages[0].command)
             } else {
-                self.execute_pipeline_stages_with_auto(pipe_stages)?
+                self.execute_pipeline_stages_with_auto(pipe_stages)
             };
-            if let Some(ref s) = output {
-                print_command_output(s);
+            match res {
+                Ok(output) => {
+                    if self.last_denial.is_some() {
+                        return Ok(None);
+                    }
+                    if let Some(ref s) = output {
+                        print_command_output(s);
+                    }
+                    final_output = output;
+                    last_success = self.last_exit_code == 0;
+                    if last_success {
+                        last_err = None;
+                    }
+                }
+                Err(e) => {
+                    let is_security = e.chain().any(|c| {
+                        c.downcast_ref::<ash_core::security::DeniedReason>()
+                            .is_some()
+                    });
+                    if is_security {
+                        return Err(e);
+                    }
+                    last_success = false;
+                    if self.last_exit_code == 0 {
+                        self.last_exit_code = 1;
+                    }
+                    last_err = Some(e);
+                }
             }
-            final_output = output;
-            last_success = self.last_exit_code == 0;
             prev_op = next_op.clone();
+        }
+
+        if let Some(err) = last_err {
+            return Err(err);
         }
 
         if self.bash_compat {

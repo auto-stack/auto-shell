@@ -67,6 +67,25 @@ fn get_text(input: PipelineData) -> Result<String> {
     }
 }
 
+/// Expand POSIX character ranges like `a-z`, `A-Z`, `0-9`.
+fn expand_tr_set(s: &str) -> Vec<char> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i] <= chars[i + 2] {
+            for c in chars[i]..=chars[i + 2] {
+                out.push(c);
+            }
+            i += 3;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Translate, squeeze, or delete characters
 pub fn tr_translate(
     text: &str,
@@ -76,10 +95,8 @@ pub fn tr_translate(
     squeeze: bool,
     complement: bool,
 ) -> String {
-    let set1_chars: Vec<char> = set1.chars().collect();
-    let set2_chars: Vec<char> = set2
-        .map(|s| s.chars().collect::<Vec<char>>())
-        .unwrap_or_default();
+    let set1_chars = expand_tr_set(set1);
+    let set2_chars = set2.map(expand_tr_set).unwrap_or_default();
 
     /// Look up translation for a character at given index in set1.
     /// If idx >= set2 len, reuse the last char of set2 (or no translation if set2 is empty).
@@ -212,5 +229,11 @@ mod tests {
     #[test]
     fn test_tr_no_change() {
         assert_eq!(tr_translate("hello", "x", Some("y"), false, false, false), "hello");
+    }
+
+    #[test]
+    fn test_tr_posix_range() {
+        assert_eq!(tr_translate("hello", "a-z", Some("A-Z"), false, false, false), "HELLO");
+        assert_eq!(tr_translate("abc123xyz", "0-9", None, true, false, false), "abcxyz");
     }
 }
