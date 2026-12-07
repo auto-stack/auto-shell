@@ -269,7 +269,11 @@ impl AgentSession {
                 timing: TimingInfo {
                     wall_ms: start.elapsed().as_millis() as u64,
                 },
-                command_echo: trimmed.to_string(),
+                command_echo: if self.config.redact_secrets {
+                    redact_secrets(trimmed)
+                } else {
+                    trimmed.to_string()
+                },
             };
         }
 

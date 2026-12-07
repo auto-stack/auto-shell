@@ -1054,7 +1054,9 @@ impl Shell {
                 "env" | "env.path"
                     if !trimmed.contains('|')
                         && !trimmed.contains("&&")
-                        && !trimmed.contains("||") =>
+                        && !trimmed.contains("||")
+                        && !trimmed.contains('>')
+                        && !trimmed.contains('<') =>
                 {
                     return self.cmd_env(&parts)
                 }

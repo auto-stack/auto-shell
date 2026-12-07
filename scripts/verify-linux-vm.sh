@@ -176,9 +176,13 @@ out="$(timeout 10 script -qec "bash -c '(sleep 0.3; printf \"echo pty_repl_ok\ne
 if [[ "$out" == *"pty_repl_ok"* ]]; then
   pass "PTY interactive REPL echo + exit"
 else
-  # Fallback: verify non-TTY exits cleanly without ENXIO spin
+  # Fallback: verify non-TTY exits cleanly without ENXIO spin or timeout (rc=124)
   nontty_out="$(timeout 3 "$ASH_BIN" </dev/null 2>&1)" && nrc=$? || nrc=$?
-  assert_not_contains "non-TTY REPL exits without spinning" "$nontty_out" "os error 6"
+  if [[ $nrc -ne 124 ]]; then
+    assert_not_contains "non-TTY REPL exits without spinning" "$nontty_out" "os error 6"
+  else
+    fail "non-TTY REPL exited before timeout" "nrc=124 (timed out)"
+  fi
 fi
 
 # explore --peek non-interactive
