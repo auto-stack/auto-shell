@@ -208,8 +208,9 @@ fn explicit_av_has_no_old_lifecycle_events_with_same_binary_positive_control() {
 
         let old = Sandbox::new();
         let result = ash(&old, &["--script-engine", "autovm", "-s"], Some(source));
-        assert_eq!((result.code, result.stdout.as_slice()), (0, &b"result\n"[..]));
-        assert_eq!(old.autovm_events(), ["initialize", "register", "dispatch"]);
+        assert_ne!(result.code, 0, "explicit autovm must be retired");
+        assert!(result.stderr.contains("ash.engine/autovm-retired"));
+        assert!(old.autovm_events().is_empty());
     });
 }
 
@@ -219,17 +220,18 @@ fn av_returns_the_last_expression_after_an_inline_separator() {
         let av = Sandbox::new();
         let old = Sandbox::new();
         let code = "1 + 2; 3 + 4";
-        for (engine, sandbox) in [("av", &av), ("autovm", &old)] {
-            let run = ash(sandbox, &["--script-engine", engine, "-c", code], None);
-            assert_eq!((run.code, run.stdout.as_slice(), run.stderr.as_str()), (0, &b"7\n"[..], ""));
-        }
+        let run = ash(&av, &["--script-engine", "av", "-c", code], None);
+        assert_eq!((run.code, run.stdout.as_slice(), run.stderr.as_str()), (0, &b"7\n"[..], ""));
+        let retired = ash(&old, &["--script-engine", "autovm", "-c", code], None);
+        assert_ne!(retired.code, 0);
+        assert!(retired.stderr.contains("ash.engine/autovm-retired"));
         let code = "let label = \"分;隔\"; print(label); 3 + 4; // end";
         let run = ash(&av, &["--script-engine", "av", "-c", code], None);
         assert_eq!((run.code, run.stdout.as_slice(), run.stderr.as_str()), (0, "分;隔\n7\n".as_bytes(), ""));
         let run = ash(&av, &["--script-engine", "av", "-c", "echo 分隔"], None);
         assert_eq!((run.code, run.stdout.as_slice()), (0, "分隔\n".as_bytes()));
         assert!(av.autovm_events().is_empty());
-        assert_eq!(old.autovm_events(), ["initialize", "register", "dispatch"]);
+        assert!(old.autovm_events().is_empty());
     });
 }
 
@@ -449,15 +451,10 @@ fn v05_default_engine_still_runs_the_pilot_script() {
             &["--script-engine", "autovm", "-s"],
             Some(PILOT_SCRIPT),
         );
-        assert_eq!(explicit.stdout, b"a.txt:b.txt\nmarker\n");
-        assert!(explicit.stderr.is_empty(), "stderr: {}", explicit.stderr);
-        assert_eq!(explicit.code, 0);
-        assert_eq!(
-            old.trace(),
-            ["engine=autovm entry=stdin outcome=ok"],
-        );
-        assert_eq!(old.autovm_events(), ["initialize", "register", "dispatch"]);
-        eprintln!("explicit AutoVM control: init/register/dispatch=1/1/1");
+        assert_ne!(explicit.code, 0, "explicit autovm must be retired");
+        assert!(explicit.stderr.contains("ash.engine/autovm-retired"));
+        assert!(old.trace().is_empty());
+        assert!(old.autovm_events().is_empty());
     });
 }
 
@@ -914,8 +911,8 @@ fn v02_permission_empty_query_and_errors_are_told_apart_without_fallback() {
                 Some("var out = system(\"touch marker.txt\")\nprint(\"unreachable\")\n"),
             );
             assert!(!sb.cwd.join("marker.txt").exists());
-            assert_eq!(control.stdout, b"unreachable\n");
-            assert_eq!(control.code, 0);
+            assert!(control.stderr.contains("ash.engine/autovm-retired"));
+            assert_ne!(control.code, 0);
 
             // Host failure: a command the shell cannot run ends the script the
             // same way, with the host's own text.
@@ -959,14 +956,13 @@ fn v02_permission_empty_query_and_errors_are_told_apart_without_fallback() {
                 error.stderr
             );
 
-            // Five dispatch records: four candidate scripts and the one control.
-            // Every candidate script went to `av` and to nothing else.
+            // Four dispatch records: all candidate scripts went to `av` and to nothing else
+            // (retired `autovm` refused before dispatch).
             let trace = sb.trace();
             assert_eq!(
                 trace,
                 vec![
                     "engine=av entry=stdin outcome=run/av.error",
-                    "engine=autovm entry=stdin outcome=ok",
                     "engine=av entry=stdin outcome=run/av.error",
                     "engine=av entry=stdin outcome=ok",
                     "engine=av entry=stdin outcome=bind/source.undefined",

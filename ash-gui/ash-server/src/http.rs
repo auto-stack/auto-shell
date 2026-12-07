@@ -125,12 +125,20 @@ async fn run_command(
     Json(body): Json<RunCommandBody>,
 ) -> impl IntoResponse {
     let parsed_engine = match body.script_engine.as_deref() {
+        Some("autovm") => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "ash.engine/autovm-retired: script_engine 'autovm' is retired; use 'av'"
+                    .to_string(),
+            )
+                .into_response();
+        }
         Some(raw) => match auto_shell::script_engine::ScriptEngine::parse(raw) {
             Some(eng) => Some(eng),
             None => {
                 return (
                     StatusCode::BAD_REQUEST,
-                    format!("invalid script_engine '{raw}'; expected 'autovm' or 'av'"),
+                    format!("invalid script_engine '{raw}'; expected 'av'"),
                 )
                     .into_response();
             }

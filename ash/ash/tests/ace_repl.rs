@@ -77,43 +77,25 @@ fn flattened(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Control: AutoVM runs an editor submission and returns to the
-/// prompt. The printed text is built at run time so the editor's echo of the
-/// script cannot satisfy the wait.
+/// Control: explicit `--script-engine autovm` is retired (PLAN-1274 CLI-05) and
+/// refuses by name before starting the REPL.
 #[test]
 fn explicit_autovm_runs_an_editor_submission() {
     timed("explicit_autovm_runs_an_editor_submission", || {
         let scratch = Scratch::new("control");
-        let child = ConsoleChild::spawn(
-            &ash_bin(), &["--script-engine", "autovm"], &scratch.cwd, &scratch.env(),
-        );
-        at_prompt(&child);
-        let before = scratch.trace().len();
-
-        child.submit(r#"print("repl-" + "smoke")"#);
+        let out = std::process::Command::new(ash_bin())
+            .args(["--script-engine", "autovm", "-c", "echo unreachable"])
+            .current_dir(&scratch.cwd)
+            .envs(scratch.env())
+            .output()
+            .expect("spawn ash --script-engine autovm");
+        assert!(!out.status.success(), "explicit autovm must fail non-zero");
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            child.wait_for("repl-smoke"),
-            "no output:\n{}",
-            child.screen()
+            stderr.contains("ash.engine/autovm-retired"),
+            "expected ash.engine/autovm-retired, got: {stderr}"
         );
-        assert!(
-            child.wait_for_prompt(),
-            "no prompt after the run:\n{}",
-            child.screen()
-        );
-
-        let trace = scratch.trace();
-        assert_eq!(
-            trace.len(),
-            before + 1,
-            "one dispatch for one submission: {trace:?}"
-        );
-        assert_eq!(
-            trace.last().map(String::as_str),
-            Some("engine=autovm entry=repl outcome=ok")
-        );
-        assert!(child.exit_code().is_none(), "the shell keeps running");
-        child.close();
+        assert!(scratch.trace().is_empty(), "zero dispatch on retired engine");
     });
 }
 

@@ -731,29 +731,8 @@ impl Shell {
     ///
     /// SAFETY: `self as *mut Shell` is dereferenced only on this thread, only
     /// while `run()` is executing. `begin_run`/`end_run` bracket the call.
-    pub(super) fn session_run(&mut self, code: &str) -> auto_lang_core::AutoResult<String> {
-        if self.script_engine != ScriptEngine::AutoVm {
-            return Err("AutoVM dispatch requires the autovm script engine".into());
-        }
-        let shell_ptr = self as *mut Shell;
-        let session = self.session.get_or_insert_with(|| {
-            crate::script_engine::trace_autovm("initialize");
-            let mut session = AutovmReplSession::new();
-            crate::script_engine::trace_autovm("register");
-            session.vm.set_host(self.host.shared());
-            session
-        });
-        unsafe { self.host.begin_run(shell_ptr); }
-        crate::script_engine::trace_autovm("dispatch");
-        let result = session.run(code);
-        self.host.end_run();
-        // Plan 011: if `exit(code)` was requested, the host recorded it and
-        // session.run surfaced an error. Treat it as a cooperative stop —
-        // swallow the error; the script loop / main.rs checks exit_requested.
-        if self.host.exit_requested() {
-            return Ok(String::new());
-        }
-        result
+    pub(super) fn session_run(&mut self, _code: &str) -> auto_lang_core::AutoResult<String> {
+        Err("ash.engine/autovm-retired: AutoVM script engine is retired; use `av`".into())
     }
 
     /// Execute an AutoLang expression using persistent interpreter
@@ -766,13 +745,9 @@ impl Shell {
                 RunOutcome::Failed(message) => Err(miette::miette!("{message}")),
             };
         }
-        match self.session_run(input) {
-            Ok(_) => {
-                let result = self.session.as_ref().and_then(AutovmReplSession::format_last_result).unwrap_or_default();
-                Ok(Some(result))
-            }
-            Err(e) => Err(miette::miette!("{}", e)),
-        }
+        Err(miette::miette!(
+            "ash.engine/autovm-retired: AutoVM script engine is retired; use `av`"
+        ))
     }
 
     /// Plan 029 §6.2: public wrapper over [`execute_auto`] for AI features.

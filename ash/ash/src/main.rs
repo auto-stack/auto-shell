@@ -379,9 +379,15 @@ fn script_engine_flag(args: &[String]) -> Result<ScriptEngine, String> {
     };
     let value = args
         .get(at + 1)
-        .ok_or("--script-engine: option requires an argument (autovm or av)")?;
+        .ok_or("--script-engine: option requires an argument (av)")?;
+    if value == "autovm" {
+        return Err(
+            "ash.engine/autovm-retired: `--script-engine autovm` is retired; use `av`"
+                .to_string(),
+        );
+    }
     ScriptEngine::parse(value).ok_or_else(|| {
-        format!("--script-engine: unknown engine `{value}` (expected `autovm` or `av`)")
+        format!("--script-engine: unknown engine `{value}` (expected `av`)")
     })
 }
 

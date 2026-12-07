@@ -1399,9 +1399,7 @@ impl Shell {
     /// Check if a name is a registered Auto function
     pub fn has_auto_function(&self, name: &str) -> bool {
         match self.script_engine {
-            ScriptEngine::AutoVm => self.session.as_ref().is_some_and(|session| {
-                session.functions().iter().any(|function| function == name)
-            }),
+            ScriptEngine::AutoVm => false,
             ScriptEngine::Av => self.av_session.has_function(name),
         }
     }

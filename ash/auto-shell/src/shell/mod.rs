@@ -9,7 +9,6 @@ use ash_core::parser::{
     parse_chain, parse_env_prefixes, parse_redirect, ChainOp, Redirect,
     StderrRedirect,
 };
-use auto_lang::autovm_persistent::AutovmReplSession;
 use auto_val::Value;
 use ash_core::pipeline::AtomPipeline;
 
@@ -165,7 +164,6 @@ pub(crate) enum AvCaptureError {
 pub struct Shell {
     current_dir: PathBuf,
     vars: ShellVars,
-    session: Option<AutovmReplSession>,
     av_session: Rc<AvSession>,
     pub(crate) av_prepared_cache: crate::script_engine_av::PreparedSessionCache,
     av_cancel: Option<Arc<AtomicBool>>,
@@ -587,7 +585,6 @@ impl Shell {
         let shell = Self {
             current_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
             vars: ShellVars::new(),
-            session: None,
             av_session: Rc::default(),
             av_prepared_cache: crate::script_engine_av::PreparedSessionCache::default(),
             av_cancel: None,
@@ -2988,9 +2985,9 @@ impl Shell {
                     continue;
                 }
 
-                // Priority: Auto VM vars > Shell vars > Env vars
+                // Priority: Auto VM vars (retired) > Shell vars > Env vars
                 let value = match self.script_engine {
-                    ScriptEngine::AutoVm => self.session.as_ref().and_then(|session| session.get_var_string(&name)),
+                    ScriptEngine::AutoVm => None,
                     ScriptEngine::Av => self.av_session.binding(&name).and_then(Carried::shell_text),
                 }
                     .or_else(|| self.vars.get_local(&name).cloned())

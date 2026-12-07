@@ -77,15 +77,17 @@ async fn recv_result(
 
 #[test]
 fn parse_script_engine_opt_accepts_valid_and_rejects_unknown_fail_closed() {
-    assert_eq!(parse_script_engine_opt(None), Ok(ScriptEngine::AutoVm));
-    assert_eq!(parse_script_engine_opt(Some("")), Ok(ScriptEngine::AutoVm));
+    assert_eq!(parse_script_engine_opt(None), Ok(ScriptEngine::Av));
+    assert_eq!(parse_script_engine_opt(Some("")), Ok(ScriptEngine::Av));
     assert_eq!(
         parse_script_engine_opt(Some("   ")),
-        Ok(ScriptEngine::AutoVm)
+        Ok(ScriptEngine::Av)
     );
-    assert_eq!(
-        parse_script_engine_opt(Some("autovm")),
-        Ok(ScriptEngine::AutoVm)
+    let retired_err = parse_script_engine_opt(Some("autovm"))
+        .expect_err("explicit autovm must be retired");
+    assert!(
+        retired_err.contains("ash.engine/autovm-retired"),
+        "expected ash.engine/autovm-retired, got: {retired_err}"
     );
     assert_eq!(parse_script_engine_opt(Some("av")), Ok(ScriptEngine::Av));
 

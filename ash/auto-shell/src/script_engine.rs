@@ -9,10 +9,10 @@
 /// Which engine evaluates script-mode Auto source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScriptEngine {
-    /// The persistent AutoVM session — the historical path (`autovm`).
-    #[default]
+    /// The persistent AutoVM session — retired historical path (`autovm`).
     AutoVm,
-    /// The explicit ACE/AV candidate — PLAN-084's pilot path (`av`).
+    /// The ACE/AV lane — PLAN-1274 default (`av`).
+    #[default]
     Av,
 }
 
@@ -92,10 +92,10 @@ mod tests {
         }
     }
 
-    /// The default is the historical engine, and names round-trip.
+    /// The default is the ACE AV engine, and names round-trip.
     #[test]
     fn default_is_autovm_and_names_round_trip() {
-        assert_eq!(ScriptEngine::default(), ScriptEngine::AutoVm);
+        assert_eq!(ScriptEngine::default(), ScriptEngine::Av);
         for engine in [ScriptEngine::AutoVm, ScriptEngine::Av] {
             assert_eq!(ScriptEngine::parse(engine.as_str()), Some(engine));
         }

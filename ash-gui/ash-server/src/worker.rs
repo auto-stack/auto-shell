@@ -281,8 +281,11 @@ pub fn parse_script_engine_opt(raw: Option<&str>) -> Result<auto_shell::script_e
     match raw {
         None => Ok(auto_shell::script_engine::ScriptEngine::default()),
         Some(s) if s.trim().is_empty() => Ok(auto_shell::script_engine::ScriptEngine::default()),
+        Some("autovm") => Err(format!(
+            "ash.engine/autovm-retired: {SCRIPT_ENGINE_ENV}='autovm' is retired; use 'av'"
+        )),
         Some(s) => auto_shell::script_engine::ScriptEngine::parse(s)
-            .ok_or_else(|| format!("invalid {SCRIPT_ENGINE_ENV} '{s}'; expected 'autovm' or 'av'")),
+            .ok_or_else(|| format!("invalid {SCRIPT_ENGINE_ENV} '{s}'; expected 'av'")),
     }
 }
 

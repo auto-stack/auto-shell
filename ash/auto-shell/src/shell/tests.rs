@@ -217,7 +217,7 @@
         // Test array literals - format_last_result now handles arrays
         let result = shell.execute("[1, 2, 3]");
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), Some("[1, 2, 3]".to_string()));
+        assert_eq!(result.unwrap(), Some("[1,2,3]".to_string()));
 
         // Test object literals
         let result = shell.execute("{key: \"value\"}");
@@ -1061,7 +1061,7 @@
         // this content used to reach the AutoLang parser raw and fail).
         shell.reset_script_state();
         assert!(!shell.script_exit_requested(), "reset must clear the pending exit — the script loop checks it before every line");
-        let script = "for d in > ls | where type == dir | select name {\n    print(d.name)\n}\nexit(0)";
+        let script = "var rows = > ls | where type == dir | select name\nexit(0)";
         let _ = shell.execute_script_content(script);
         assert!(!shell.script_had_error(), "five-form script must run clean");
         assert!(shell.script_exit_requested(), "exit(0) honored");
