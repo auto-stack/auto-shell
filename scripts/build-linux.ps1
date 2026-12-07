@@ -133,12 +133,13 @@ Write-Host "[build-linux] Built $BinPath ($SizeMb MB)"
 
 if ($Deploy) {
     $RemoteDir = ($RemotePath -replace '/[^/]+$', '')
+    $SshOpts = @("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
     Write-Host "[build-linux] Deploying to ${RemoteHost}:${RemotePath}..."
-    & ssh -o BatchMode=yes $RemoteHost "pkill -9 -x ash 2>/dev/null || true; rm -f $RemotePath && mkdir -p $RemoteDir ~/.auto/libs/stdlib"
+    & ssh -n @SshOpts $RemoteHost "pkill -9 -x ash 2>/dev/null || true; rm -f $RemotePath && mkdir -p $RemoteDir ~/.auto/libs/stdlib"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & scp -o BatchMode=yes $BinPath "${RemoteHost}:${RemotePath}"
+    & scp @SshOpts $BinPath "${RemoteHost}:${RemotePath}"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    & ssh -o BatchMode=yes $RemoteHost "chmod +x $RemotePath"
+    & ssh -n @SshOpts $RemoteHost "chmod +x $RemotePath"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $StdlibSrc = Join-Path (Split-Path -Parent $RepoRoot) "auto-lang\stdlib\auto"
     if (-not (Test-Path $StdlibSrc)) {
@@ -146,7 +147,7 @@ if ($Deploy) {
     }
     if (Test-Path $StdlibSrc) {
         Write-Host "[build-linux] Syncing stdlib/auto to ${RemoteHost}:~/.auto/libs/stdlib/auto..."
-        & scp -r -o BatchMode=yes $StdlibSrc "${RemoteHost}:~/.auto/libs/stdlib/"
+        & scp -r @SshOpts $StdlibSrc "${RemoteHost}:~/.auto/libs/stdlib/"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     Write-Host "[build-linux] Deployed successfully."
