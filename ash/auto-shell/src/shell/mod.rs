@@ -1051,7 +1051,13 @@ impl Shell {
                 {
                     return self.cmd_path(&parts)
                 }
-                "env" | "env.path" => return self.cmd_env(&parts),
+                "env" | "env.path"
+                    if !trimmed.contains('|')
+                        && !trimmed.contains("&&")
+                        && !trimmed.contains("||") =>
+                {
+                    return self.cmd_env(&parts)
+                }
                 "completions" => return self.cmd_completions(&parts),
                 // Plan 037 M2.2: `color` moved to the ash-tui crate and is
                 // registered as a `Command` via `Shell::register_commands`.
@@ -1129,28 +1135,31 @@ impl Shell {
             }
         }
 
-        // Create cmd parts
-        let parts: Vec<&str> = expanded.split_whitespace().collect();
+        self.execute_simple_command(&expanded)
+    }
 
-        if !parts.is_empty() && (parts[0] == "set" || parts[0] == "export" || parts[0] == "unset") {
-            // Handle variable management commands
-            self.execute_var_command(&parts)
-        } else if !parts.is_empty() && parts[0] == "use" {
-            // Handle module import
-            if parts.len() < 2 {
-                miette::bail!("use: missing module name");
+    /// Execute a single non-piped, non-chained command (variable/env builtins,
+    /// module import, navigation, or general command dispatch).
+    pub(super) fn execute_simple_command(&mut self, expanded: &str) -> Result<Option<String>> {
+        let parts: Vec<&str> = expanded.split_whitespace().collect();
+        if let Some(&first) = parts.first() {
+            match first {
+                "set" | "export" | "unset" => return self.execute_var_command(&parts),
+                "env" | "env.path" if !expanded.contains('>') && !expanded.contains('<') => {
+                    return self.cmd_env(&parts);
+                }
+                "use" => {
+                    if parts.len() < 2 {
+                        miette::bail!("use: missing module name");
+                    }
+                    return self.import_module(parts[1]);
+                }
+                "up" | "u" => return self.execute_up_command(&parts),
+                "b" => return self.execute_bookmark_command(&parts),
+                _ => {}
             }
-            self.import_module(parts[1])
-        } else if !parts.is_empty() && (parts[0] == "up" || parts[0] == "u") {
-            // Handle up (u) command
-            self.execute_up_command(&parts)
-        } else if !parts.is_empty() && parts[0] == "b" {
-            // Handle b (bookmark) command
-            self.execute_bookmark_command(&parts)
-        } else {
-            // Otherwise, execute as single shell command
-            self.execute_single_command(&expanded)
         }
+        self.execute_single_command(expanded)
     }
 
     /// Execute a single command (built-in, Auto function, or external)

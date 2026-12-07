@@ -17,8 +17,8 @@ impl Command for CutCommand {
     fn signature(&self) -> Signature {
         Signature::new("cut", "Remove sections from each line of text")
             .optional("file", "File to read (default: stdin)")
-            .flag_with_short("delimiter", 'd', "Field delimiter (default: TAB)")
-            .flag_with_short("fields", 'f', "Field list (e.g., 1,3 or 1-3)")
+            .option_with_short("delimiter", 'd', "Field delimiter (default: TAB)")
+            .option_with_short("fields", 'f', "Field list (e.g., 1,3 or 1-3)")
             .option_with_short("characters", 'c', "Character list (e.g., 1-3)")
             .option_with_short("bytes", 'b', "Byte list (e.g., 2-)")
             .flag_with_short("only-delimited", 's', "Suppress lines without the delimiter")
@@ -43,7 +43,7 @@ impl Command for CutCommand {
 
         // Plan 006 P0-3: -c / -b / -f are mutually exclusive (POSIX).
         let modes = [
-            args.has_flag("fields"),
+            args.get_option("fields").is_some(),
             args.get_option("characters").is_some(),
             args.get_option("bytes").is_some(),
         ];
@@ -65,26 +65,17 @@ impl Command for CutCommand {
 
         // -f : fields (existing path, unchanged). -s only meaningful with -f.
         let only_delimited = args.has_flag("only-delimited");
-        let delimiter = args.positional_or(1, "\t").to_string();
-        let delim = if args.has_flag("delimiter") {
-            args.positionals.get(1).map(|s| s.as_str()).unwrap_or("\t").to_string()
-        } else {
-            delimiter
-        };
+        let delim = args
+            .get_option("delimiter")
+            .map(|s| s.as_str())
+            .unwrap_or("\t");
+        let spec = args
+            .get_option("fields")
+            .map(|s| s.as_str())
+            .unwrap_or("1");
+        let field_indices = parse_field_list(spec)?;
 
-        let fields_spec = args
-            .positionals
-            .iter()
-            .skip(1) // skip the file path (first positional)
-            .filter(|s| s.as_str() != delim.as_str())
-            .find(|s| {
-                s.contains(',') || s.contains('-') || s.chars().all(|c| c.is_ascii_digit())
-            })
-            .cloned();
-        let spec = fields_spec.unwrap_or_else(|| "1".to_string());
-        let field_indices = parse_field_list(&spec)?;
-
-        let result = cut_fields(&text, &delim, &field_indices, only_delimited);
+        let result = cut_fields(&text, delim, &field_indices, only_delimited);
         Ok(AtomPipeline::from_atom(Atom::new(Value::str(&result), AtomType::Text)))
     }
 }
@@ -339,5 +330,26 @@ mod tests {
         // Requesting byte position 3 lands inside 'é' (not a boundary) → skipped.
         let r = parse_ranges("1,3,5").unwrap();
         assert_eq!(cut_bytes("héllo", &r, "1,3,5"), "hl");
+    }
+
+    #[test]
+    fn test_cut_command_short_options_d_and_f() {
+        let cmd = CutCommand;
+        let args = vec![
+            "-d".to_string(),
+            ":".to_string(),
+            "-f".to_string(),
+            "2".to_string(),
+        ];
+        let parsed = crate::cmd::parser::parse_args(&cmd.signature(), &args).unwrap();
+        assert_eq!(parsed.get_option("delimiter").map(String::as_str), Some(":"));
+        assert_eq!(parsed.get_option("fields").map(String::as_str), Some("2"));
+        let out = cut_fields(
+            "a:b:c",
+            parsed.get_option("delimiter").map(String::as_str).unwrap_or("\t"),
+            &parse_field_list(parsed.get_option("fields").map(String::as_str).unwrap_or("1")).unwrap(),
+            parsed.has_flag("only-delimited"),
+        );
+        assert_eq!(out, "b");
     }
 }

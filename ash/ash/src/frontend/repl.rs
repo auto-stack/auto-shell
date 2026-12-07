@@ -578,7 +578,10 @@ impl Repl {
                 Ok(Signal::Success(l)) => l.trim().to_string(),
                 Ok(Signal::CtrlD) => break,          // Ctrl-D exits chat
                 Ok(Signal::CtrlC) => continue,       // Ctrl-C: new prompt, stay in chat
-                Err(_) => continue,
+                Err(err) => {
+                    eprintln!("Error: {}", err);
+                    break;
+                }
             };
 
             // Exit prefixes: Esc (\x14), F1/F2/F3 (\x11/\x12/\x13). Save,
@@ -1563,8 +1566,17 @@ impl Repl {
                     continue;
                 }
                 Err(err) => {
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::NotFound
+                    ) || err.raw_os_error() == Some(6)
+                    {
+                        break;
+                    }
                     eprintln!("Error: {}", err);
-                    continue;
+                    break;
                 }
             }
         }
