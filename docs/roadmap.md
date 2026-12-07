@@ -1,7 +1,7 @@
 # ash RoadMap
 
 **版本**: v0.5 → v1.0
-**最后更新**: 2026-12-04
+**最后更新**: 2026-12-07
 **状态**: 战略路线图（活文档，随进展更新）
 **下一阶段总设计**: [设计 042 · 对标 Fish/Nushell 与 AI Agent 执行引擎](../designs/042-next-stage-shell-and-agent-runtime.md)
 
@@ -55,9 +55,9 @@ ash 的独特定位：唯一同时具备 **跨平台 + 结构化输出 + 沙盒�
 
 AV 是 AutoShell 的长期默认脚本执行层。PLAN-085 已交 Windows 显式 AV 的全入口接管，PLAN-986 的 Windows x64 CLI 默认候选已通过隔离安装验证，当前待合入。PLAN-984 已交 `ash-server` 显式 AV 选路，GUI 安装复验仍属 PLAN-986。各平台的默认切换和 AutoVM 退役分别由 PLAN-986、987 验收。 [设计 041](../designs/041-ace-script-runtime.md) · [PLAN-085](plans/archive/085-ace-av-windows-entrypoints.md) · [PLAN-986](../../auto-lang/docs/plans/986-ace-m2-release.md) · [PLAN-987](../../auto-lang/docs/plans/987-ace-m2-retirement.md)
 
-### 已交付基线（PLAN-086 ~ PLAN-094）与下一阶段路线（设计 042）
+### 已交付基线（PLAN-086 ~ PLAN-101）与下一阶段路线（设计 042）
 
-PLAN-086 ~ PLAN-094 均**已归档交付**（其中 **方向一 · 翼 A 人类日常交互终端追平 Fish/Nushell 的 Phase 2A–3C 与工程止血 Phase 0A 已全部完成**）：
+PLAN-086 ~ PLAN-101 均**已归档交付**（其中 **方向一 · 翼 A 人类日常交互终端追平 Fish/Nushell** 与 **方向二 · 翼 B AI Agent 确定性执行引擎及 Linux 82/82 实机验证** 均已完成）：
 - [PLAN-086 · Linux 的 AV Shell 宿主](plans/archive/086-ace-av-unix-shell-host.md)
 - [PLAN-087 · 结构化命令结果](plans/archive/087-structured-command-result.md)
 - [PLAN-088 · AV 交互编译复用](plans/archive/088-ace-av-interactive-reuse.md)
@@ -67,16 +67,23 @@ PLAN-086 ~ PLAN-094 均**已归档交付**（其中 **方向一 · 翼 A 人类�
 - [PLAN-092 · 环境覆盖层、通用变量、线程安全环境表与完整作业控制（Phase 3B）](plans/archive/092-overlays-universal-vars-and-job-control.md)
 - [PLAN-093 · 工程止血：Windows CP936 编码自适应、Fallback 引号加固与 CI 全量化（Phase 0A）](plans/archive/093-encoding-fallback-hardening-and-ci.md)
 - [PLAN-094 · 一等闭包表达式引擎、完整值类型、文本桥接命令与结构化 `def`（Phase 3C）](plans/archive/094-closures-value-types-bridge-and-custom-def.md)
+- [PLAN-095 · 交互式 `explore` 数据浏览器与 REPL 前台 `Ctrl+Z` 挂起（Phase 3D）](plans/archive/095-explore-tui-and-repl-job-control.md)
+- [PLAN-096 · Phase 0B 收官：`Command::run_atom` 倒置、流式沙箱与 `shell.rs` 拆分](plans/archive/096-phase0b-atom-primary-streaming-and-shell-split.md)
+- [PLAN-097 · `ash agent` CLI、Envelope v2、Spill-to-File 与 Stdio MCP（Phase 1A）](plans/archive/097-agent-runtime-envelope-spill-and-mcp.md)
+- [PLAN-098 · 一等后台作业句柄 `ash_job_*` 与二进制输出 SHA-256 摘要（Phase 1B）](plans/archive/098-agent-managed-jobs-and-binary-hygiene.md)
+- [PLAN-099 · 事务检查点（Git 零污染/目录快照）与 `side_effects` 追踪（Phase 4A）](plans/archive/099-agent-checkpoints-and-side-effects.md)
+- [PLAN-100 · OS 级内核沙箱 R5 与跨平台 Agent 原子工具箱（Phase 4B）](plans/archive/100-os-sandbox-r5-and-agent-atomic-toolbox.md)
+- [PLAN-101 · Linux 交叉编译与 Aunix 虚拟机全功能 82/82 验证及缺陷修复](plans/archive/101-linux-cross-compile-and-aunix-vm-verification.md)
 
 在此基线上，[设计 042](../designs/042-next-stage-shell-and-agent-runtime.md) 确立了**“一核双翼”**战略（人类日常交互终端追平 Fish/Nushell + AI Agent 确定性执行引擎替代 bash/pwsh），各 Phase 进展如下：
 
 | 阶段 | 主题 | 实际/候选 Plan | 核心交付物 |
 |---|---|---|---|
-| **Phase 0** | 基线收口与工程止血 | ✅ `PLAN-093`（Phase 0A）+ 后续 Phase 0B | ✅ Phase 0A 已交付 Windows CP936/GB18030 自适应解码、平台 Fallback 引号加固、`ash-core` 基线测试修复与 CI 全量化；剩余（根 workspace 合并、`shell.rs` 拆分、统一 tokenizer）待后续 Phase 0B 收口 |
-| **Phase 1** | AI Agent 执行层 MVP | 并行方向二推进中 | `ash agent` CLI + 信封 v2 + Spill-to-File 分页 + 双超时/防卡死/脱敏 + AST `check`；`ash agent serve`（Stdio JSON-RPC / MCP Server）+ 持久化会话 + 后台作业句柄 + 对接 `auto-ai` |
-| **Phase 2** | 交互体验追平 Fish | ✅ `PLAN-089`、`PLAN-090` | 实时 PATH/路径/引号校验高亮、原地 `abbr`、OSC 133、Kitty 键盘、Bracketed Paste；SQLite 结构化历史、`--private`、`Alt+Up`/`Alt+.`、Carapace/Fish 外部补全协议、管道 `AtomType` 字段名补全 |
-| **Phase 3** | 结构化引擎追平 Nushell | ✅ `PLAN-091`、`PLAN-092`、`PLAN-094` | `Filesize`/`Duration`/`DateTime`/`bytes`/`range`、一等闭包 `{ \|r\| ... }`、`where`/`each`/`par-each`/`insert`/`update`/`reduce`/`window`/`chunks`/`skip-while`/`take-while`/`append`/`prepend`/`headers`/`parse`/`detect columns`/`split column`/`url`/`path`/`from ssv`/`from ini`、`e\|`/`o+e\|`、全 16 算子纯懒 + 流式；线程安全 `ShellVars`、`overlay`、`ENV_CONVERSIONS`、Universal 变量、作业组与 `$PIPESTATUS`、结构化 `def` |
-| **Phase 4** | 纵深安全与生态发布 | 后续规划 | Linux Landlock + Windows Job Object/AppContainer + macOS Seatbelt OS 级沙箱 + 插件能力强制；Checkpoint 副作用回滚 + Agent 原子工具箱 + AV Code-as-Tool 收尾 + `explore` + `cargo install`/Homebrew/Scoop/Winget 分发 |
+| **Phase 0** | 基线收口与工程止血 | ✅ `PLAN-093`、`PLAN-096` | ✅ Windows CP936/GB18030 自适应解码、平台 Fallback 引号加固、`Command::run_atom` 倒置、全部文件命令流式与沙箱加固、`shell.rs` 模块化拆分与 CI 全量化 |
+| **Phase 1** | AI Agent 执行层 MVP | ✅ `PLAN-097`、`PLAN-098` | ✅ `ash agent` CLI + 信封 v2 + Spill-to-File 分页 + 双超时/防卡死/脱敏 + AST `check`；`ash agent serve`（Stdio JSON-RPC / MCP Server）+ 持久化会话 + 一等后台作业句柄 `ash_job_*` + 二进制 SHA-256 摘要 |
+| **Phase 2** | 交互体验追平 Fish | ✅ `PLAN-089`、`PLAN-090` | ✅ 实时 PATH/路径/引号校验高亮、原地 `abbr`、OSC 133、Kitty 键盘、Bracketed Paste；SQLite 结构化历史、`--private`、`Alt+Up`/`Alt+.`、Carapace/Fish 外部补全协议、管道 `AtomType` 字段名补全 |
+| **Phase 3** | 结构化引擎追平 Nushell | ✅ `PLAN-091`、`PLAN-092`、`PLAN-094`、`PLAN-095` | ✅ `Filesize`/`Duration`/`DateTime`/`bytes`/`range`、一等闭包 `{ \|r\| ... }`、`where`/`each`/`par-each`/`reduce` 等全 16 算子纯懒 + 流式、`e\|`/`o+e\|`；线程安全 `ShellVars`、`overlay`、Universal 变量、作业组与 `$PIPESTATUS`、结构化 `def`、交互式 `explore` 与 `Ctrl+Z` 挂起 |
+| **Phase 4** | 纵深安全与生态发布 | ✅ `PLAN-099`、`PLAN-100`、`PLAN-101`（余包分发可选） | ✅ Linux Landlock + `setrlimit`（Aunix VM 实测内核 EACCES 拦截通过）/ Windows Job Object / macOS Seatbelt OS 级沙箱、`checkpoint`（Git 零污染 + 目录快照）与 `side_effects` 追踪、`show --lines`/`tree`/`search`/`patch` 原子工具箱；独立包管理器分发（`cargo install`/Homebrew/Scoop/Winget）按需演进 |
 
 ---
 
@@ -247,18 +254,18 @@ PLAN-086 ~ PLAN-094 均**已归档交付**（其中 **方向一 · 翼 A 人类�
 
 ## 与成熟 Shell 的能力对比
 
-### 当前真实状态（2026-12，PLAN-096 后 · 方向一收官）
+### 当前真实状态（2026-12，PLAN-101 后 · v0.6-M1）
 
-| 能力 | bash | fish | nushell | ash 当前（PLAN-096 后） | ash v1.0（设计 042） |
+| 能力 | bash | fish | nushell | ash 当前（PLAN-101 后） | ash v1.0（设计 042） |
 |---|---|---|---|---|---|
-| **跨平台统一 & 编码** | ❌ | ❌ | 🟡 | ✅ 跨平台 + Windows CP936/GB18030 自适应解码 | ✅ |
+| **跨平台统一 & 编码** | ❌ | ❌ | 🟡 | ✅ 跨平台 + Windows CP936/GB18030 自适应解码 + Linux 82/82 实测 | ✅ |
 | **结构化输出与管道** | ❌ | ❌ | ✅ | ✅ 一等闭包 `{ \|r\| ... }` + `Filesize`/`Duration`/`DateTime`/`bytes`/`range` + 全 16 算子纯懒 + `e\|`/`o+e\|` + `split column`/`url`/`path`/`from ssv/ini` + 交互式 `explore` | ✅ 全面齐平 |
 | **实时校验高亮 & 原地 abbr** | ❌ | ✅ | 🟡 | ✅ PATH/路径/引号实时校验 + 原地 `abbr` + OSC 133 / Kitty / Paste | ✅ 全面齐平 |
 | **补全生态 & 列感知** | 手写 | ✅ | ✅ | ✅ Carapace/Fish 外部协议 + 管道 `AtomType` `.field` 补全 + 自定义 `def` 补全 | ✅ 全面齐平 |
-| **非交互 JSON & MCP 会话** | ❌ | ❌ | 🟡 | 🟡 `--json` + `--result-json`（缺 `ash agent`/MCP） | ✅ `ash agent` + Stdio MCP + 分页句柄 |
-| **沙盒 / 权限 / 审计** | ❌ | ❌ | ❌ | 🟡 用户态多根白名单（缺 OS 级强制） | ✅ **Landlock / AppContainer + Job** |
+| **非交互 JSON & MCP 会话** | ❌ | ❌ | 🟡 | ✅ `ash agent` + Envelope v2 + Stdio MCP + Spill-to-File 分页 + `ash_job_*` | ✅ `ash agent` + Stdio MCP + 分页句柄 |
+| **沙盒 / 权限 / 审计** | ❌ | ❌ | ❌ | ✅ **Linux 内核 Landlock + `setrlimit`（实测通过）/ Windows Job / macOS Seatbelt + 多根白名单** | ✅ **Landlock / AppContainer + Job** |
 | **脚本编程能力** | ✅ | ✅ | ✅ | ✅ ACE/AV + `>` 五形态 + 编译复用 + 结构化 `def` | ✅ 全面齐平 |
-| **防卡死 / 脱敏 / 回滚** | ❌ | ❌ | ❌ | 🟡 单命令取消/1 MiB 上限 + Fallback 引号防注入 | ✅ **双超时 + 脱敏 + Checkpoint** |
+| **防卡死 / 脱敏 / 回滚** | ❌ | ❌ | ❌ | ✅ **wall-clock/idle 双超时 + 整树强杀 + 凭据脱敏 + Git 零污染/目录 Checkpoint** | ✅ **双超时 + 脱敏 + Checkpoint** |
 
 ash 的**独特定位**：以“一核双翼”架构，成为唯一同时具备 **跨平台 + 结构化管道 + OS 级沙盒 + Agent 确定性 MCP 运行时** 的 Shell。
 
