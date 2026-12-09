@@ -2,7 +2,7 @@
 //
 // 两种宿主形态共享同一装配逻辑(真 ash-core worker + 事件泵 + 10 端点注册):
 //   1. cdylib(本文件 #[no_mangle] 导出):`auto run` merged 模式经
-//      auto_lang::vm::backend_abi 装载注册(BackendRegistry 回调表);
+//      auto_lang::host_runtime::backend_abi 装载注册(BackendRegistry 回调表);
 //   2. ash-server bin(HTTP):axum 路由直调 worker,不经此桥。
 //
 // 事件泵:worker 的 ShellEvent broadcast → renderer::inject_shell_event
@@ -13,11 +13,11 @@ use std::sync::Arc;
 
 use crate::worker::{self, ShellHandle};
 
-/// ABI 版本(与 auto_lang::vm::backend_abi::BACKEND_ABI_VERSION 对齐)。
+/// ABI 版本(与 auto_lang::host_runtime::backend_abi::BACKEND_ABI_VERSION 对齐)。
 /// 通过导出符号 `auto_backend_abi_version` 供宿主装载期校验。
 #[no_mangle]
 pub extern "Rust" fn auto_backend_abi_version() -> u32 {
-    auto_lang::vm::backend_abi::BACKEND_ABI_VERSION
+    auto_lang::host_runtime::backend_abi::BACKEND_ABI_VERSION
 }
 
 /// cdylib 注册入口(宿主装载后调用):起 worker + 事件泵,注册全部端点。
@@ -25,7 +25,7 @@ pub extern "Rust" fn auto_backend_abi_version() -> u32 {
 /// (cdylib 内的 auto_lang 副本不接 UI,不可用其 inject_shell_event)。
 #[no_mangle]
 pub extern "Rust" fn auto_backend_register(
-    reg: std::sync::Arc<dyn auto_lang::vm::backend_abi::BackendRegistry>,
+    reg: std::sync::Arc<dyn auto_lang::host_runtime::backend_abi::BackendRegistry>,
 ) -> Result<(), String> {
     let shell = assemble(reg);
     // boot 探活:① fail-fast(worker/ash-core 起不来立即报错而非静默);
@@ -44,7 +44,7 @@ pub extern "Rust" fn auto_backend_register(
 /// 装配完整后端:进程内 Shell worker + 阻塞 runtime + 事件泵 + 10 端点注册。
 /// 返回 ShellHandle(调用方持有;worker 线程随进程生命周期)。
 pub fn assemble(
-    reg: std::sync::Arc<dyn auto_lang::vm::backend_abi::BackendRegistry>,
+    reg: std::sync::Arc<dyn auto_lang::host_runtime::backend_abi::BackendRegistry>,
 ) -> ShellHandle {
     let shell = worker::spawn();
 
@@ -121,7 +121,7 @@ fn json_get_event_tag(json: &str) -> String {
 fn register_bridges(
     shell: &ShellHandle,
     rt: Arc<tokio::runtime::Runtime>,
-    reg: std::sync::Arc<dyn auto_lang::vm::backend_abi::BackendRegistry>,
+    reg: std::sync::Arc<dyn auto_lang::host_runtime::backend_abi::BackendRegistry>,
 ) {
     macro_rules! host_call {
         ($name:expr, $f:expr) => {
