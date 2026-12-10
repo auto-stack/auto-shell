@@ -51,9 +51,9 @@ fn auto_builtin_names() -> &'static std::collections::HashSet<String> {
     static NAMES: std::sync::OnceLock<std::collections::HashSet<String>> =
         std::sync::OnceLock::new();
     NAMES.get_or_init(|| {
-        auto_lang::libs::builtin::builtins()
-            .keys()
-            .map(|n| n.to_string())
+        auto_host_runtime::BUILTIN_FN_NAMES
+            .iter()
+            .map(|n| (*n).to_string())
             .collect()
     })
 }

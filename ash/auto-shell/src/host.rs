@@ -77,7 +77,7 @@ impl ShellHostImpl {
     }
 
     /// A clonable handle to install on the VM. The inner state is shared.
-    pub fn shared(&self) -> Arc<dyn auto_lang::host::ShellHost> {
+    pub fn shared(&self) -> Arc<dyn auto_host_runtime::host::ShellHost> {
         // Bridge type: holds the same Arc<Mutex<HostState>>.
         Arc::new(ShellHostBridge {
             state: self.state.clone(),
@@ -133,7 +133,7 @@ struct ShellHostBridge {
     state: Arc<Mutex<HostState>>,
 }
 
-impl auto_lang::host::ShellHost for ShellHostBridge {
+impl auto_host_runtime::host::ShellHost for ShellHostBridge {
     fn system(&self, cmd: &str) -> String {
         let s = self.state.lock().unwrap();
         // SAFETY: only non-null during session.run() on the owning thread.

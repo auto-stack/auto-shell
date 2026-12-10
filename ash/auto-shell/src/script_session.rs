@@ -39,7 +39,7 @@ pub(crate) const EVAL_RESULT_KEY: &str = "$ash.result";
 /// Locate a final expression for the value-returning prompt and tool APIs.
 /// The syntax parser only locates the statement; ACE binds and runs its source.
 pub(crate) fn capture_tail_expression(source: &str) -> Option<String> {
-    use auto_lang_core::ast::{Expr, Stmt};
+    use ace_core::source::ast::{Item, Stmt};
 
     // A bare name from an earlier submission need not resolve in the
     // syntax-only parser, which is unaware of the live AV bindings.
@@ -53,26 +53,24 @@ pub(crate) fn capture_tail_expression(source: &str) -> Option<String> {
         return Some(format!("{leading}state_save(\"{EVAL_RESULT_KEY}\", {name})"));
     }
 
-    let code = auto_lang_core::parse(source).ok()?;
-    let mut statements = code.stmts.iter().zip(code.source_lines).rev().filter(|(stmt, _)| {
-        !matches!(stmt, Stmt::EmptyLine(_) | Stmt::Comment(_))
-    });
-    let (statement, line) = statements.next()?;
-    match statement {
-        Stmt::Expr(Expr::Bina(_, auto_val::Op::Asn, _)) => return None,
-        Stmt::Expr(_) => {}
+    let program = ace_core::source::parser::parse_program_with(
+        source,
+        ace_core::source::SourceProfile::Auto,
+    )
+    .ok()?;
+    let script_fn = program.items.iter().rev().find_map(|item| match item {
+        Item::Fn(f) if f.script => Some(f),
+        _ => None,
+    })?;
+    let span = match script_fn.body.stmts.last()? {
+        Stmt::ExprStmt { span, .. } => *span,
         _ => return None,
-    }
-    let line_start = source.split_inclusive('\n').take(line.saturating_sub(1)).map(str::len).sum();
-    let (start, end) = if statements.next().is_some_and(|(_, previous)| previous == line) {
-        let (start, end) = Scanner::new(source).tail_after_semicolon()?;
-        if start < line_start {
-            return None;
-        }
-        (start, end)
-    } else {
-        (line_start, trimmed.trim_end_matches(';').len())
     };
+    let start = span.start as usize;
+    let end = (span.end as usize).min(trimmed.trim_end_matches(';').len());
+    if start >= end || end > source.len() {
+        return None;
+    }
     let leading = &source[..start];
     let expression = &source[start..end];
     let trailing = &source[end..];

@@ -18,7 +18,7 @@
 use crate::script_engine::ScriptEntry;
 use crate::script_session::{Carried, RunOutcome, StateCarry};
 use crate::shell::Shell;
-use auto_lang_core::{AceOutcome, AceRunReport};
+use auto_host_runtime::{AceOutcome, AceRunReport};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -240,7 +240,7 @@ fn execute(
     use auto_lang_ace_host::shell_bridge::{
         execute_prepared_shell_script, prepare_shell_script, run_shell_script, ShellCompileScope,
     };
-    use auto_lang_core::AceRequest;
+    use auto_host_runtime::AceRequest;
     // The lane takes its console authority from `console` alone; grants,
     // argv, stdin text and capabilities are refused by name, so none is sent.
     let request = AceRequest {

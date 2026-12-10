@@ -154,6 +154,7 @@ name = "ace-av-core"
 version = "0.1.0"
 dependencies = [
  "ace-foreign-contract",
+ "ace-stdlib-native",
  "serde_json",
 ]
 
@@ -272,6 +273,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "ace-stdlib-native"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -611,6 +620,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "auto-ace-config"
+version = "0.1.0"
+dependencies = [
+ "ace-av-core",
+ "ace-core",
+ "ace-lowering",
+ "auto-atom",
+ "auto-host-runtime",
+ "auto-val",
+ "serde_json",
+]
+
+[[package]]
 name = "auto-ace-session"
 version = "0.1.0"
 
@@ -644,6 +666,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "auto-api-contract"
+version = "0.1.0"
+dependencies = [
+ "auto-diagnostics",
+ "auto-val",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "auto-ast"
 version = "0.1.0"
 dependencies = [
@@ -668,6 +700,7 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -700,6 +733,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "auto-host-runtime"
+version = "0.1.0"
+dependencies = [
+ "a2r-std",
+ "auto-ace-session",
+ "auto-atom",
+ "auto-bindgen",
+ "auto-diagnostics",
+ "auto-media-core",
+ "auto-terminal-core",
+ "auto-text-core",
+ "auto-val",
+ "auto-web-contract",
+ "cap-fs-ext",
+ "cap-std",
+ "dirs 6.0.0",
+ "fastrand",
+ "futures",
+ "inventory",
+ "lazy_static",
+ "libloading",
+ "log",
+ "normalize-path",
+ "regex",
+ "reqwest",
+ "roxmltree",
+ "rustix",
+ "same-file",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "auto-lang"
 version = "0.2.0"
 dependencies = [
@@ -717,6 +786,7 @@ dependencies = [
  "auto-parser-api",
  "auto-terminal-core",
  "auto-test-case",
+ "auto-test-cases",
  "auto-text-core",
  "auto-val",
  "axum 0.8.9",
@@ -792,7 +862,10 @@ dependencies = [
  "ace-session-host",
  "ace-source-cte",
  "ace-source-query",
- "auto-lang-core",
+ "auto-ace-config",
+ "auto-atom",
+ "auto-host-runtime",
+ "auto-val",
  "serde",
  "serde_json",
  "sha2",
@@ -806,17 +879,20 @@ dependencies = [
  "ace-semantics-contract",
  "ansi_term",
  "auto-ace-session",
+ "auto-api-contract",
  "auto-ast",
  "auto-atom",
  "auto-bindgen",
  "auto-cache",
  "auto-diagnostics",
+ "auto-host-runtime",
  "auto-lex",
  "auto-macros",
  "auto-media-core",
  "auto-parser-api",
+ "auto-s2s",
+ "auto-stdlib-assembly",
  "auto-terminal-core",
- "auto-test-case",
  "auto-text-core",
  "auto-tool-execution",
  "auto-val",
@@ -920,16 +996,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "auto-s2s"
+version = "0.1.0"
+dependencies = [
+ "auto-ast",
+ "auto-diagnostics",
+ "auto-val",
+ "serde",
+]
+
+[[package]]
 name = "auto-shell"
 version = "0.1.0"
 dependencies = [
+ "ace-core",
  "ash-core",
  "async-trait",
  "auto-ai-agent",
  "auto-ai-client",
- "auto-lang",
+ "auto-host-runtime",
  "auto-lang-ace-host",
- "auto-lang-core",
  "auto-val",
  "chrono",
  "dirs 5.0.1",
@@ -955,6 +1041,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "auto-stdlib-assembly"
+version = "0.1.0"
+dependencies = [
+ "a2r-std",
+ "ace-semantics-contract",
+ "auto-diagnostics",
+ "auto-host-runtime",
+ "auto-val",
+ "dirs 6.0.0",
+ "miette",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+ "toml",
+ "walkdir",
+]
+
+[[package]]
 name = "auto-terminal-core"
 version = "0.1.0"
 dependencies = [
@@ -966,6 +1070,24 @@ name = "auto-test-case"
 version = "0.1.0"
 dependencies = [
  "autodown-test-parser",
+]
+
+[[package]]
+name = "auto-test-cases"
+version = "0.1.0"
+dependencies = [
+ "auto-diagnostics",
+ "auto-host-runtime",
+ "auto-test-case",
+ "auto-tool-execution",
+ "auto-val",
+ "base64 0.22.1",
+ "blake3",
+ "miette",
+ "serde",
+ "serde_json",
+ "sha2",
+ "syn 2.0.119",
 ]
 
 [[package]]

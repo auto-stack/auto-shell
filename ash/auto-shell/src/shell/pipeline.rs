@@ -731,7 +731,7 @@ impl Shell {
     ///
     /// SAFETY: `self as *mut Shell` is dereferenced only on this thread, only
     /// while `run()` is executing. `begin_run`/`end_run` bracket the call.
-    pub(super) fn session_run(&mut self, _code: &str) -> auto_lang_core::AutoResult<String> {
+    pub(super) fn session_run(&mut self, _code: &str) -> auto_host_runtime::AutoResult<String> {
         Err("ash.engine/autovm-retired: AutoVM script engine is retired; use `av`".into())
     }
 

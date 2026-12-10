@@ -12,13 +12,10 @@ license = "MIT"
 # removed — crate boundaries now provide the isolation it used to give.
 
 [dependencies]
-# AutoLang integration (Plan 330: paths point back to the auto-lang repo)
-# PLAN-084 T-01 baseline repair: `with-file-history` was retired upstream
-# (auto-lang PLAN-901) — the dead feature made the workspace unresolvable.
-# `auto-lang-core` is the SDK crate that owns `AutoResult` (the compat
-# crate no longer re-exports `error`) and the public ACE facade.
-auto-lang = { path = "../../../auto-lang/crates/auto-lang", default-features = false }
-auto-lang-core = { path = "../../../auto-lang/crates/auto-lang-core" }
+# AutoLang integration (PLAN-1319: decoupled from legacy auto-lang / auto-lang-core;
+# uses neutral auto-host-runtime + ace-core::source front end).
+auto-host-runtime = { path = "../../../auto-lang/crates/auto-host-runtime" }
+ace-core = { path = "../../../auto-lang/crates/core" }
 auto-val = { path = "../../../auto-lang/crates/auto-val" }
 
 # Plan 325: AI client for F3 AI mode (from auto-ai repo at ../../../auto-ai)
