@@ -17,15 +17,15 @@ use crate::worker::{self, ShellHandle};
 /// 通过导出符号 `auto_backend_abi_version` 供宿主装载期校验。
 #[no_mangle]
 pub extern "Rust" fn auto_backend_abi_version() -> u32 {
-    auto_lang::host_runtime::backend_abi::BACKEND_ABI_VERSION
+    auto_host_runtime::host_runtime::backend_abi::BACKEND_ABI_VERSION
 }
 
 /// cdylib 注册入口(宿主装载后调用):起 worker + 事件泵,注册全部端点。
 /// registry 以 Arc 交割 —— 事件泵线程经**宿主的** inject_event 回流事件
-/// (cdylib 内的 auto_lang 副本不接 UI,不可用其 inject_shell_event)。
+/// (cdylib 内的 auto_host_runtime 副本不接 UI,不可用其 inject_shell_event)。
 #[no_mangle]
 pub extern "Rust" fn auto_backend_register(
-    reg: std::sync::Arc<dyn auto_lang::host_runtime::backend_abi::BackendRegistry>,
+    reg: std::sync::Arc<dyn auto_host_runtime::host_runtime::backend_abi::BackendRegistry>,
 ) -> Result<(), String> {
     let shell = assemble(reg);
     // boot 探活:① fail-fast(worker/ash-core 起不来立即报错而非静默);
@@ -44,7 +44,7 @@ pub extern "Rust" fn auto_backend_register(
 /// 装配完整后端:进程内 Shell worker + 阻塞 runtime + 事件泵 + 10 端点注册。
 /// 返回 ShellHandle(调用方持有;worker 线程随进程生命周期)。
 pub fn assemble(
-    reg: std::sync::Arc<dyn auto_lang::host_runtime::backend_abi::BackendRegistry>,
+    reg: std::sync::Arc<dyn auto_host_runtime::host_runtime::backend_abi::BackendRegistry>,
 ) -> ShellHandle {
     let shell = worker::spawn();
 
@@ -121,7 +121,7 @@ fn json_get_event_tag(json: &str) -> String {
 fn register_bridges(
     shell: &ShellHandle,
     rt: Arc<tokio::runtime::Runtime>,
-    reg: std::sync::Arc<dyn auto_lang::host_runtime::backend_abi::BackendRegistry>,
+    reg: std::sync::Arc<dyn auto_host_runtime::host_runtime::backend_abi::BackendRegistry>,
 ) {
     macro_rules! host_call {
         ($name:expr, $f:expr) => {

@@ -28,9 +28,8 @@ auto-ai-client = { path = "../../../auto-ai/crates/auto-ai-client" }
 auto-ai-agent = { path = "../../../auto-ai/crates/auto-ai-agent" }
 async-trait = "0.1"
 
-# 宿主桥协议:auto_lang::vm::backend_abi(cdylib 装载/事件注入 ABI)。
-# 跨仓 path 依赖锚定 D:\autostack 兄弟布局:主检出直接成立。
-auto-lang = { path = "../../../auto-lang/crates/auto-lang", default-features = false }
+# 宿主桥协议:auto_host_runtime::host_runtime::backend_abi(cdylib 装载/事件注入 ABI, PLAN-1320)。
+auto-host-runtime = { path = "../../../auto-lang/crates/auto-host-runtime" }
 
 # ui-iced 会启用 wgpu-hal 的 DX12 后端。让 GUI host 与 wgpu-hal 使用相同
 # 的 Windows bindings；ash-server/Cargo.lock 同时将 gpu-allocator 对齐到 0.58，

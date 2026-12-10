@@ -610,6 +610,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
+name = "auto-ace-config"
+version = "0.1.0"
+dependencies = [
+ "ace-av-core",
+ "ace-core",
+ "ace-lowering",
+ "auto-atom",
+ "auto-host-runtime",
+ "auto-val",
+ "serde_json",
+]
+
+[[package]]
 name = "auto-ace-session"
 version = "0.1.0"
 
@@ -684,9 +697,9 @@ dependencies = [
 name = "auto-diagnostics"
 version = "0.1.0"
 dependencies = [
- "auto-lex",
  "auto-val",
  "miette",
+ "serde",
  "thiserror 2.0.21",
 ]
 
@@ -745,23 +758,13 @@ dependencies = [
  "ace-session-host",
  "ace-source-cte",
  "ace-source-query",
+ "auto-ace-config",
  "auto-atom",
  "auto-host-runtime",
  "auto-val",
  "serde",
  "serde_json",
  "sha2",
-]
-
-[[package]]
-name = "auto-lex"
-version = "0.1.0"
-dependencies = [
- "auto-val",
- "miette",
- "serde",
- "strum_macros 0.26.4",
- "thiserror 2.0.21",
 ]
 
 [[package]]
