@@ -16,9 +16,10 @@ if ! AUTO_BIN_PATH="$(command -v "$AUTO_BIN")"; then
     echo "AutoMan executable not found ($AUTO_BIN). Install the SDK or set AUTO_BIN." >&2
     exit 1
 fi
-if [[ "$AUTO_BIN_PATH" == ./* || "$AUTO_BIN_PATH" == ../* ]]; then
-    AUTO_BIN_PATH="$PWD/$AUTO_BIN_PATH"
-fi
+case "$AUTO_BIN_PATH" in
+    /* | [A-Za-z]:/*) ;;
+    */*) AUTO_BIN_PATH="$PWD/$AUTO_BIN_PATH" ;;
+esac
 
 cd "$SCRIPT_DIR"
 exec "$AUTO_BIN_PATH" run -r av "$@"
