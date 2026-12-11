@@ -1,18 +1,18 @@
-﻿# run_vm.ps1 — ash-gui VM merged 模式启动脚本(Plan 061 M3 版)
+﻿# run_vm.ps1 — ash-gui ACE/AV 桌面启动脚本
 #
-# 架构:`auto run -r vm` 单命令 —— pac.at 的 back: { project: "../ash-server" }
+# 架构:`auto run -r av` 单命令 —— pac.at 的 back: { project: "../ash-server" }
 # 让宿主①把 back.* 模块链接解析到外部后端项目(零复制),②装载其 cdylib
 # (ash-server Cargo crate-type 含 cdylib),③注册 api.at 契约端点直连
 # ash-core。启动形式自由:HTTP(独立 ash-server bin)与 merged 只是部署参数。
 #
-# 依赖顺序:先构建 auto-lang 主检出(产出 auto.exe),再构建后端 cdylib:
+# 依赖:安装 AutoMan SDK 或准备 auto.exe，再构建后端 cdylib:
 #   cd ash-gui/ash-server && cargo build    → target/debug/ash_server.dll
 #
 # 旧入口 ash-runner(Plan 060 M3 手写宿主)已删除;merged 一律走本脚本。
 # MCP UI 服务默认 :9247,可用 AUTOUI_MCP_PORT 避让。
 param(
     [string]$AutoBin = "",
-    [string]$RunnerArgs = "",
+    [string[]]$RunnerArgs = @(),
     # Plan 064: 开机脚本 —— .\run_vm.ps1 -Script xxx.ash [-ScriptArgs "a b"]
     # 设 ASH_BOOT_SCRIPT/ASH_BOOT_ARGS 后启动,GUI 开窗即在块流里跑脚本
     # (script <路径> [args…] 命令,$1/$@ 可见)。
@@ -28,8 +28,12 @@ $BackendDll = Join-Path $BackendDir "target\debug\ash_server.dll"
 if (-not (Test-Path $BackendDll)) {
     Write-Host "ash-server cdylib 未构建,开始构建(merged 模式装载外部后端需要)..."
     Push-Location $BackendDir
-    cargo build
-    Pop-Location
+    try {
+        cargo build
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    } finally {
+        Pop-Location
+    }
 }
 
 if ($AutoBin -eq "") {
@@ -54,5 +58,12 @@ if ($Script -ne "") {
     Write-Host "开机脚本: $Script $ScriptArgs"
 }
 
-Write-Host "启动 ash-gui(auto run -r vm,外部后端: ash-server cdylib)..."
-& $AutoBin run -r vm $RunnerArgs
+$AutoBin = (Resolve-Path -LiteralPath $AutoBin).ProviderPath
+Write-Host "启动 ash-gui（ACE/AV，ash-server cdylib）..."
+Push-Location -LiteralPath $PSScriptRoot
+try {
+    & $AutoBin run -r av @RunnerArgs
+    exit $LASTEXITCODE
+} finally {
+    Pop-Location
+}

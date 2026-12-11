@@ -1,19 +1,20 @@
-"""Pytest fixtures for ash-gui VM-mode MCP tests.
+"""Pytest fixtures for ash-gui ACE/AV MCP tests.
 
-Launches `auto run -r vm` as a subprocess, waits for the AutoUI MCP server
+Launches `auto run -r av` as a subprocess, waits for the AutoUI MCP server
 (localhost:9247) to come up, and tears it down after tests.
 
 Environment variables:
-    AUTO_BIN      Path to the `auto` binary (default: auto-lang/target/debug/auto.exe)
+    AUTO_BIN      Path to the `auto` binary (defaults to the installed AutoMan executable)
     AUTOUI_MCP_PORT  MCP port (default: 9247, forwarded to desktop_mcp.McpClient)
     AUTO_RUN_TIMEOUT  Seconds to wait for MCP server startup (default: 30)
 """
 
 import os
-import signal
+import shutil
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -27,16 +28,7 @@ from desktop_mcp import McpClient, wait_for_server  # noqa: E402
 
 # ── binary resolution ───────────────────────────────────────────────────
 
-# Plan 061 M3:默认入口 auto.exe(`auto run -r vm` 装载外部后端 cdylib)。
-_DEFAULT_AUTO = (
-    Path(__file__).resolve().parents[4]
-    / "auto-lang"
-    / "target"
-    / "debug"
-    / "auto.exe"
-)
-# Override with AUTO_BIN env var.
-AUTO_BIN = os.environ.get("AUTO_BIN", str(_DEFAULT_AUTO))
+AUTO_BIN = os.environ.get("AUTO_BIN") or shutil.which("auto")
 
 # ash-gui-auto project root (pac.at lives here).
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -49,7 +41,7 @@ def _pick_free_port() -> str:
     orphans from a killed tree still holding the port, and TIME_WAIT
     accumulation after many short-lived HTTP connections — either makes the
     next VM's listener bind fail SILENTLY (mcp_server just eprintln+return,
-    the VM keeps running headless) and the session skips on startup timeout.
+    the app keeps running headless) and the session skips on startup timeout.
     A per-session free port removes the shared-resource contention entirely.
     Pin the old behavior with AUTOUI_MCP_PORT=<port>.
     """
@@ -65,17 +57,20 @@ STARTUP_TIMEOUT = int(os.environ.get("AUTO_RUN_TIMEOUT", "30"))
 
 
 @pytest.fixture(scope="session")
-def vm_process():
-    """Start `auto run -r vm` as a subprocess (session-scoped).
+def av_process():
+    """Start `auto run -r av` as a subprocess (session-scoped).
 
     Yields the subprocess.Popen handle. Kills it after the session.
     Skips the session if the binary is missing.
     """
-    if not os.path.exists(AUTO_BIN):
-        pytest.skip(f"auto binary not found at {AUTO_BIN}; set AUTO_BIN env var")
+    if AUTO_BIN is None:
+        pytest.skip("AutoMan executable not found; install the SDK or set AUTO_BIN")
+    auto_bin = Path(AUTO_BIN).resolve()
+    if not auto_bin.is_file():
+        pytest.fail(f"AUTO_BIN executable not found: {auto_bin}")
 
-    print("[startup] launching:", AUTO_BIN, "cwd=" + str(PROJECT_ROOT))
-    # Plan 057: set ASH_TEST_VM_LOG=<path> to capture VM stdout/stderr for
+    print("[startup] launching:", auto_bin, "cwd=" + str(PROJECT_ROOT))
+    # Keep the existing ASH_TEST_VM_LOG variable for AV startup logs, including
     # crash triage (default: DEVNULL, as before).
     vm_log = os.environ.get("ASH_TEST_VM_LOG")
     # Plan 065: child env — ephemeral port (see _pick_free_port). NOTE: the
@@ -88,13 +83,15 @@ def vm_process():
     # debt; if that flake resurfaces, fix it in auto-lang, not here.
     child_env = os.environ.copy()
     child_env["AUTOUI_MCP_PORT"] = MCP_PORT
-    proc = subprocess.Popen(
-        [AUTO_BIN, "run", "-r", "vm"],
-        cwd=str(PROJECT_ROOT),
-        stdout=open(vm_log, "w") if vm_log else subprocess.DEVNULL,
-        stderr=subprocess.STDOUT if vm_log else subprocess.DEVNULL,
-        env=child_env,
-    )
+    output = open(vm_log, "w", encoding="utf-8") if vm_log else nullcontext(subprocess.DEVNULL)
+    with output as stdout:
+        proc = subprocess.Popen(
+            [str(auto_bin), "run", "-r", "av"],
+            cwd=PROJECT_ROOT,
+            stdout=stdout,
+            stderr=subprocess.STDOUT if vm_log else subprocess.DEVNULL,
+            env=child_env,
+        )
     try:
         yield proc
     finally:
@@ -103,8 +100,8 @@ def vm_process():
         # before tests time out on ConnectionError.
         exit_code = proc.poll()
         if exit_code is not None:
-            print(f"\n[teardown] WARNING: VM already exited, code={exit_code}")
-        print("\n[teardown] killing VM process")
+            print(f"\n[teardown] WARNING: AV already exited, code={exit_code}")
+        print("\n[teardown] stopping AV process")
         _kill(proc)
 
 
@@ -113,7 +110,7 @@ def _kill(proc: subprocess.Popen):
 
     Plan 063: plain proc.kill() leaves the spawned window child alive on
     Windows — the orphan keeps holding the MCP port (9247), and the NEXT
-    session's VM then fails to bind and exits silently (the intermittent
+    session's app then fails to bind and exits silently (the intermittent
     "MCP connection refused" flake across consecutive pytest runs).
     taskkill /T kills the whole tree.
     """
@@ -130,24 +127,21 @@ def _kill(proc: subprocess.Popen):
 
 
 @pytest.fixture(scope="session")
-def mcp(vm_process):
+def mcp(av_process):
     """Wait for the MCP server to come up, return a connected McpClient.
 
-    Depends on vm_process (ensures the subprocess is launched first).
-    Skips if the server doesn't respond within STARTUP_TIMEOUT seconds.
+    The launched AV subprocess must expose MCP within STARTUP_TIMEOUT seconds.
     """
     url = f"http://127.0.0.1:{MCP_PORT}/mcp"
     print(f"[startup] waiting for MCP server on port {MCP_PORT}...")
     if not wait_for_server(url, timeout=STARTUP_TIMEOUT):
-        # Plan 065: distinguish "bind failed, VM alive but headless" from
+        # Plan 065: distinguish "bind failed, AV alive but headless" from
         # "VM process already exited" — the exit code is the main free signal
         # for the intermittent mid-run silent-exit flake (renderer.rs notes a
         # heartbeat-triggered exit(0) class; pin it down before assuming).
-        pytest.skip(
-            f"MCP server did not start within {STARTUP_TIMEOUT}s. "
-            f"VM alive={vm_process.poll() is None}"
-            f"{f', exited code={vm_process.poll()}' if vm_process.poll() is not None else ''}. "
-            f"Is the auto binary built with --features ui-iced? Binary: {AUTO_BIN}"
+        pytest.fail(
+            f"AV MCP server did not start within {STARTUP_TIMEOUT}s "
+            f"(process exit={av_process.poll()!r}). Binary: {AUTO_BIN}"
         )
     print("[startup] MCP server ready")
 
