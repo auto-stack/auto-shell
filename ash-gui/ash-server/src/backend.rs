@@ -1,13 +1,11 @@
 // backend.rs — Plan 061:ash-server 作为外部后端 cdylib + 共享后端装配。
 //
-// 两种宿主形态共享同一装配逻辑(真 ash-core worker + 事件泵 + 10 端点注册):
+// 两种宿主形态共享同一装配逻辑(真 ash-core worker + 命令进度订阅 + 端点注册):
 //   1. cdylib(本文件 #[no_mangle] 导出):`auto run` merged 模式经
 //      auto_lang::host_runtime::backend_abi 装载注册(BackendRegistry 回调表);
 //   2. ash-server bin(HTTP):axum 路由直调 worker,不经此桥。
 //
-// 事件泵:worker 的 ShellEvent broadcast → renderer::inject_shell_event
-// (SSE 同格式 JSON)。这是当前唯一宿主(auto run merged)的事件通道;
-// BackendRegistry::inject_event 保留给未来不同通道的宿主。
+// ACE/AV polls command_progress. HTTP SSE remains an independent subscriber.
 
 use std::sync::Arc;
 
@@ -20,7 +18,7 @@ pub extern "Rust" fn auto_backend_abi_version() -> u32 {
     auto_host_runtime::host_runtime::backend_abi::BACKEND_ABI_VERSION
 }
 
-/// cdylib 注册入口(宿主装载后调用):起 worker + 事件泵,注册全部端点。
+/// cdylib 注册入口(宿主装载后调用):起 worker + 命令进度订阅,注册全部端点。
 /// registry 以 Arc 交割 —— 事件泵线程经**宿主的** inject_event 回流事件
 /// (cdylib 内的 auto_host_runtime 副本不接 UI,不可用其 inject_shell_event)。
 #[no_mangle]
@@ -41,7 +39,7 @@ pub extern "Rust" fn auto_backend_register(
     Ok(())
 }
 
-/// 装配完整后端:进程内 Shell worker + 阻塞 runtime + 事件泵 + 10 端点注册。
+/// 装配完整后端:进程内 Shell worker + 阻塞 runtime + 命令进度订阅 + 端点注册。
 /// 返回 ShellHandle(调用方持有;worker 线程随进程生命周期)。
 pub fn assemble(
     reg: std::sync::Arc<dyn auto_host_runtime::host_runtime::backend_abi::BackendRegistry>,
@@ -55,69 +53,10 @@ pub fn assemble(
         .build()
         .expect("ash-backend: failed to build bridge runtime");
 
-    // 事件泵:ShellEvent broadcast → **宿主 registry** 的事件注入(SSE 同
-    // 格式)。必须走 registry —— cdylib 场景进程内有两份 auto_lang(宿主 +
-    // 本库),本地 inject_shell_event 写的是休眠副本,宿主 UI 收不到。
-    {
-        let mut events = shell.subscribe();
-        let reg_pump = reg.clone();
-        std::thread::Builder::new()
-            .name("ash-backend-event-pump".into())
-            .spawn(move || loop {
-                match events.blocking_recv() {
-                    Ok(ev) => {
-                        if let Ok(json) = serde_json::to_string(&ev) {
-                            let tag = json_get_event_tag(&json);
-                            if std::env::var("ASH_DEBUG_JOBS").is_ok() && tag.starts_with("job") {
-                                eprintln!("[dbg062] pump recv {tag}: {json}");
-                            }
-                            if !reg_pump.inject_event(&tag, &json) {
-                                // Plan 064: UI 事件泵(SHELL_EVENT_TX)在首帧
-                                // 前尚未就绪 —— boot 期事件(如开机脚本的
-                                // CommandResult)会在此静默丢失,块卡 Running。
-                                // 有限重试补投(200ms × 25 = 5s 窗口),泵就绪
-                                // 后恢复直投;重试阻塞本线程,后续事件在
-                                // broadcast ring(256)排队,可接受。
-                                let mut tries = 0;
-                                while tries < 25 {
-                                    std::thread::sleep(std::time::Duration::from_millis(200));
-                                    if reg_pump.inject_event(&tag, &json) {
-                                        break;
-                                    }
-                                    tries += 1;
-                                }
-                                if tries >= 25 {
-                                    reg_pump.log(&format!(
-                                        "event inject dropped after retries: {tag}"
-                                    ));
-                                }
-                            } else if std::env::var("ASH_DEBUG_JOBS").is_ok() && tag.starts_with("job") {
-                                eprintln!("[dbg062] pump inject ok: {tag}");
-                            }
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        eprintln!("[ash-backend] event pump lagged, dropped {}", n);
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            })
-            .expect("ash-backend: failed to spawn event pump");
-    }
-
     register_bridges(&shell, Arc::new(rt), reg);
     shell
 }
 
-/// 从 ShellEvent JSON 里取 event 判别键(payload["event"])。
-fn json_get_event_tag(json: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(String::from))
-        .unwrap_or_default()
-}
-
-/// api.at 契约的 10 端点注册(参数/返回 JSON,与 HTTP 同构)。
 fn register_bridges(
     shell: &ShellHandle,
     rt: Arc<tokio::runtime::Runtime>,
@@ -161,6 +100,8 @@ fn register_bridges(
         serde_json::to_string(&ctx).map_err(|e| e.to_string())
     }));
 
+    let progress = crate::progress::Monitor::subscribe(shell);
+    let submitting = progress.clone();
     // POST /api/run_command {block_id, cmd, cwd} → {}(非阻塞;结果走事件流)
     let s = shell.clone();
     host_call!("run_command", Arc::new(move |args: &str| {
@@ -168,6 +109,7 @@ fn register_bridges(
             .map_err(|e| format!("run_command: bad args: {}", e))?;
         let block_id = v.get("block_id").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
         let cmd = v.get("cmd").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        submitting.begin(block_id);
         s.run_command(block_id, cmd);
         Ok("{}".to_string())
     }));
@@ -235,6 +177,7 @@ fn register_bridges(
         serde_json::to_string(&worker::boot_script_cmd()).map_err(|e| e.to_string())
     }));
 
-    // GET /api/stream —— 事件已由事件泵注入,HTTP SSE 语义不适用。
-    host_call!("stream", Arc::new(|_args: &str| Ok("{}".to_string())));
+    host_call!("command_progress", Arc::new(move |_args: &str| {
+        serde_json::to_string(&progress.read()).map_err(|e| e.to_string())
+    }));
 }

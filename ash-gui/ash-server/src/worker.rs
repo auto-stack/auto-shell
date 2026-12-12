@@ -95,7 +95,11 @@ pub fn boot_script_cmd() -> String {
         Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
         _ => return String::new(),
     };
-    let mut cmd = format!("script {path}");
+    let mut cmd = if path.contains(char::is_whitespace) {
+        format!("script \"{path}\"")
+    } else {
+        format!("script {path}")
+    };
     if let Ok(a) = std::env::var("ASH_BOOT_ARGS") {
         let a = a.trim();
         if !a.is_empty() {
@@ -1591,7 +1595,15 @@ async fn run_streaming_external(
     // OS pipe 链:首段 spawn_external_stream,后续 spawn_external_chained
     // (prev.stdout → next.stdin,kernel 级,同 CLI execute_pipeline_with_auto)。
     // cancel 只 kill 末段 handle,上游靠 SIGPIPE 自然退出(写已关闭的 pipe)。
-    let mut stream = match ext::spawn_external_stream(&pipe_cmds[0], &cwd) {
+    // A standalone GUI command has no inherited terminal to display stderr.
+    // Deliver EOF instead of inheriting the UI host's control pipe.
+    // Pipelines still require a raw stdout handle between stages.
+    let first = if pipe_cmds.len() == 1 {
+        ext::spawn_external_stream_with_mode(&pipe_cmds[0], &cwd, Some(""), ext::StreamCapture::Both)
+    } else {
+        ext::spawn_external_stream(&pipe_cmds[0], &cwd)
+    };
+    let mut stream = match first {
         Ok(s) => s,
         Err(e) => return Err(format!("{e}")),
     };
@@ -1841,8 +1853,14 @@ fn command_resolvable(name: &str) -> bool {
     let path_var = std::env::var("PATH").unwrap_or_default();
     let sep = if cfg!(windows) { ';' } else { ':' };
     for dir in path_var.split(sep).filter(|d| !d.is_empty()) {
+        let base = std::path::Path::new(dir);
+        if cfg!(windows) && exts.iter().any(|ext| name.to_ascii_lowercase().ends_with(&ext.to_ascii_lowercase()))
+            && base.join(name).is_file()
+        {
+            return true;
+        }
         for ext in &exts {
-            if std::path::Path::new(dir).join(format!("{name}{ext}")).exists() {
+            if base.join(format!("{name}{ext}")).is_file() {
                 return true;
             }
         }
@@ -1873,7 +1891,7 @@ fn terminal_only_message(name: &str) -> String {
 /// terminal), but with arguments they run scripts — those stay on the
 /// streaming path so output lands in the block. The CLI hands both to the
 /// inherited terminal; a GUI block makes the distinction worth it.
-const REPL_STYLE: &[&str] = &["python", "ipython", "node", "irb"];
+const REPL_STYLE: &[&str] = &["python", "python3", "ipython", "node", "irb"];
 
 /// Interactive-list members the GUI deliberately does NOT hand over:
 /// pagers degrade gracefully without a tty (Plan 055 Phase C — they stream
@@ -1895,8 +1913,14 @@ fn console_handover_reason(cmd: &str) -> Option<String> {
     if PAGER_COMMANDS.contains(&name) {
         return None;
     }
-    if REPL_STYLE.contains(&name) && cmd.split_whitespace().count() > 1 {
-        return None;
+    if let Some(arg) = cmd.split_whitespace().nth(1) {
+        // Only a script operand or an explicit command selects batch mode for
+        // shells. Bare and login shells still need a terminal.
+        let script =
+            matches!(name, "sh" | "bash" | "zsh") && (arg == "-c" || !arg.starts_with('-'));
+        if script || (REPL_STYLE.contains(&name) && arg != "-i") {
+            return None;
+        }
     }
     Some(format!(
         "`{name}` 是交互式命令,已移交系统终端窗口运行;关闭其窗口或点 Stop 结束。"
@@ -2004,5 +2028,27 @@ fn wait_console_child(
             }
             Err(_) => return,
         }
+    }
+}
+
+#[test]
+fn gui_distinguishes_interactive_shells_from_script_operands() {
+    for command in [
+        "sh",
+        "bash -l",
+        "zsh -i",
+        "python3",
+        "python3 -i",
+        "vim hello",
+    ] {
+        assert!(console_handover_reason(command).is_some(), "{command}");
+    }
+    for command in [
+        "sh test.sh",
+        "bash -c pwd",
+        "/usr/bin/python3 -S probe.py",
+        "python.exe file.py",
+    ] {
+        assert!(console_handover_reason(command).is_none(), "{command}");
     }
 }

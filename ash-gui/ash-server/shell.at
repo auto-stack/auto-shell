@@ -3,7 +3,7 @@
 // 架构(对齐 015-notes 双模式 / docs/plans/060 §M3):
 //   HTTP 模式:api.at 裸调用被 codegen 改写为 fetch → ash-server →
 //     worker(auto_shell::Shell)→ ash-core;本文件不被执行。
-//   merged 模式(`auto run -r vm` 装载 ash-server cdylib):api.at 的
+//   merged 模式(`auto run -r av` 装载 ash-server cdylib):api.at 的
 //     实现体调本桩,本桩经 auto.host.call / auto.host.call_value 直调
 //     cdylib 注册的桥函数(同一 worker/Shell/ash-core,进程内、无
 //     socket)—— 两种模式共享同一份后端实现,语义零分叉。
@@ -17,7 +17,7 @@
 // host.call_value 直接转换成 VM 值(复用 HTTP 模式 json.to_value 管线)。
 // int 拼 str 一律 .str()(VM 直拼会出错)。
 
-use types: BootSnapshot, CompletionItem, GitStatusInfo, PromptContext, ShellEvent, ToolEntry, SmartCommandEntry, JobInfo, RenderedOutput
+use types: CommandProgress, BootSnapshot, CompletionItem, GitStatusInfo, PromptContext, ShellEvent, ToolEntry, SmartCommandEntry, JobInfo, RenderedOutput
 
 pub fn command_list() BootSnapshot {
     // spike 候选 a:JSON 串 + .at 侧 json.to_value(HTTP 模式同构)
@@ -109,4 +109,8 @@ pub fn boot_script() str {
 // 注:`~Stream<ShellEvent>` 是类型注解(vue codegen 据此生成
 // EventSource),VM 当普通函数、不返回 Stream 值(同旧桩)。
 pub fn subscribe() ~Stream<ShellEvent> {
+}
+
+pub fn command_progress() CommandProgress {
+    return host.call_value("command_progress", "{}")
 }
