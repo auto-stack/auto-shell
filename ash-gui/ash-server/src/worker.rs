@@ -1891,7 +1891,7 @@ fn terminal_only_message(name: &str) -> String {
 /// terminal), but with arguments they run scripts — those stay on the
 /// streaming path so output lands in the block. The CLI hands both to the
 /// inherited terminal; a GUI block makes the distinction worth it.
-const REPL_STYLE: &[&str] = &["python", "ipython", "node", "irb"];
+const REPL_STYLE: &[&str] = &["python", "python3", "ipython", "node", "irb"];
 
 /// Interactive-list members the GUI deliberately does NOT hand over:
 /// pagers degrade gracefully without a tty (Plan 055 Phase C — they stream
@@ -1913,8 +1913,14 @@ fn console_handover_reason(cmd: &str) -> Option<String> {
     if PAGER_COMMANDS.contains(&name) {
         return None;
     }
-    if REPL_STYLE.contains(&name) && cmd.split_whitespace().count() > 1 {
-        return None;
+    if let Some(arg) = cmd.split_whitespace().nth(1) {
+        // Only a script operand or an explicit command selects batch mode for
+        // shells. Bare and login shells still need a terminal.
+        let script =
+            matches!(name, "sh" | "bash" | "zsh") && (arg == "-c" || !arg.starts_with('-'));
+        if script || (REPL_STYLE.contains(&name) && arg != "-i") {
+            return None;
+        }
     }
     Some(format!(
         "`{name}` 是交互式命令,已移交系统终端窗口运行;关闭其窗口或点 Stop 结束。"
@@ -2022,5 +2028,27 @@ fn wait_console_child(
             }
             Err(_) => return,
         }
+    }
+}
+
+#[test]
+fn gui_distinguishes_interactive_shells_from_script_operands() {
+    for command in [
+        "sh",
+        "bash -l",
+        "zsh -i",
+        "python3",
+        "python3 -i",
+        "vim hello",
+    ] {
+        assert!(console_handover_reason(command).is_some(), "{command}");
+    }
+    for command in [
+        "sh test.sh",
+        "bash -c pwd",
+        "/usr/bin/python3 -S probe.py",
+        "python.exe file.py",
+    ] {
+        assert!(console_handover_reason(command).is_none(), "{command}");
     }
 }
