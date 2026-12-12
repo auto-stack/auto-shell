@@ -1,0 +1,617 @@
+// front/shell_store.at — Shell 状态管理 store
+// Plan 043 M2: 反向生成自 useShellTauri.ts + useShellHttp.ts
+//
+// 这个 store 封装了 Shell 后端的所有交互:命令执行、补全、历史、流式输出。
+// transport 选择(HTTP vs Tauri)不在 .at 里——由 codegen target 决定
+// (axum → HTTP fetch,tauri → invoke/listen)。这与 015-notes 的模式一致:
+// 同一份 api.at,生成不同 transport 的代码。
+
+use back.api: command_list, complete, prompt_context, history, open_path, stream, run_command, cancel, jobs, kill_job, ai_pending, ai_next, ai_steps, boot_script
+use types: Block, BlockStatus, BootSnapshot, CompletionItem, PromptContext, ToolEntry, ShellEvent, RenderedOutput, JobInfo
+
+// format_git_label — APP-05/06:格式化 git 分支+状态标签。
+// 对齐 Vue App.vue:75-92:"⎇ main +2 !1 ?3 ✗0 ⇡1 ⇣0"。
+// 抽成 module fn 供 Init/RefreshGit/RunResult 调用(computed 多行 body 在 vm 风险)。
+fn format_git_label(branch str, staged int, unstaged int, untracked int, conflicted int, ahead int, behind int) str {
+    if branch == "" {
+        return ""
+    }
+    var label str = "⎇ " + branch
+    if staged > 0 {
+        label = label + " +" + staged.str()
+    }
+    if unstaged > 0 {
+        label = label + " !" + unstaged.str()
+    }
+    if untracked > 0 {
+        label = label + " ?" + untracked.str()
+    }
+    if conflicted > 0 {
+        label = label + " ✗" + conflicted.str()
+    }
+    if ahead > 0 {
+        label = label + " ⇡" + ahead.str()
+    }
+    if behind > 0 {
+        label = label + " ⇣" + behind.str()
+    }
+    return label
+}
+
+// compute_git_label — Plan 051 M3 (GAP-A): 安全地从 PromptContext 构造 git_label。
+// 服务端 PromptContext.git_status 是 Option<GitStatusInfo> —— 非 git 目录时为 null,
+// 直接访问 .git_status.staged 会 null 解引用崩溃。此 wrapper 先判空。
+// api.at 把 git_status 擦成非可选 struct(type 层),但 codegen 生成 any,运行时
+// 形状由服务端决定,故这里用 != None 运行时判断。
+fn compute_git_label(pc PromptContext) str {
+    if pc.git_status != None {
+        return format_git_label(pc.git_branch, pc.git_status.staged, pc.git_status.unstaged, pc.git_status.untracked, pc.git_status.conflicted, pc.git_status.ahead, pc.git_status.behind)
+    }
+    // git_status 为 null(非 git 目录):只显示分支名,或空
+    if pc.git_branch != "" {
+        return "⎇ " + pc.git_branch
+    }
+    return ""
+}
+
+store ShellStore {
+    model {
+        // ── 核心状态 ──
+        var blocks List<Block> = List<Block>.new([])
+        var cwd str = ""
+        var home str = ""
+        var next_id int = 0
+
+        // ── Boot 数据 ──
+        var commands List<ToolEntry> = List<ToolEntry>.new([])
+        var command_names []str = []
+
+        // ── 历史持久化 (Plan 040 M6) ──
+        var persisted_history []str = []
+
+        // ── Prompt 上下文 (Plan 041 M5: git 分支/状态) ──
+        // Note: PromptContext.git_status 类型是 GitStatusInfo(非可选 struct),
+        // 不能用 None 默认(parse FieldMismatch)。用一个全零 GitStatusInfo 占位
+        // (inline,不在 model{} 里声明临时变量——model{} 只接受字段默认值)。
+        var git_info PromptContext = PromptContext{ git_branch: "", git_status: GitStatusInfo{ staged: 0, unstaged: 0, untracked: 0, conflicted: 0, ahead: 0, behind: 0 } }
+
+        // ── 侧栏开关 ──
+        var sidebar_open bool = true
+
+        // Plan 055 Phase A: 后台作业列表(`cmd &`)。
+        var job_list List<JobInfo> = List<JobInfo>.new([])
+
+        // ── git_label(APP-05/06):格式化的 git 分支+状态标签 ──
+        // computed 多行 body 在 vm 风险,改用 handler 调 module fn 写此字段。
+        // 格式对齐 Vue App.vue:75-92:"⎇ main +2 !1 ?3 ✗0 ⇡1 ⇣0"。
+        var git_label str = ""
+
+        // ── SSE 桥预置字段(M1)──
+        // VM 无法把 struct 作为 handler 参数(renderer push_value 对 Obj 推占位 0)。
+        // renderer 在触发 RunOutput/RunResult 前,把事件数据写入这些字段;
+        // handler body 读它们(无参 handler)。RunCommand 后写 __pending_command_*,
+        // renderer 读出后提交执行器线程(merged 模式 std::process / HTTP 模式 POST)。
+        var __sse_block_id int = 0
+        var __sse_chunk str = ""
+        var __sse_cwd str = ""
+        var __sse_status str = ""
+        var __sse_output_text str = ""
+        // Plan 052: 完整结构化 output(vue 模式 SSE 透传 r.output 整个对象)。
+        // 承载 Table/Record/Code/Error/Text 等所有变体(__sse_output_text 只能承载文本)。
+        // VM merged 模式不填此字段(renderer 走 update_block_in_state 直写 block),
+        // RunResult handler 判断它为空时回退到 streamed_text。
+        var __sse_output RenderedOutput = RenderedOutput{}
+        var __sse_duration_ms int = 0
+        // Plan 054 M2: SSE 透传的退出码(对齐 CLI $?)。
+        var __sse_exit_code int = 0
+        // Plan 055 Phase A.3: SSE 透传的作业事件字段(JobStarted/JobDone
+        // 无参 handler 读,对齐 __sse_* 预置模式)。
+        var __sse_job_id int = 0
+        var __sse_job_cmd str = ""
+        var __sse_job_exit int = 0
+        var __pending_command_id int = 0
+        var __pending_command_str str = ""
+        // Plan 062 T11: 待回填的 AI 建议命令(翻译成功后由 RefreshContext
+        // 经 ai_pending 拉取;App 经 inject_src 传给 PromptBar 的
+        // injected_command → 回填输入框 = 编辑入口,Pick 同语义)。
+        var ai_pending_cmd str = ""
+        // Plan 063 T1: suggest-next 建议 chips(命令完成后后台拉取的
+        // 「接下来可能想」×3;RefreshContext 经 ai_next 拉取 JSON 数组串,
+        // 此处 substr 引号对扫描解析成平行 str 数组 —— cd 目录补全的
+        // fs.read_dir 解析同款(建议命令是简单命令,引号边角可忽略)。
+        var ai_next_cmds []str = []
+        // Plan 063 T2: AI 建议分步数据(块本地字段在 merged 模式由
+        // renderer 构造、不含新契约字段;handler 也遍历不了 renderer
+        // owned 的 .blocks(Cancel 注释同证)拿不到块 id —— 两处都是引擎
+        // 边界,Phase 1 零引擎不动 auto-lang,故放 store 级且不绑定块 id:
+        // 最新一次翻译的 steps 供 multi 建议卡渲染(单活跃翻译块假设,
+        // 连续两次 multi 翻译的旧块会显示新 steps —— 记计划的已知边角)。
+        // styles 平行存每步样式串(已执行步换灰;视图条件文法不支持
+        // 索引读,●色点同款预计算)。
+        var ai_steps_list []str = []
+        var ai_steps_styles []str = []
+        // Plan 063 T4: AI chat 抽屉(右侧面板)。chat_events 由 SSE 事件族
+        // 维护:VM merged 模式 renderer 直写 Value::Array(job_list 同款),
+        // vue/HTTP 模式由下方无参 handler 读 __ai_* 预置字段追加(RunOutput
+        // 同款双轨)。?? 提交时 RunCommand 自动开抽屉。
+        var chat_drawer_open bool = false
+        var chat_events List<ChatEvent> = List<ChatEvent>.new([])
+        // Plan 063 T4: vue 轨 SSE 预置字段(ai_* 事件族,VM 轨由 renderer
+        // 直写不经 handler)。
+        var __ai_block_id int = 0
+        var __ai_turn int = 0
+        var __ai_text str = ""
+        var __ai_tool str = ""
+        var __ai_args str = ""
+        var __ai_result str = ""
+        var __ai_question str = ""
+    }
+
+    msg Msg { Init, RunCommand(str), RunResult, RunOutput,
+              Cancel, Complete(str, int),
+              NavigateHistory(bool), OpenHistorySearch, CloseHistorySearch,
+              SelectHistory(str), ToggleSidebar, PickTool(str), RefreshGit, RefreshContext, ClearScreen,
+              OpenPath(str), DeleteBlock(int), ToggleCollapse(int), RefreshJobs, KillJob(int), JobStarted, JobDone,
+              ClearAiPending, RunAiStep(int, int), RunAllSteps(int),
+              AiTurn, AiChunk, AiToolCall, AiToolResult, ChatCleared, ToggleChatDrawer }
+
+    computed {
+        // Note: computed uses parse_expr (not parse_body), so complex
+        // .field access may overflow. Keep simple for now.
+        history => self.persisted_history
+        // git_label 不再设 computed —— var git_label 与 computed 同名在 vue
+        // codegen 产重复标识符(TS2300);读取方直接用 var(语义相同)。
+    }
+
+    on {
+        // ── 初始化:拉取 boot 数据 + 历史 + git ──
+        .Init -> {
+            // Plan 057:cwd/home 取自 BootSnapshot —— HTTP 模式下来自真后端
+            // (ash-server 的 Shell 会话 cwd/home);merged 模式 mock 返回 "."
+            // (执行器在进程 cwd 执行,与原硬编码 "." 等价)。
+            var snap = command_list()
+            .cwd = snap.cwd
+            .home = snap.home
+            // 调 command_list() 拉取侧栏命令表(Plan 044 M2:79 命令,对齐 vue 版)。
+            // 路径同 vue:store.Init → command_list → 侧栏 ToolSidebar。
+            .commands = snap.commands
+            var names List<str> = List<str>.new([])
+            .command_names = names
+            // 读真实历史文件(Plan 044 M4:对齐 vue 版 read_history)。
+            var hist = history()
+            .persisted_history = hist
+            // APP-05/06:git_label。Init 时调 prompt_context() 获取真实 git 信息
+            // (RunResult handler 不会被 renderer 调用 — update_block_in_state
+            // 直接在 Rust 侧更新 block,绕过 store handler。故在 Init 拉一次)。
+            .git_info = prompt_context()
+            .git_label = compute_git_label(.git_info)
+            // Plan 055 Phase A: 拉取后台作业列表。
+            .job_list = jobs()
+            // Plan 064 T2: 开机脚本(`ASH_BOOT_SCRIPT` env 构造的完整命令串,
+            // worker 静态读 env;空 = 无)。Init 末尾整体提交(.RunCommand
+            // sibling 调用,063 RunAiStep 同款)—— 开窗即跑,过程/结果落块。
+            // 块收尾依赖引擎侧 update_block_in_state 对 store 内部提交块
+            // (VM 堆引用)的兼容(auto-lang 064 修复)。
+            var boot_cmd str = boot_script()
+            if boot_cmd != "" {
+                .RunCommand(boot_cmd)
+            }
+        }
+
+        // ── 命令执行 ──
+        // Note: VM handler_codegen does not support full `Type{ field: val }`
+        // struct literals for state structs ("Undefined variable: self").
+        // Build via empty literal + field assignment (verified pattern).
+        .RunCommand(cmd) -> {
+            // Plan 063 T4:`??` 提交自动开 chat 抽屉(块内形态保留 fallback,
+            // 抽屉是结构化渲染主位)。
+            if cmd.trim().starts_with("?") {
+                .chat_drawer_open = true
+            }
+            // Plan 054 M1:vue/HTTP 模式 store 自己 push Running block(无 renderer
+            // 桥) + 发命令到后端。VM 模式 renderer 拦截 RunCommand 构造 block,
+            // 此处的 push/run_command 由 VM mock 或 renderer 处理(兼容)。
+            // VM 缺陷规避(实测 2026-08-21):handler 内 `var id int = .next_id`
+            // 的局部 int 会被装箱成 VmRef —— 写 __pending_command_id 后 renderer
+            // 读成 0、所有 block id 撞 0 导致结果只回写首个;run_command(id, cmd)
+            // 的 HTTP 改写也因 VmRef 参数 json.from_value 失败而静默不发 POST。
+            // 改字段→字段直读(.next_id 的读写本身正常),不经过局部 int。
+            .__pending_command_id = .next_id
+            .next_id = .next_id + 1
+            // 完整字面量(嵌套同 Init 的 PromptContext 先例):空字面量在 vue
+            // codegen 产 `let block = {}` 空 TS 对象,后续属性赋值报 TS2339。
+            // 全字面量占位(字段值用字面量,不用 .dot 路径 —— 字面量位的
+            // self 引用在 VM handler codegen 报 Undefined variable: self)+
+            // 动态字段事后赋值:TS 侧字面量含全部字段,后续赋值不报 TS2339。
+            var block Block = Block{ id: 0, command: "", cwd: "",
+                status: BlockStatus{ kind: "Running", message: "" }, output: RenderedOutput{},
+                streamed_text: "", duration_ms: 0, exit_code: 0, collapsed: false,
+                table_sort_col: -1, table_sort_dir: 1, table_filter_q: "",
+                steps: [], step_styles: [], turn: 0 }
+            block.id = .__pending_command_id
+            block.command = cmd
+            block.cwd = .cwd
+            .blocks.push(block)
+            // VM renderer 桥接信号(保留 — renderer 读此提交执行器线程)
+            .__pending_command_str = cmd
+            // HTTP 模式:POST /api/run_command,结果经 /api/stream SSE 推回
+            // Plan 060:附带会话 cwd —— merged 模式 shell.at 经 native 提交执行;
+            // HTTP 模式 body 携带但 ash-server 忽略(自管会话)。
+            run_command(.__pending_command_id, cmd, .cwd)
+        }
+
+        // ── 流式输出块(逐行追加到 Running block) ──
+        // M1:无参 handler。renderer 在触发前把 {block_id, chunk} 写入
+        // __sse_block_id / __sse_chunk 预置字段(VM 不能收 struct 参)。
+        .RunOutput -> {
+            for b in .blocks {
+                if b.id == .__sse_block_id {
+                    b.streamed_text = b.streamed_text + .__sse_chunk
+                }
+            }
+        }
+
+        // ── 命令最终结果 ──
+        // M1:无参 handler。renderer 预置 __sse_block_id / __sse_status /
+        // __sse_output_text / __sse_duration_ms / __sse_cwd。
+        // status 形状:"Success"(裸串)| "Cancelled"(裸串)| {"Failed":msg}(JSON 串)。
+        // merged mock 模式 output 为空 —— 用 streamed_text 作 output.Text(执行器
+        // 已把 stdout 流式推到 streamed_text)。HTTP 模式 __sse_output_text 带
+        // 后端 RenderedOutput.Text。
+        .RunResult -> {
+            .cwd = .__sse_cwd
+            .git_info = prompt_context()
+            for b in .blocks {
+                if b.id == .__sse_block_id {
+                    var st BlockStatus = BlockStatus{ kind: "Success", message: "" }
+                    if .__sse_status == "Success" {
+                        st.kind = "Success"
+                        st.message = ""
+                        b.status = st
+                        // Plan 052: 优先用 __sse_output(vue 模式 SSE 透传的完整
+                        // 结构化 output,可能是 Table/Record/Code/Error/Text)。
+                        // 判断"有没有变体":任一变体字段非 None 即说明 SSE 透传了
+                        // 完整 output(Table 时 .Text 是 None,故不能只看 .Text)。
+                        // (原 `!= RenderedOutput{}` 写法在 .at 解析器下语法错误,
+                        //  改为显式 || 变体判断 —— Plan 053 M6 修正。)
+                        // VM merged 模式 renderer 不填 __sse_output(所有变体 None),
+                        // 走 streamed_text 回退。
+                        if .__sse_output.Text != None || .__sse_output.Table != None || .__sse_output.Record != None || .__sse_output.Code != None || .__sse_output.Error != None || .__sse_output.AiSuggestion != None {
+                            b.output = .__sse_output
+                        } else {
+                            var out RenderedOutput = RenderedOutput{ Text: b.streamed_text }
+                            b.output = out
+                        }
+                        b.streamed_text = ""
+                        b.duration_ms = .__sse_duration_ms
+                        b.exit_code = .__sse_exit_code
+                    } else {
+                        if .__sse_status == "Cancelled" {
+                            st.kind = "Cancelled"
+                            st.message = ""
+                        } else {
+                            st.kind = "Failed"
+                            // Plan 051 M3 (GAP-B): 失败时 __sse_status 形状是
+                            // {"Failed": msg}(externally-tagged 枚举),取 .Failed
+                            // 得到错误消息。.__sse_status 类型在 api.at 是 str,
+                            // codegen 擦成 any,JS 动态派发 .Failed 可行。
+                            st.message = .__sse_status.Failed
+                        }
+                        b.status = st
+                        b.output = None
+                        b.streamed_text = ""
+                        b.duration_ms = .__sse_duration_ms
+                        b.exit_code = .__sse_exit_code
+                    }
+                }
+            }
+        }
+
+        // ── 取消(CMD-06:只停首个 Running)──
+        // blocks 由 renderer 管理(Value::Array),vm handler 读 .blocks 为 nil,
+        // 此 for 循环实际不执行。真正的取消(CMD-06 只停首个 + 进程 kill)在
+        // renderer 的 Cancel 拦截里用 Rust 完成。保留此 handler 供非 vm 路径。
+        .Cancel -> {
+            // Plan 054 M1:HTTP 模式 POST /api/cancel(后端 kill 子进程)。
+            // VM 模式 cancel() 是 mock no-op,真取消由 renderer 拦截完成。
+            cancel()
+            for b in .blocks {
+                if b.status.kind == "Running" {
+                    var st BlockStatus = BlockStatus{ kind: "Success", message: "" }
+                    st.kind = "Cancelled"
+                    st.message = ""
+                    b.status = st
+                }
+            }
+        }
+
+        // ── 补全(由 PromptBar 调用,返回候选) ──
+        .Complete(line, cursor) -> {
+            // 补全候选通过 return 值传给调用者
+            var items = complete(line, cursor)
+
+        }
+
+        // ── 刷新 git 信息 ──
+        .RefreshGit -> {
+            // Plan 051 M3:经 compute_git_label 安全访问(防 git_status null)。
+            .git_label = compute_git_label(.git_info)
+        }
+
+        // ── 刷新 prompt 上下文(git 分支/状态)──
+        // Plan 057:renderer 在 command_result 后触发(cd 换分支/改仓库状态后
+        // 标题栏 git 标签及时更新)。HTTP 模式 prompt_context() 走真后端;
+        // merged 模式为 mock(静态,无害)。RefreshGit 只重算 label 不拉新数据,
+        // 故单独一个 handler。
+        .RefreshContext -> {
+            .git_info = prompt_context()
+            .git_label = compute_git_label(.git_info)
+            // Plan 058:命令完成时刷新历史 —— persisted_history 原先只在 Init
+            // 拉一次,执行新命令后 ↑ 历史导航走的是启动快照(用户实测:刚跑完
+            // `ls | where type == file` 按 ↑ 显示的是旧命令)。command_result
+            // 时后端历史已含新命令,重拉保证 ↑ 从最新开始。Vue 版同理受益
+            // (codegen 将 history() 映射为 api fetch)。
+            .persisted_history = history()
+            // Plan 062 T11: command_result(含 AI 翻译完成)后拉待回填建议 →
+            // App inject_src → PromptBar injected_command watch → 填输入框。
+            // 槽位取后即清,普通命令完成时恒为空串、无副作用。
+            var pending_ai str = ai_pending()
+            if pending_ai != "" {
+                .ai_pending_cmd = pending_ai
+            }
+            // Plan 063 T1: suggest-next chips(命令完成后后台拉取的建议 ×3,
+            // 取后即清 —— 拉空即清 chips)。JSON 数组串用 substr 引号对扫描
+            // 解析(cd 目录补全的 fs.read_dir 解析同款;建议命令是简单命令,
+            // 内嵌引号的转义边角忽略)。handler 侧写平行 str 数组,视图侧
+            // 循环渲染(s_labels 同款)。
+            var raw_next str = ai_next()
+            var nexts []str = []
+            var nn int = raw_next.len()
+            var npi int = 0
+            var n_in_q bool = false
+            var n_cur str = ""
+            for npi < nn {
+                var npc str = raw_next.substr(npi, 1)
+                if npc == "\"" {
+                    if n_in_q {
+                        if n_cur != "" {
+                            nexts.push(n_cur)
+                        }
+                        n_cur = ""
+                        n_in_q = false
+                    } else {
+                        n_in_q = true
+                    }
+                } else {
+                    if n_in_q {
+                        n_cur = n_cur + npc
+                    }
+                }
+                npi = npi + 1
+            }
+            // Plan 063 复查修正(064 期间排查):RefreshContext 在一次命令
+            // 后可能被多次触发(实测 4 次:首拉有数据、后续空)—— 空拉
+            // 不覆盖(ai_pending 段 062 起就有同款守卫,chips 段原先漏了,
+            // 数据被空拉清掉致 SN 族间歇失败)。语义:chips 保留到下一次
+            // 「有数据」的拉取才替换(config 关后旧 chips 残留属可接受边角,
+            // 同 CLI 最后建议残留到退出)。
+            if nexts.len() > 0 {
+                .ai_next_cmds = nexts
+            }
+            // Plan 063 T2: 翻译完成时后端把拆步结果(steps,\n 连接)落在
+            // ai_steps 槽(与 ai_pending 同款「槽位先落再发事件」),此处
+            // 拉取后写入 store 级分步字段 + 定位翻译块(`?` 前缀,取最后
+            // 一个 = 最新)。不走 AiSuggestion 事件的 handler 深路径读
+            // (b.output.AiSuggestion.steps 三层读在 VM 静默中止),也不写
+            // 块本地 steps 字段(merged 模式 renderer 构造的块不含新契约
+            // 字段 —— 引擎边界)—— str 槽拉取 + substr 纯字符串拆分是
+            // cd 目录补全已验证的通道,store 字段写有 ai_pending_cmd 先例。
+            var raw_steps str = ai_steps()
+            if raw_steps != "" {
+                var s_sts []str = []
+                var s_sty []str = []
+                var s_n int = raw_steps.len()
+                var s_i int = 0
+                var s_cur str = ""
+                for s_i < s_n {
+                    var s_c str = raw_steps.substr(s_i, 1)
+                    if s_c == "\n" {
+                        if s_cur != "" {
+                            s_sts.push(s_cur)
+                            s_sty.push("text-xs font-mono-ash text-foreground/90 whitespace-pre-wrap break-words flex-1 min-w-0")
+                        }
+                        s_cur = ""
+                    } else {
+                        s_cur = s_cur + s_c
+                    }
+                    s_i = s_i + 1
+                }
+                if s_cur != "" {
+                    s_sts.push(s_cur)
+                    s_sty.push("text-xs font-mono-ash text-foreground/90 whitespace-pre-wrap break-words flex-1 min-w-0")
+                }
+                if s_sts.len() > 0 {
+                    .ai_steps_list = s_sts
+                    .ai_steps_styles = s_sty
+                }
+            }
+        }
+
+        // ── 侧栏 ──
+        .ToggleSidebar -> {
+            .sidebar_open = !.sidebar_open
+        }
+
+        // ── 用 OS 默认程序打开路径(点击表格单元格) ──
+        .OpenPath(path) -> {
+            open_path(path)
+        }
+
+        // ── 清屏(归档所有 blocks) ──
+        .ClearScreen -> {
+            .blocks = List<Block>.new([])
+        }
+
+        // Plan 054 M3: 删除指定 block(按 id 过滤,保留其余)。
+        .DeleteBlock(id) -> {
+            var kept List<Block> = List<Block>.new([])
+            for b in .blocks {
+                if b.id != id {
+                    kept.push(b)
+                }
+            }
+            .blocks = kept
+        }
+
+        // Plan 055 D5: 切换 block 折叠(per-block,避免 VM 单根 state 合并
+        // 导致点一个全折叠;vue 模式本就 per-instance,此 handler 两者统一)。
+        .ToggleCollapse(id) -> {
+            for b in .blocks {
+                if b.id == id {
+                    b.collapsed = !b.collapsed
+                }
+            }
+        }
+
+        // Plan 055 Phase A: 刷新后台作业列表(轮询;SSE JobStarted/JobDone
+        // 实时 dispatch 留 A.3)。RunCommand 后台 `&` 后可手动点标题栏刷新。
+        .RefreshJobs -> {
+            .job_list = jobs()
+        }
+
+        // Plan 055 Phase A: kill 后台作业 + 刷新列表。
+        .KillJob(job_id) -> {
+            kill_job(job_id)
+            .job_list = jobs()
+        }
+
+        // Plan 062 T11: 关闭 AI 建议条(PromptBar ✕ / 执行后调用)。
+        .ClearAiPending -> {
+            .ai_pending_cmd = ""
+        }
+
+        // Plan 063 T2: AI 建议分步执行(单步,BlockItem 直调转发)。标记
+        // 已执行(store 级平行数组整体重建 —— VM 的 SET_ELEM 元素赋值不可
+        // 靠,PickCompletion 注释同因;已执行步 = "✓ " 前缀 + 灰样式),
+        // 循环外再提交执行(迭代中 push .blocks 有迭代器风险)。
+        .RunAiStep(id, idx) -> {
+            var chosen str = ""
+            if idx >= 0 && idx < .ai_steps_list.len() {
+                var upd []str = []
+                var usty []str = []
+                var ui int = 0
+                for st in .ai_steps_list {
+                    if ui == idx {
+                        chosen = st
+                        upd.push("✓ " + st)
+                        usty.push("text-xs font-mono-ash text-muted-foreground/50 whitespace-pre-wrap break-words flex-1 min-w-0")
+                    } else {
+                        upd.push(st)
+                        usty.push("text-xs font-mono-ash text-foreground/90 whitespace-pre-wrap break-words flex-1 min-w-0")
+                    }
+                    ui = ui + 1
+                }
+                .ai_steps_list = upd
+                .ai_steps_styles = usty
+            }
+            if chosen != "" {
+                // 重复点击已执行步:剥 ✓ 前缀取原始命令。
+                if chosen.starts_with("✓ ") {
+                    chosen = chosen.substr(2, chosen.len() - 2)
+                }
+                .RunCommand(chosen)
+            }
+        }
+
+        // Plan 063 T2: 全部执行(逐条派发;worker 主循环串行处理,天然
+        // 按序落块 —— [▶▶ 全部执行] 替代整条 && 执行,CLI F3 [s] 分步后
+        // 逐条 y 的 GUI 等价)。
+        .RunAllSteps(id) -> {
+            var origs []str = []
+            for st in .ai_steps_list {
+                if st.starts_with("✓ ") {
+                    origs.push(st.substr(2, st.len() - 2))
+                } else {
+                    origs.push(st)
+                }
+            }
+            var marked []str = []
+            var msty []str = []
+            for st2 in origs {
+                marked.push("✓ " + st2)
+                msty.push("text-xs font-mono-ash text-muted-foreground/50 whitespace-pre-wrap break-words flex-1 min-w-0")
+            }
+            .ai_steps_list = marked
+            .ai_steps_styles = msty
+            for st4 in origs {
+                .RunCommand(st4)
+            }
+        }
+
+        // Plan 055 Phase A.3: SSE JobStarted/JobDone 实时更新 jobs(无需轮询)。
+        // __sse_job_* 由 codegen SSE dispatch 预置(同 RunOutput/RunResult 模式)。
+        .JobStarted -> {
+            var ji JobInfo = JobInfo{ id: 0, command: "", state: "Running", exit_code: 0 }
+            ji.id = .__sse_job_id
+            ji.command = .__sse_job_cmd
+            ji.id = .__sse_job_id
+            ji.command = .__sse_job_cmd
+            ji.state = "Running"
+            ji.exit_code = 0
+            .job_list.push(ji)
+        }
+
+        .JobDone -> {
+            // 移除已完成的 job(按 id 过滤,保留其余)。
+            var kept List<JobInfo> = List<JobInfo>.new([])
+            for j in .job_list {
+                if j.id != .__sse_job_id {
+                    kept.push(j)
+                }
+            }
+            .job_list = kept
+        }
+
+        // ── Plan 063 T4: AI chat 抽屉事件族(vue/HTTP 轨;VM merged 模式
+        // 由 renderer 直写 chat_events 不经这些 handler,__ai_* 预置字段
+        // 由 vue codegen 的 SSE dispatch 填充,同 RunOutput/JobStarted 模式)──
+        .AiTurn -> {
+            // 不用 .str():本 handler 只在 vue 轨跑,JS '+' 自动 coerce
+            // number(jobs_label 同款注释);VM 轨由 renderer 直写不经此。
+            var t ChatEvent = ChatEvent{ kind: "turn", text: "" }
+            t.text = "── 第 " + .__ai_turn + " 轮 ──"
+            .chat_events.push(t)
+            var u ChatEvent = ChatEvent{ kind: "user", text: "" }
+            u.text = .__ai_question
+            .chat_events.push(u)
+        }
+
+        .AiChunk -> {
+            var c ChatEvent = ChatEvent{ kind: "text", text: "" }
+            c.text = .__ai_text
+            .chat_events.push(c)
+        }
+
+        .AiToolCall -> {
+            var c ChatEvent = ChatEvent{ kind: "tool", text: "" }
+            c.text = "⚙ " + .__ai_tool + " " + .__ai_args
+            .chat_events.push(c)
+        }
+
+        .AiToolResult -> {
+            var c ChatEvent = ChatEvent{ kind: "result", text: "" }
+            c.text = "← " + .__ai_tool + ": " + .__ai_result
+            .chat_events.push(c)
+        }
+
+        // `?? /clear` 后抽屉会话历史一并清空。
+        .ChatCleared -> {
+            .chat_events = List<ChatEvent>.new([])
+        }
+
+        // Plan 063 T4: 标题栏 💬 开合抽屉。
+        .ToggleChatDrawer -> {
+            .chat_drawer_open = !.chat_drawer_open
+        }
+    }
+}

@@ -6,10 +6,14 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_DIR="$(cd "$SCRIPT_DIR/.." && pwd)/ash-server"
 AUTO_BIN="${AUTO_BIN:-auto}"
 
-# 后端 cdylib 缺失则构建(merged 装载需要)
-if [ ! -f "$BACKEND_DIR/target/debug/ash_server.dll" ] && [ ! -f "$BACKEND_DIR/target/debug/libash_server.so" ]; then
-    echo "building ash-server cdylib (requires auto-lang master build first)..."
-    (cd "$BACKEND_DIR" && cargo build)
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) lib=ash_server.dll ;;
+    Darwin) lib=libash_server.dylib ;;
+    *) lib=libash_server.so ;;
+esac
+if [ ! -f "$BACKEND_DIR/target/debug/$lib" ]; then
+    echo "ash-server cdylib is missing: $BACKEND_DIR/target/debug/$lib. Run cargo build --locked in $BACKEND_DIR." >&2
+    exit 1
 fi
 
 if ! AUTO_BIN_PATH="$(command -v "$AUTO_BIN")"; then

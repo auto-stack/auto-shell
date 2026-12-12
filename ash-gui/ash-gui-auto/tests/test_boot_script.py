@@ -33,7 +33,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
 from test_command_exec import _submit_command  # noqa: E402
-from test_command_exec import _find_prompt_input_vnode  # noqa: E402
+from test_command_exec import _block_state  # noqa: E402
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -77,17 +77,17 @@ def manual_script():
 # ── BS-01/02: boot round ────────────────────────────────────────────────────
 
 def test_bs01_boot_script_runs_in_block(mcp):
-    """开窗即跑:VM 启动后无任何输入,块自动出现,`>` 行输出落块
+    """开窗即跑:AV 启动后无任何输入,块自动出现,`>` 行输出落块
     (Init 直提 + 引擎侧块匹配兼容,计划 §2)。"""
     if not _boot_round():
         pytest.skip("set ASH_BOOT_SCRIPT=<script> for BS-01/02 (boot round)")
     ok = mcp.wait_until(
         lambda c: "boot-script-ran" in c.snapshot(), timeout=20, interval=0.5
     )
-    assert ok, f"boot script did not run / output not in block:\n{mcp.state('blocks')[:600]}"
-    st = mcp.state("blocks")
-    assert 'command: "script' in st, f"block title is not the script command:\n{st[:400]}"
-    assert 'kind: "Success"' in st, f"boot script block not Success:\n{st[:600]}"
+    assert ok, f"boot script did not run / output not in block:\n{_block_state(mcp)[:600]}"
+    st = _block_state(mcp)
+    assert ' "script ' in st, f"block title is not the script command:\n{st[:400]}"
+    assert ' "Success"' in st and 'av · exit 0 ·' in st, f"boot script block not Success:\n{st[:600]}"
 
 
 def test_bs02_boot_args_reach_dollar1(mcp):
@@ -106,7 +106,10 @@ def test_bs03_manual_script_command(mcp, manual_script):
     """手输 `script <路径> <arg>` → 脚本执行,输出落块(通用入口,免 env)。"""
     if _boot_round():
         pytest.skip("BS-03 runs in the default round (no ASH_BOOT_SCRIPT)")
-    _submit_command(mcp, "script tmp/manual-test.ash positional-arg")
+    path = MANUAL_SCRIPT.as_posix()
+    if " " in path:
+        path = f'"{path}"'
+    _submit_command(mcp, f"script {path} positional-arg")
     ok = mcp.wait_until(
         lambda c: (
             "manual-script-ran" in c.snapshot()
@@ -115,6 +118,6 @@ def test_bs03_manual_script_command(mcp, manual_script):
         timeout=15,
         interval=0.5,
     )
-    assert ok, f"manual script command did not run with output:\n{mcp.state('blocks')[:600]}"
-    st = mcp.state("blocks")
-    assert 'kind: "Success"' in st, f"script block not Success:\n{st[:600]}"
+    assert ok, f"manual script command did not run with output:\n{_block_state(mcp)[:600]}"
+    st = _block_state(mcp)
+    assert ' "Success"' in st and 'av · exit 0 ·' in st, f"script block not Success:\n{st[:600]}"

@@ -25,36 +25,29 @@ $ErrorActionPreference = "Stop"
 $BackendDir = Join-Path (Split-Path -Parent $PSScriptRoot) "ash-server"
 $BackendDll = Join-Path $BackendDir "target\debug\ash_server.dll"
 
-if (-not (Test-Path $BackendDll)) {
-    Write-Host "ash-server cdylib 未构建,开始构建(merged 模式装载外部后端需要)..."
-    Push-Location $BackendDir
-    try {
-        cargo build
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    } finally {
-        Pop-Location
-    }
+if (-not (Test-Path -LiteralPath $BackendDll -PathType Leaf)) {
+    Write-Error "ash-server cdylib is missing: $BackendDll. Run cargo build --locked in $BackendDir."
+    exit 1
 }
 
 if ($AutoBin -eq "") {
-    $cmd = Get-Command auto -ErrorAction SilentlyContinue
+    $cmd = Get-Command auto -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) {
         $AutoBin = $cmd.Source
     } else {
-        $AutoBin = "D:\autostack\auto-man\target\debug\auto.exe"
+        Write-Error "auto.exe is missing. Install AutoMan or pass -AutoBin."
+        exit 1
     }
 }
-if (-not (Test-Path $AutoBin)) {
+if (-not (Test-Path -LiteralPath $AutoBin -PathType Leaf)) {
     Write-Host "auto.exe 未找到($AutoBin)——请先安装候选或构建 auto-man(cargo build -p auto)。"
     exit 1
 }
 
 # Plan 064: 开机脚本 env(见 param 注释)。
 if ($Script -ne "") {
-    $env:ASH_BOOT_SCRIPT = $Script
-    if ($ScriptArgs -ne "") {
-        $env:ASH_BOOT_ARGS = $ScriptArgs
-    }
+    $env:ASH_BOOT_SCRIPT = [IO.Path]::GetFullPath($Script, $PWD.ProviderPath).Replace("\", "/")
+    $env:ASH_BOOT_ARGS = $ScriptArgs
     Write-Host "开机脚本: $Script $ScriptArgs"
 }
 

@@ -37,6 +37,7 @@ use crate::worker::ShellHandle;
 #[derive(Clone)]
 pub struct AppState {
     pub shell: ShellHandle,
+    progress: crate::progress::Monitor,
 }
 
 /// Build the axum router with all API routes + the request guard
@@ -47,11 +48,13 @@ pub fn create_router(shell: ShellHandle) -> Router {
 
 /// Testable entry: router with an explicit guard configuration.
 pub fn create_router_with_guard(shell: ShellHandle, guard: GuardConfig) -> Router {
-    let state = AppState { shell };
+    let progress = crate::progress::Monitor::subscribe(&shell);
+    let state = AppState { shell, progress };
 
     Router::new()
         .route("/api/command_list", get(command_list))
         .route("/api/history", get(history))
+        .route("/api/command_progress", get(command_progress))
         .route("/api/complete", post(complete))
         .route("/api/prompt_context", get(prompt_context))
         .route("/api/run_command", post(run_command))
@@ -83,6 +86,10 @@ async fn command_list(State(state): State<AppState>) -> impl IntoResponse {
         Ok(snap) => Json(snap).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
+}
+
+async fn command_progress(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.progress.read())
 }
 
 async fn history(State(_state): State<AppState>) -> impl IntoResponse {
@@ -145,7 +152,8 @@ async fn run_command(
         },
         None => None,
     };
-    // Non-blocking — result arrives via the SSE stream.
+    // Non-blocking: checked clients read progress and SSE clients subscribe.
+    state.progress.begin(body.block_id);
     state
         .shell
         .run_command_with_engine(body.block_id, body.cmd, parsed_engine);
