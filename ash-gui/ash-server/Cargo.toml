@@ -31,12 +31,6 @@ async-trait = "0.1"
 # 宿主桥协议:auto_host_runtime::host_runtime::backend_abi(cdylib 装载/事件注入 ABI, PLAN-1320)。
 auto-host-runtime = { path = "../../../auto-lang/crates/auto-host-runtime" }
 
-# ui-iced 会启用 wgpu-hal 的 DX12 后端。让 GUI host 与 wgpu-hal 使用相同
-# 的 Windows bindings；ash-server/Cargo.lock 同时将 gpu-allocator 对齐到 0.58，
-# 否则 DX12 类型来自不同版本的 windows/windows-core，无法互相传递。
-[target.'cfg(windows)'.dependencies]
-windows = "0.58"
-
 # Async runtime + channels
 tokio = { version = "1", features = ["sync", "rt", "rt-multi-thread", "time", "macros"] }
 
@@ -48,6 +42,12 @@ serde_json = "1.0"
 # 原 http.rs 注释自称 "+ CORS" 但没有实现,防护由 guard.rs 中间件承担)
 axum = "0.7"
 tokio-stream = { version = "0.1", features = ["sync"] }
+
+# ui-iced 会启用 wgpu-hal 的 DX12 后端。让 GUI host 与 wgpu-hal 使用相同
+# 的 Windows bindings；ash-server/Cargo.lock 同时将 gpu-allocator 对齐到 0.58，
+# 否则 DX12 类型来自不同版本的 windows/windows-core，无法互相传递。
+[target.'cfg(windows)'.dependencies]
+windows = "0.58"
 
 [dev-dependencies]
 # Plan 072 M1: guard 路由级测试(oneshot 直接打 Router)。
