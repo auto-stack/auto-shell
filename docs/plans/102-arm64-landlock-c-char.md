@@ -1,6 +1,6 @@
 ---
 plan_id: PLAN-102
-status: drafting
+status: executing
 feature_name: ARM64 上的 ash Linux C 字符指针
 author: [Codex]
 created_at: 2026-12-20

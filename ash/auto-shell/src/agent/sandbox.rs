@@ -340,7 +340,7 @@ pub(crate) fn apply_unix_pre_exec_sandbox(prepared: &PreparedUnixSandbox) {
     extern "C" {
         fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
         fn syscall(number: i64, ...) -> i64;
-        fn open(pathname: *const i8, flags: i32, ...) -> i32;
+        fn open(pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
         fn close(fd: i32) -> i32;
     }
     const O_PATH: i32 = 0o10000000;
@@ -364,7 +364,7 @@ pub(crate) fn apply_unix_pre_exec_sandbox(prepared: &PreparedUnixSandbox) {
             return;
         }
 
-        let add_raw_rule = |path_ptr: *const i8, access: u64| {
+        let add_raw_rule = |path_ptr: *const std::ffi::c_char, access: u64| {
             let fd = open(path_ptr, O_PATH | O_CLOEXEC);
             if fd >= 0 {
                 let rule = LandlockPathBeneathAttr {
