@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-102
-status: execution_done
+status: reviewed
 feature_name: ARM64 上的 ash Linux C 字符指针
 author: [Codex]
 created_at: 2026-12-20
 updated_at: 2026-12-20
 plan_revision: 1
-current_step: 2
+current_step: 3
 total_steps: 4
 supersedes_spec_components: []
 new_spec_components: []
@@ -55,10 +55,12 @@ AC-01 work · V-01、02 编译和沙箱探针成功，无权限变更。AC-02 wo
 
 - [✅] T-01 work · 独立 main 修复 sandbox.rs 和锁，V-01、02，AC-01。
 - [✅] T-02 work · 接 T-01 验用户消费路径，V-03，AC-02。
-- [ ] T-03 review · 冻结代码与复核原反例，AC-03。
+- [✅] T-03 review · 冻结代码与复核原反例，AC-03。
 - [ ] T-04 merge · 接复审，核归档、NEXT.md 与登记，AC-04。
 
 ## 9. 复审记录
+
+stage: review · final pass · r1 · 2a6f707，AC-01～03，见[独立复审](../../reviews/plan-102.md)。AC-04 转本地归档。
 
 stage: work · r1 · outcome: pass · AC-01、02。独立 main 361eaca → 2a6f707e7905ef1b2d1d99a493a43f8991eaa6bf，用户授权基线 049d506 §1～8。语言 ac292dd、auto-ai f1cac46，ash/Cargo.lock SHA256 d2a0fb9f75277ede6cc0f10cefca1d64ff9971378fe95e1cd1b10e0fb09e1431。隔离目录 plan-artifacts/plan-102/auto-shell，未改系统或远端。
 
