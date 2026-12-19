@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-102
-status: reviewed
+status: archived
 feature_name: ARM64 上的 ash Linux C 字符指针
 author: [Codex]
 created_at: 2026-12-20
 updated_at: 2026-12-20
 plan_revision: 1
-current_step: 3
+current_step: 4
 total_steps: 4
 supersedes_spec_components: []
 new_spec_components: []
@@ -17,7 +17,7 @@ touched_goals: []
 
 ## 0. 变更摘要
 
-由 [TERM-029](../../../auto-term/docs/plans/029-m35-spark-linux-terminal.md) §5、C05 的实测失败触发。用户于 2026-12-20 明确授权本仓实施与定向验证，限本地，无推送、发布、系统设置或 OS 组合改动。
+由 [TERM-029](../../../../auto-term/docs/plans/029-m35-spark-linux-terminal.md) §5、C05 的实测失败触发。用户于 2026-12-20 明确授权本仓实施与定向验证，限本地，无推送、发布、系统设置或 OS 组合改动。
 
 ## 1. 目标
 
@@ -33,7 +33,7 @@ Rust，aarch64-unknown-linux-gnu，Linux Landlock 与 PTY。
 
 ## 4. 需求分析与背景调查
 
-独立 main 361eaca，NEXT.md 取 102。见 archive/100-os-sandbox-r5-and-agent-atomic-toolbox.md、101-linux-cross-compile-and-aunix-vm-verification.md。源码 ash/auto-shell/src/agent/sandbox.rs:387 的 CString 指针为 u8，open 与闭包硬编码 i8，TERM-029 编译失败 E0308。锁与语言仓仅差 rustix 边。
+独立 main 361eaca，NEXT.md 取 102。见 100-os-sandbox-r5-and-agent-atomic-toolbox.md、101-linux-cross-compile-and-aunix-vm-verification.md。源码 ash/auto-shell/src/agent/sandbox.rs:387 的 CString 指针为 u8，open 与闭包硬编码 i8，TERM-029 编译失败 E0308。锁与语言仓仅差 rustix 边。
 
 ## 5. 详细设计
 
@@ -56,9 +56,10 @@ AC-01 work · V-01、02 编译和沙箱探针成功，无权限变更。AC-02 wo
 - [✅] T-01 work · 独立 main 修复 sandbox.rs 和锁，V-01、02，AC-01。
 - [✅] T-02 work · 接 T-01 验用户消费路径，V-03，AC-02。
 - [✅] T-03 review · 冻结代码与复核原反例，AC-03。
-- [ ] T-04 merge · 接复审，核归档、NEXT.md 与登记，AC-04。
+- [✅] T-04 merge · 接复审，核归档、NEXT.md 与登记，AC-04。
 
 ## 9. 复审记录
+nstage: merge · prepared、landed、canonical_verified · 2a6f707 为独立 main 交付，126fb3c 复审后 ash 无变更，无规范增量。已核锁、实际 ELF、NEXT 与[报告](../../reports/plan-102.md)，材料待守卫清理。
 
 stage: review · final pass · r1 · 2a6f707，AC-01～03，见[独立复审](../../reviews/plan-102.md)。AC-04 转本地归档。
 
