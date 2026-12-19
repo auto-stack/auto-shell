@@ -59,7 +59,8 @@ AC-01 work · V-01、02 编译和沙箱探针成功，无权限变更。AC-02 wo
 - [✅] T-04 merge · 接复审，核归档、NEXT.md 与登记，AC-04。
 
 ## 9. 复审记录
-nstage: merge · prepared、landed、canonical_verified · 2a6f707 为独立 main 交付，126fb3c 复审后 ash 无变更，无规范增量。已核锁、实际 ELF、NEXT 与[报告](../../reports/plan-102.md)，材料待守卫清理。
+nstage: merge · archived、cleaned · pass · plan-artifacts/plan-102/auto-shell 进程、映射与链接核查清零，删除 18722 文件、5981328076 字节，无额外工作树。仅同哈希 ash 由 TERM-029 留作复验，随其登记目录 bin 关闭。4/4，未推送。
+nstage: merge · prepared、landed、canonical_verified · 2a6f707 为独立 main 交付，126fb3c 复审后 ash 无变更，无规范增量。已核锁、实际 ELF、NEXT 与[报告](../../reports/plan-102.md)，归档 544fee5 后已清理并登记。
 
 stage: review · final pass · r1 · 2a6f707，AC-01～03，见[独立复审](../../reviews/plan-102.md)。AC-04 转本地归档。
 
