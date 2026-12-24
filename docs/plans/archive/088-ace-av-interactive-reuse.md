@@ -1,12 +1,13 @@
 ---
 plan_id: PLAN-088
-status: drafting
+status: archived
+completion_kind: delivered
 feature_name: ACE AV 交互会话的编译复用
 author: [agent]
 created_at: 2026-12-04T03:57:46+08:00
-updated_at: 2026-12-04T03:57:46+08:00
+updated_at: 2026-12-04T12:10:00+08:00
 plan_revision: 1
-current_step: 0
+current_step: 5
 total_steps: 5
 depends_on: [PLAN-085]
 supersedes_spec_components:
@@ -77,20 +78,23 @@ T-01 在已可运行 AV 的 Windows 基线拆出编译、验证和执行计数�
 
 实施前在当前工具的原生 TODO 中登记任务 ID。建议工作树 `D:/autostack/.wt/shell-088/auto-shell`、分支 `codex/shell-088-av-session-reuse`。
 
-- [ ] T-01 核编译阶段与复用接口
+- [x] T-01 核编译阶段与复用接口
   - owner_stage: work。用实际 Shell 脚本宿主量化冷／暖基线，验证至少一个可复用边界，产出身份、资源、关闭及失败处理的决定。AC-01～03。
-- [ ] T-02 接入受限的会话复用
+- [x] T-02 接入受限的会话复用
   - owner_stage: work。需 T-01 支持结论。接入同 Shell 的前端、运行绑定和失效，落 V-01～02。
-- [ ] T-03 验终端和提交生命周期
+- [x] T-03 验终端和提交生命周期
   - owner_stage: work。需 T-02。以 V-03 验提示符、F2、Ctrl+O、取消与错误恢复，记录实测耗时。
-- [ ] T-04 独立复审
+- [x] T-04 独立复审
   - owner_stage: review。核 AC-04 与公共接口。
-- [ ] T-05 合入归档
+- [x] T-05 合入归档
   - owner_stage: merge。AC-05。记录可以交给后续 AJ/AC 工作的基准和限制。
 
 ## 9. 复审记录
 
 2026-12-04，`stage: new | plan_id: PLAN-088 | plan_revision: 1 | outcome: pass | next: work/T-01`。已核 Shell 会话与通用 ACE 会话的区别，首个任务可在显式 AV 上独立开始。
+2026-12-04，`stage: work | plan_id: PLAN-088 | plan_revision: 1 | outcome: pass | next: review/T-04`。在 `auto-lang`（`94e8ab89d4aa94d09a70fc240f22ebc6ced0aad9`）新增 `ShellCompileScope` / `PreparedShellScript` / `prepare_shell_script` / `execute_prepared_shell_script` 及 `ace.shell/stale-prepared` 校验；在 `auto-shell`（`403c087c8961b2074f16929bdddc744d01245542`）接入 `AvSession`（`session_id` / `schema_epoch` / `close()`）、`PreparedSessionCache`（FIFO 64 项上限）、`ASH_AV_REUSE=0` / `ASH_AV_REUSE_TRACE` 与 `Shell::close_av_session()`（`ace.shell/session-closed`），并同步 SD-01（`docs/specs/script-runtime.md`）与 SD-02（`docs/specs/ace-migration/m2-sessions.md`）。验证：`auto-lang-ace-host --lib` 2/2 passed (0.22s)；`ash --test ace_reuse` 2/2 passed (2.82s)，V-01 实测 `compile_events=4 hit_events=7`、`warm_wall_us=[138684, 8837, 9567, 9423]` vs `cold_control_wall_us=[123755, 111635, 126016, 135041, 124543]`（热路径约 9 ms，较冷路径 ~124 ms 跳过编译且无 AutoVM fallback）；`auto-shell --lib script_session` 19/19 passed；`ash --test ace_script` 27/27 passed (5.60s)；`ash --test command_result` 4/4 passed (1.62s)；`ash --test ace_repl` 6/6 passed (27.92s)。
+2026-12-04，`stage: review | plan_id: PLAN-088 | plan_revision: 1 | outcome: pass | next: merge/T-05`。独立复审员核查冻结提交 `94e8ab89d4` 与 `403c087`，确认 AC-01..05、V-01..04、`ShellCompileScope`/`PreparedShellScript` 公共接口卫生及 SD-01/SD-02 文档一致性全部通过，无 workaround 或残留缺陷。
+2026-12-04，`stage: merge | plan_id: PLAN-088 | plan_revision: 1 | outcome: pass | next: done`。已合入 `auto-lang` `master` 与 `auto-shell` `main` 并归档至 `docs/plans/archive/088-ace-av-interactive-reuse.md`。交付后续 AJ/AC 的基准与限制：(1) 编译缓存按 `(session_id, schema_epoch, target, capabilities, av_semantics, source_sha256)` 精确命中，仅当 carried block 或 binding key/类型判别式变化时递增 `schema_epoch`；(2) 单 Shell 缓存上限为 64 条 FIFO，`PreparedShellScript` 不携带宿主/值/取消态，可安全跨提交复用但受限于同会话精确源码/schema 匹配；(3) `ASH_AV_REUSE=0` 可作为后续回归与 A/B 性能对照开关。
 
 ## 10. 待澄清事项
 

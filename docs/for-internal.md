@@ -25,6 +25,10 @@ ash 采用严格的分层架构（Plan 014），保证引擎纯逻辑、可复�
 └─────────────────────────────────────────────────────┘
 ```
 
+### 脚本执行与应用构建
+
+主 CLI `ash` 用 Cargo 构建。`auto_shell::Shell` 当前通过持久 AutoVM 会话执行 Auto 脚本。计划在同一个 Rust Shell 中嵌入 ACE，以 AV 承接脚本文件、标准输入和交互式 AutoScript。文本回调继续走 Shell 的命令执行入口，`>` 的记录继续由结构化管道提供。调用者直接嵌入 Shell 时，应保留会话、权限、输出和取消的宿主约束。 [ACE 运行时设计](../designs/041-ace-script-runtime.md) · [PLAN-084](plans/archive/084-ace-av-script-pilot.md)
+
 ## 作为依赖使用
 
 ### ash-core（纯逻辑引擎，推荐）
@@ -47,7 +51,7 @@ ash-core = { path = "../auto-shell/ash-core" }
 
 ### auto-shell（完整 Shell 引擎）
 
-`auto-shell` 包含 Shell 引擎 + 80 命令 + REPL + AI 集成。依赖 reedline/ratatui（终端库）。
+`auto-shell` 是可嵌入的 Rust 库，提供 Shell 引擎、内置命令和 AI 执行接口。终端 REPL 和 reedline/ratatui 依赖位于独立的 `ash` crate。GUI 和其他宿主可以直接依赖 `auto-shell`。
 
 ```toml
 [dependencies]
@@ -57,18 +61,8 @@ auto-shell = { path = "../auto-shell/ash/auto-shell" }
 **能用到什么**：
 - `auto_shell::Shell` —— 完整 Shell 实例（execute/format_output/registry）
 - 80 个内置命令
-- `auto_shell::Repl` —— reedline REPL 循环
-- `auto_shell::frontend::ai::ChatSession` —— F4 chat
 
-**注意**：auto-shell 是 binary crate（`[[bin]] name = "ash"`），作为 lib 依赖时需确认链接配置。
-
-### feature flag（Plan 030 M0）
-
-```toml
-# 只用 Shell 引擎，不要 reedline/ratatui（给 GUI 用）
-auto-shell = { path = "...", default-features = false }
-# default-features = ["frontend-tui"]，关掉后纯引擎可嵌入 GUI
-```
+终端应用使用 `ash::frontend::Repl`。 [Shell 库依赖](../ash/auto-shell/Cargo.toml) · [CLI 终端依赖](../ash/ash/Cargo.toml)
 
 ## 典型集成模式
 
