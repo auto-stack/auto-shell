@@ -1441,4 +1441,197 @@
         assert_eq!(shell.last_exit_code(), 0);
     }
 
+    #[test]
+    fn plan105_multi_listener_hooks_add_remove_clear_order() {
+        let mut shell = Shell::new();
+        shell.execute("hook chdir fn_one").unwrap();
+        shell.execute("hook add chdir fn_two").unwrap();
+        shell.execute("hook chdir fn_one").unwrap(); // idempotent duplicate
+        shell.execute("hook chdir --cmd echo moved").unwrap();
+        shell.execute("hook preexec fn_pre").unwrap();
+
+        assert_eq!(
+            shell.hook_listeners("chdir"),
+            vec!["[fn] fn_one", "[fn] fn_two", "[cmd] echo moved"]
+        );
+        let listed = shell.execute("hook list").unwrap().unwrap_or_default();
+        assert!(listed.contains("[fn] → fn_one"), "got: {listed}");
+        assert!(listed.contains("[cmd] → echo moved"), "got: {listed}");
+
+        shell.execute("hook rm chdir fn_one").unwrap();
+        assert_eq!(
+            shell.hook_listeners("chdir"),
+            vec!["[fn] fn_two", "[cmd] echo moved"]
+        );
+
+        shell.execute("hook clear chdir").unwrap();
+        assert!(shell.hook_listeners("chdir").is_empty());
+        assert_eq!(shell.hook_listeners("preexec"), vec!["[fn] fn_pre"]);
+    }
+
+    #[test]
+    fn plan105_hook_shell_cmd_and_reentrancy_guard() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p105-hook-cmd");
+        let log_file = dir.join("hook.log");
+        let log_path = log_file.to_string_lossy().replace('\\', "/");
+        let cmd1 = "hook precmd --cmd set HOOK_SEEN=$ASH_HOOK_EVENT:$ASH_HOOK_ARG1";
+        shell.execute(cmd1).unwrap();
+        // Register a second listener that writes the event into a file via redirect
+        shell
+            .execute(&format!(
+                "hook precmd --cmd echo $ASH_HOOK_EVENT:$ASH_HOOK_ARG1 >> \"{log_path}\""
+            ))
+            .unwrap();
+        // Fire hook via a command that exits 7; hook must NOT clobber $? or recurse.
+        shell.last_exit_code = 7;
+        shell.fire_hook("precmd", &["7"]);
+        assert_eq!(shell.last_exit_code(), 7, "hook must preserve last_exit_code");
+        let content = std::fs::read_to_string(&log_file).unwrap_or_default();
+        assert!(content.contains("precmd:7"), "expected hook log, got: {content:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan105_precmd_preserves_exit_code() {
+        let mut shell = Shell::new();
+        shell.execute("hook precmd --cmd true").unwrap();
+        shell.execute("false").unwrap();
+        assert_eq!(shell.last_exit_code(), 1, "precmd `true` hook must not clobber exit 1");
+    }
+
+    #[test]
+    fn plan105_overlay_venv_activate_and_deactivate() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p105-venv");
+        let venv = dir.join(".venv");
+        let bin = if cfg!(windows) {
+            venv.join("Scripts")
+        } else {
+            venv.join("bin")
+        };
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\nprompt = myproj\n").unwrap();
+
+        shell.set_env_var("PYTHONHOME", "/old/pyhome");
+        let orig_path = shell.get_env_var("PATH").unwrap_or_default();
+
+        shell
+            .execute(&format!(
+                "overlay venv \"{}\"",
+                venv.to_string_lossy().replace('\\', "/")
+            ))
+            .unwrap();
+        assert_eq!(shell.active_venv_name().as_deref(), Some("myproj"));
+        assert!(shell.get_env_var("PYTHONHOME").is_none());
+        let new_path = shell.get_env_var("PATH").unwrap_or_default();
+        assert!(new_path.contains("Scripts") || new_path.contains("bin"));
+        assert!(shell.aliases().contains_key("deactivate"));
+
+        shell.execute("deactivate").unwrap();
+        assert_eq!(shell.get_env_var("PYTHONHOME").as_deref(), Some("/old/pyhome"));
+        assert_eq!(shell.get_env_var("PATH").unwrap_or_default(), orig_path);
+        assert!(shell.active_venv_name().is_none());
+        assert!(!shell.aliases().contains_key("deactivate"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan105_overlay_conda_activate_and_hide() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p105-conda");
+        let env_dir = dir.join("ml-env");
+        std::fs::create_dir_all(env_dir.join("conda-meta")).unwrap();
+        let bin = if cfg!(windows) {
+            env_dir.join("Scripts")
+        } else {
+            env_dir.join("bin")
+        };
+        std::fs::create_dir_all(&bin).unwrap();
+
+        shell
+            .execute(&format!(
+                "overlay conda \"{}\"",
+                env_dir.to_string_lossy().replace('\\', "/")
+            ))
+            .unwrap();
+        assert_eq!(shell.get_env_var("CONDA_DEFAULT_ENV").as_deref(), Some("ml-env"));
+        assert_eq!(shell.active_venv_name().as_deref(), Some("ml-env"));
+
+        shell.execute("overlay hide conda").unwrap();
+        assert!(shell.get_env_var("CONDA_DEFAULT_ENV").is_none());
+        assert!(shell.active_venv_name().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan105_direnv_json_sets_and_unsets_vars() {
+        let mut vars = ShellVars::new();
+        vars.set_env("REMOVE_ME".into(), "old".into());
+        let count = crate::shell::ecosystem::apply_direnv_json(
+            r#"{"ADDED":"val","REMOVE_ME":null,"IGNORED_NUM":42}"#,
+            &mut vars,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(vars.get_env("ADDED").as_deref(), Some("val"));
+        assert!(vars.get_env("REMOVE_ME").is_none());
+        assert!(vars.get_env("IGNORED_NUM").is_none());
+        assert_eq!(crate::shell::ecosystem::apply_direnv_json("", &mut vars).unwrap(), 0);
+        assert!(crate::shell::ecosystem::apply_direnv_json("{bad", &mut vars).is_err());
+    }
+
+    #[test]
+    fn plan105_bridge_lifecycle_and_policy() {
+        let mut shell = Shell::new();
+        let out = shell.execute("bridge enable zoxide").unwrap().unwrap_or_default();
+        assert!(out.contains("enabled zoxide"));
+        assert_eq!(shell.hook_listeners("chdir"), vec!["[bridge] zoxide"]);
+
+        let status = shell.execute("bridge status").unwrap().unwrap_or_default();
+        assert!(status.contains("zoxide"));
+        assert!(status.contains("direnv"));
+        assert!(status.contains("starship"));
+
+        shell.execute("bridge disable zoxide").unwrap();
+        assert!(shell.hook_listeners("chdir").is_empty());
+
+        // Under --no-exec, `z` calling external zoxide must be denied.
+        shell.set_policy(ash_core::security::SecurityPolicy {
+            no_exec: true,
+            ..Default::default()
+        });
+        assert!(shell.execute_for_agent("z foo", false, true).is_err());
+    }
+
+    #[test]
+    fn plan105_integrations_config_parsing() {
+        let cfg = crate::config::AshShellConfig::parse_toml(
+            "[integrations]\nzoxide = true\ndirenv = true\nstarship = false\n",
+        );
+        assert!(cfg.integrations.zoxide);
+        assert!(cfg.integrations.direnv);
+        assert!(!cfg.integrations.starship);
+    }
+
+    #[test]
+    fn plan105_locked_autoscript_time_assignment() {
+        let mut shell = Shell::new();
+        shell.set_locked_mode(Some(crate::repl_mode::InputMode::AutoScript));
+        // Must NOT be intercepted by top-level shell `time` command!
+        let res = shell.execute("time = 1");
+        // In unit tests Shell uses default retired AutoVM or AV; either way it
+        // must route to execute_auto (not print real\t... and succeed as shell `time`).
+        assert!(
+            res.is_err() || shell.last_exit_code() == 0,
+            "unexpected result: {res:?}"
+        );
+        if let Err(e) = res {
+            assert!(
+                !e.to_string().contains("command not found: ="),
+                "must not be intercepted as shell time builtin: {e}"
+            );
+        }
+    }
+
     

@@ -11,6 +11,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Default)]
 pub struct OverlaySpec {
     pub env_set: Vec<(String, String)>,
+    pub env_unset: Vec<String>,
     pub path_prepend: Vec<String>,
     pub aliases: Vec<(String, String)>,
 }
@@ -65,6 +66,13 @@ impl OverlayManager {
                 }
                 continue;
             }
+            if let Some(rest) = line.strip_prefix("unset ") {
+                let key = rest.trim();
+                if !key.is_empty() {
+                    spec.env_unset.push(key.to_string());
+                }
+                continue;
+            }
             let kv_line = line.strip_prefix("export ").unwrap_or(line);
             if let Some((k, v)) = split_kv(kv_line) {
                 if k == "PATH_PREPEND" {
@@ -100,6 +108,13 @@ impl OverlayManager {
             }
             vars.set_env(k.clone(), v.clone());
             env_applied.insert(k.clone(), v.clone());
+        }
+
+        for k in &spec.env_unset {
+            if !env_prev.contains_key(k) {
+                env_prev.insert(k.clone(), vars.get_env(k));
+            }
+            vars.unset_env(k);
         }
 
         if !spec.path_prepend.is_empty() {
@@ -206,5 +221,36 @@ fn strip_quotes(s: &str) -> String {
         s[1..s.len() - 1].to_string()
     } else {
         s.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_unset_restores_previous_value() {
+        let mut mgr = OverlayManager::new();
+        let mut vars = ShellVars::new();
+        let mut aliases = HashMap::new();
+        vars.set_env("PYTHONHOME".into(), "/custom/python".into());
+
+        let spec = OverlayManager::parse_overlay_text(
+            "export VIRTUAL_ENV=/tmp/venv\nunset PYTHONHOME\nalias deactivate=\"overlay hide venv\"",
+        );
+        assert_eq!(spec.env_unset, vec!["PYTHONHOME"]);
+        mgr.use_overlay("venv".into(), spec, &mut vars, &mut aliases)
+            .unwrap();
+        assert_eq!(vars.get_env("VIRTUAL_ENV").as_deref(), Some("/tmp/venv"));
+        assert!(vars.get_env("PYTHONHOME").is_none());
+        assert_eq!(
+            aliases.get("deactivate").map(String::as_str),
+            Some("overlay hide venv")
+        );
+
+        mgr.hide_overlay(Some("venv"), &mut vars, &mut aliases)
+            .unwrap();
+        assert_eq!(vars.get_env("PYTHONHOME").as_deref(), Some("/custom/python"));
+        assert!(!aliases.contains_key("deactivate"));
     }
 }

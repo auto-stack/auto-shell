@@ -178,6 +178,80 @@ impl Shell {
         use ash_core::shell::overlay::OverlayManager;
         let sub = parts.get(1).copied().unwrap_or("list");
         match sub {
+            "venv" => {
+                let mut path_arg: Option<&str> = None;
+                let mut custom_name: Option<String> = None;
+                let mut i = 2;
+                while i < parts.len() {
+                    if parts[i] == "--as" {
+                        if let Some(n) = parts.get(i + 1) {
+                            custom_name = Some((*n).to_string());
+                            i += 2;
+                            continue;
+                        }
+                    } else if path_arg.is_none() {
+                        path_arg = Some(parts[i]);
+                    }
+                    i += 1;
+                }
+                let raw_path = match path_arg {
+                    Some(p) => p.to_string(),
+                    None => {
+                        if self.current_dir.join(".venv").is_dir() {
+                            ".venv".to_string()
+                        } else if self.current_dir.join("venv").is_dir() {
+                            "venv".to_string()
+                        } else {
+                            miette::bail!("overlay venv: no .venv or venv directory found (pass explicit path)");
+                        }
+                    }
+                };
+                let resolved = self.resolve_path(&raw_path, false)?;
+                let name = custom_name.unwrap_or_else(|| "venv".to_string());
+                let spec = crate::shell::ecosystem::build_venv_overlay_spec(&resolved, &name)?;
+                self.overlays
+                    .use_overlay(name.clone(), spec, &mut self.vars, &mut self.aliases)?;
+                Ok(Some(format!("overlay '{}' active", name)))
+            }
+            "conda" => {
+                let target = parts
+                    .get(2)
+                    .copied()
+                    .ok_or_else(|| miette::miette!("overlay conda: missing environment name or prefix path"))?;
+                let mut custom_name: Option<String> = None;
+                let mut i = 3;
+                while i < parts.len() {
+                    if parts[i] == "--as" {
+                        if let Some(n) = parts.get(i + 1) {
+                            custom_name = Some((*n).to_string());
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                let env_conda = self.get_env_var("CONDA_PREFIX");
+                let home = dirs::home_dir();
+                let prefix = if target.contains('/') || target.contains('\\') || std::path::Path::new(target).is_dir() {
+                    self.resolve_path(target, false)?
+                } else {
+                    crate::shell::ecosystem::resolve_conda_prefix(
+                        target,
+                        home.as_deref(),
+                        env_conda.as_deref(),
+                    )
+                    .ok_or_else(|| miette::miette!("overlay conda: environment '{target}' not found"))?
+                };
+                let env_name = std::path::Path::new(target)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(target);
+                let name = custom_name.unwrap_or_else(|| "conda".to_string());
+                let spec = crate::shell::ecosystem::build_conda_overlay_spec(&prefix, env_name, &name)?;
+                self.overlays
+                    .use_overlay(name.clone(), spec, &mut self.vars, &mut self.aliases)?;
+                Ok(Some(format!("overlay '{}' active", name)))
+            }
             "use" => {
                 let target = parts
                     .get(2)

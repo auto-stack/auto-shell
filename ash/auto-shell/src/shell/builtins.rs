@@ -1308,52 +1308,220 @@ impl Shell {
         Ok(None)
     }
 
-    /// Manage event hooks: `hook <event> <function_name>` or `hook list`
+    /// Manage multi-listener event hooks (PLAN-105).
+    ///
+    /// Supports:
+    /// - `hook <event> <function>` / `hook add <event> <function>`
+    /// - `hook <event> --cmd <shell_cmd...>` / `hook add <event> --cmd <shell_cmd...>`
+    /// - `hook remove|rm <event> <target>`
+    /// - `hook clear [event]`
+    /// - `hook list|ls`
     pub(super) fn cmd_hook(&mut self, parts: &[&str]) -> Result<Option<String>> {
         if parts.len() < 2 {
             return Ok(Some(
-                "hook — manage event hooks\n\nUSAGE:\n  hook <event> <function>\n  hook list\n\nEVENTS:\n  chdir    — fired on directory change, args: (old_dir, new_dir)\n  preexec  — fired before command execution, args: (command_line)\n  precmd   — fired after command execution, args: (exit_code)\n".to_string()
+                "hook — manage multi-listener event hooks\n\nUSAGE:\n  hook <event> <function>\n  hook [add] <event> --cmd <command...>\n  hook remove|rm <event> <target>\n  hook clear [event]\n  hook list|ls\n\nEVENTS:\n  chdir    — fired on directory change, args: (old_dir, new_dir)\n  preexec  — fired before command execution, args: (command_line)\n  precmd   — fired after command execution, args: (exit_code)\n".to_string()
             ));
         }
         match parts[1] {
             "list" | "ls" => {
-                if self.hooks.is_empty() {
+                let mut events: Vec<&String> = self
+                    .hooks
+                    .iter()
+                    .filter(|(_, list)| !list.is_empty())
+                    .map(|(ev, _)| ev)
+                    .collect();
+                if events.is_empty() {
                     return Ok(Some("No hooks registered.\n".to_string()));
                 }
+                events.sort();
                 let mut out = String::from("Registered hooks:\n");
-                for (event, func) in &self.hooks {
-                    out.push_str(&format!("  {} → {}\n", event, func));
+                for event in events {
+                    for listener in &self.hooks[event] {
+                        out.push_str(&format!(
+                            "  {} [{}] → {}\n",
+                            event,
+                            listener.kind_label(),
+                            listener.target()
+                        ));
+                    }
                 }
                 Ok(Some(out))
             }
-            event @ ("chdir" | "preexec" | "precmd") => {
-                if parts.len() < 3 {
-                    return Err(miette::miette!("hook {}: missing function name", event));
+            "clear" => {
+                if let Some(&event) = parts.get(2) {
+                    validate_hook_event(event)?;
+                    self.clear_hooks(Some(event));
+                    Ok(Some(format!("hook: cleared {}\n", event)))
+                } else {
+                    self.clear_hooks(None);
+                    Ok(Some("hook: cleared all hooks\n".to_string()))
                 }
-                let func_name = parts[2];
-                self.register_hook(event, func_name);
-                Ok(Some(format!("hook: {} → {}\n", event, func_name)))
             }
-            _ => Err(miette::miette!("hook: unknown event '{}'. Valid: chdir, preexec, precmd", parts[1])),
+            "remove" | "rm" => {
+                let event = parts
+                    .get(2)
+                    .copied()
+                    .ok_or_else(|| miette::miette!("hook remove: missing event name"))?;
+                validate_hook_event(event)?;
+                if parts.len() < 4 {
+                    miette::bail!("hook remove {}: missing target", event);
+                }
+                let target = parts[3..].join(" ");
+                if self.remove_hook(event, &target) {
+                    Ok(Some(format!("hook: removed {} from {}\n", target, event)))
+                } else {
+                    miette::bail!("hook remove: listener '{}' not found on {}", target, event);
+                }
+            }
+            "add" => {
+                let event = parts
+                    .get(2)
+                    .copied()
+                    .ok_or_else(|| miette::miette!("hook add: missing event name"))?;
+                self.cmd_hook_add(event, &parts[3..])
+            }
+            event @ ("chdir" | "preexec" | "precmd") => self.cmd_hook_add(event, &parts[2..]),
+            other => Err(miette::miette!(
+                "hook: unknown event or subcommand '{}'. Valid events: chdir, preexec, precmd",
+                other
+            )),
         }
     }
 
-    /// Register an event hook. `event` is one of: chdir, preexec, precmd.
-    /// `func_name` is the name of an Auto function to call.
+    fn cmd_hook_add(&mut self, event: &str, rest: &[&str]) -> Result<Option<String>> {
+        validate_hook_event(event)?;
+        if rest.is_empty() {
+            return Err(miette::miette!("hook {}: missing listener target", event));
+        }
+        if rest[0] == "--cmd" {
+            if rest.len() < 2 {
+                return Err(miette::miette!("hook {} --cmd: missing shell command", event));
+            }
+            let cmd = rest[1..].join(" ");
+            self.register_hook_listener(event, HookListener::ShellCmd(cmd.clone()));
+            Ok(Some(format!("hook: {} [cmd] → {}\n", event, cmd)))
+        } else {
+            let func_name = rest[0];
+            self.register_hook(event, func_name);
+            Ok(Some(format!("hook: {} [fn] → {}\n", event, func_name)))
+        }
+    }
+
+    /// Register an AutoLang function hook listener (idempotent, preserves order).
     pub(super) fn register_hook(&mut self, event: &str, func_name: &str) {
-        self.hooks.insert(event.to_string(), func_name.to_string());
+        self.register_hook_listener(event, HookListener::AutoFn(func_name.to_string()));
     }
 
-    /// Fire an event hook. Looks up the registered function and runs it.
-    /// Errors are printed but do not propagate (hooks are best-effort).
+    /// Register a built-in ecosystem bridge hook listener (idempotent).
+    pub(super) fn register_bridge_hook(&mut self, event: &str, bridge: &str) {
+        self.register_hook_listener(event, HookListener::BuiltinBridge(bridge.to_string()));
+    }
+
+    pub(super) fn register_hook_listener(&mut self, event: &str, listener: HookListener) {
+        let list = self.hooks.entry(event.to_string()).or_default();
+        if !list.contains(&listener) {
+            list.push(listener);
+        }
+    }
+
+    /// Remove a hook listener matching `target` (function name, shell cmd, or bridge).
+    pub(super) fn remove_hook(&mut self, event: &str, target: &str) -> bool {
+        let Some(list) = self.hooks.get_mut(event) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|l| l.target() != target);
+        let removed = list.len() != before;
+        if list.is_empty() {
+            self.hooks.remove(event);
+        }
+        removed
+    }
+
+    /// Clear hook listeners for a specific event, or all events when `None`.
+    pub(super) fn clear_hooks(&mut self, event: Option<&str>) {
+        if let Some(ev) = event {
+            self.hooks.remove(ev);
+        } else {
+            self.hooks.clear();
+        }
+    }
+
+    /// Return formatted listener labels for `event` (used by tests & diagnostics).
+    #[cfg(test)]
+    pub(super) fn hook_listeners(&self, event: &str) -> Vec<String> {
+        self.hooks
+            .get(event)
+            .map(|list| {
+                list.iter()
+                    .map(|l| format!("[{}] {}", l.kind_label(), l.target()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Fire all listeners for `event` in registration order.
+    ///
+    /// Protected by a re-entrancy guard (`hook_depth`) so hooks cannot trigger
+    /// infinite recursion, and preserves `self.last_exit_code` so hooks never
+    /// corrupt `$?`. Errors are printed and swallowed (best-effort).
     pub(super) fn fire_hook(&mut self, event: &str, args: &[&str]) {
-        if let Some(func_name) = self.hooks.get(event).cloned() {
-            let args_vec: Vec<String> = args.iter().map(|s| format!("\"{}\"", s.replace('"', "\\\""))).collect();
-            let call = format!("{}({})", func_name, args_vec.join(", "));
-            if let Err(e) = self.execute_auto(&call) {
-                eprintln!("hook {}:{}: {}", event, func_name, e);
+        if self.hook_depth > 0 {
+            return;
+        }
+        let Some(listeners) = self.hooks.get(event).cloned() else {
+            return;
+        };
+        if listeners.is_empty() {
+            return;
+        }
+
+        let saved_exit_code = self.last_exit_code;
+        let saved_pipestatus = self.last_pipestatus.clone();
+        self.hook_depth += 1;
+
+        for listener in listeners {
+            match listener {
+                HookListener::AutoFn(func_name) => {
+                    let args_vec: Vec<String> = args
+                        .iter()
+                        .map(|s| {
+                            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+                            format!("\"{escaped}\"")
+                        })
+                        .collect();
+                    let call = format!("{}({})", func_name, args_vec.join(", "));
+                    if let Err(e) = self.execute_auto(&call) {
+                        eprintln!("hook {}:fn:{}: {}", event, func_name, e);
+                    }
+                }
+                HookListener::ShellCmd(cmd) => {
+                    self.vars.push_scope();
+                    self.vars
+                        .set_env_scoped("ASH_HOOK_EVENT".to_string(), event.to_string());
+                    if let Some(a1) = args.first() {
+                        self.vars
+                            .set_env_scoped("ASH_HOOK_ARG1".to_string(), (*a1).to_string());
+                    }
+                    if let Some(a2) = args.get(1) {
+                        self.vars
+                            .set_env_scoped("ASH_HOOK_ARG2".to_string(), (*a2).to_string());
+                    }
+                    let res = self.execute_inner(&cmd);
+                    self.vars.pop_scope();
+                    if let Err(e) = res {
+                        eprintln!("hook {}:cmd:{}: {}", event, cmd, e);
+                    }
+                }
+                HookListener::BuiltinBridge(name) => {
+                    self.fire_bridge_hook(&name, event, args);
+                }
             }
         }
+
+        self.hook_depth -= 1;
+        self.last_exit_code = saved_exit_code;
+        self.last_pipestatus = saved_pipestatus;
     }
 
     pub(super) fn get_variable(&self, name: &str) -> Option<String> {
@@ -2121,6 +2289,16 @@ fn send_signal_to_pid(pid: u32, sig: KillSignal) -> Result<()> {
     Ok(())
 }
 
+fn validate_hook_event(event: &str) -> Result<()> {
+    match event {
+        "chdir" | "preexec" | "precmd" => Ok(()),
+        other => Err(miette::miette!(
+            "hook: unknown event '{}'. Valid events: chdir, preexec, precmd",
+            other
+        )),
+    }
+}
+
 fn is_shell_builtin_name(name: &str) -> bool {
     matches!(
         name,
@@ -2131,6 +2309,6 @@ fn is_shell_builtin_name(name: &str) -> bool {
             | "pushd" | "popd" | "dirs" | "hook" | "config" | "bind"
             | "completions" | "def" | "env" | "env.path" | "path" | "type"
             | "which" | "command" | "true" | "false" | "kill" | "read"
-            | "time" | "eval" | "exec"
+            | "time" | "eval" | "exec" | "bridge" | "z" | "zi"
     )
 }

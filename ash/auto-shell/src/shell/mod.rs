@@ -161,6 +161,33 @@ pub(crate) enum AvCaptureError {
     Failed(miette::Report),
 }
 
+/// PLAN-105: A listener registered for a shell event (`chdir`, `preexec`, `precmd`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HookListener {
+    /// User AutoLang function name, invoked as `func(arg1, arg2, ...)`.
+    AutoFn(String),
+    /// User shell command, invoked with `ASH_HOOK_EVENT` / `ASH_HOOK_ARG1` / `ASH_HOOK_ARG2`.
+    ShellCmd(String),
+    /// Built-in ecosystem bridge hook (e.g. `"zoxide"`, `"direnv"`).
+    BuiltinBridge(String),
+}
+
+impl HookListener {
+    pub(super) fn kind_label(&self) -> &'static str {
+        match self {
+            Self::AutoFn(_) => "fn",
+            Self::ShellCmd(_) => "cmd",
+            Self::BuiltinBridge(_) => "bridge",
+        }
+    }
+
+    pub(super) fn target(&self) -> &str {
+        match self {
+            Self::AutoFn(s) | Self::ShellCmd(s) | Self::BuiltinBridge(s) => s.as_str(),
+        }
+    }
+}
+
 pub struct Shell {
     current_dir: PathBuf,
     #[cfg(windows)]
@@ -187,8 +214,10 @@ pub struct Shell {
     // Plan 304 / PLAN-089: Abbreviations (abbr) — expanded inline on Space or at submit
     abbreviations: std::sync::Arc<std::sync::RwLock<crate::abbr::AbbrTable>>,
 
-    // Plan 304: Event hooks — function names to call on events
-    hooks: HashMap<String, String>,     // event name → Auto function name
+    // Plan 304 / PLAN-105: Multi-listener event hooks (`chdir`, `preexec`, `precmd`).
+    hooks: HashMap<String, Vec<HookListener>>,
+    /// Re-entrancy guard preventing hooks from triggering nested hooks infinitely.
+    hook_depth: usize,
 
     // Plan 304: Special variables
     last_command_line: Option<String>,   // $_ / !! — last executed command line
@@ -628,6 +657,7 @@ impl Shell {
             dir_stack: Vec::new(),
             abbreviations: std::sync::Arc::new(std::sync::RwLock::new(crate::abbr::AbbrTable::new())),
             hooks: HashMap::new(),
+            hook_depth: 0,
 
             last_command_line: None,
             last_command_args: Vec::new(),
@@ -662,10 +692,8 @@ impl Shell {
             last_structured_atom: std::sync::Mutex::new(None),
         };
 
-        // Pre-warm syntect syntax/theme caches in the background so the
-        // first `show` call doesn't block for 2-3s on regex compilation.
-        crate::cmd::commands::code_highlight::warmup();
-
+        // PLAN-105: defer syntect grammar warmup to interactive Repl startup so
+        // non-interactive `ash -c` and script runs stay fast.
         shell
     }
 
@@ -855,7 +883,7 @@ impl Shell {
             "up", "u", "b", "pushd", "popd", "dirs", "hook", "config",
             "bind", "completions", "def", "env", "path", "with", "type",
             "which", "l", "command", "true", "false", "kill", "read",
-            "time", "eval", "exec",
+            "time", "eval", "exec", "bridge", "z", "zi",
         ] {
             names.insert(name.to_string());
         }
@@ -1050,7 +1078,7 @@ impl Shell {
         if crate::cmd::builtin::is_legacy_builtin(cmd_name) {
             return false;
         }
-        if matches!(cmd_name, "true" | "false" | "type" | "read" | "time" | "eval") {
+        if matches!(cmd_name, "true" | "false" | "type" | "read" | "time" | "eval" | "bridge" | "z" | "zi") {
             return false;
         }
         if self.has_auto_function(cmd_name) || self.custom_defs.contains_key(cmd_name) {
@@ -1097,7 +1125,11 @@ impl Shell {
                 "disown" => return self.cmd_disown(parse_job_id_arg(parts.get(1).copied())),
                 "wait" => return self.cmd_wait(parse_job_id_arg(parts.get(1).copied())),
                 "suspend" => return self.cmd_suspend(parse_job_id_arg(parts.get(1).copied())),
-                "overlay" => return self.cmd_overlay(&parts),
+                "overlay" => {
+                    let parsed = ash_core::parser::quote::parse_args(trimmed);
+                    let refs: Vec<&str> = parsed.iter().map(String::as_str).collect();
+                    return self.cmd_overlay(&refs);
+                }
                 "env-conv" => return self.cmd_env_conv(&parts),
                 "alias" => return self.cmd_alias(trimmed),
                 "unalias" => return self.cmd_unalias(&parts),
@@ -1135,27 +1167,30 @@ impl Shell {
             }
         }
 
-        // PLAN-104: top-level `time <cmd...>` runs BEFORE command/var substitution
-        // so `$(...)` and backticks execute exactly once inside the timer.
-        if trimmed == "time" {
-            let empty: Vec<String> = Vec::new();
-            if !self.check_policy_and_audit(trimmed, "time", &empty, false) {
-                return Ok(None);
+        // PLAN-104 / PLAN-105: top-level `time <cmd...>` runs BEFORE command/var
+        // substitution so `$(...)` and backticks execute exactly once inside the timer.
+        // Skip when locked to AutoScript so `time = 1` routes to AutoLang.
+        if !matches!(self.locked_mode, Some(crate::repl_mode::InputMode::AutoScript)) {
+            if trimmed == "time" {
+                let empty: Vec<String> = Vec::new();
+                if !self.check_policy_and_audit(trimmed, "time", &empty, false) {
+                    return Ok(None);
+                }
+                return self.cmd_time("");
             }
-            return self.cmd_time("");
-        }
-        if let Some(rest) = trimmed.strip_prefix("time") {
-            if rest.starts_with(|c: char| c.is_whitespace()) {
-                let segs = parse_chain(trimmed);
-                let has_chain = segs
-                    .iter()
-                    .any(|s| matches!(s.op, Some(ChainOp::And | ChainOp::Or | ChainOp::Seq)));
-                if !has_chain {
-                    let args_vec: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
-                    if !self.check_policy_and_audit(trimmed, "time", &args_vec, false) {
-                        return Ok(None);
+            if let Some(rest) = trimmed.strip_prefix("time") {
+                if rest.starts_with(|c: char| c.is_whitespace()) {
+                    let segs = parse_chain(trimmed);
+                    let has_chain = segs
+                        .iter()
+                        .any(|s| matches!(s.op, Some(ChainOp::And | ChainOp::Or | ChainOp::Seq)));
+                    if !has_chain {
+                        let args_vec: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                        if !self.check_policy_and_audit(trimmed, "time", &args_vec, false) {
+                            return Ok(None);
+                        }
+                        return self.cmd_time(rest);
                     }
-                    return self.cmd_time(rest);
                 }
             }
         }
@@ -1247,6 +1282,7 @@ impl Shell {
             }
             match first {
                 "set" | "export" | "unset" => return self.execute_var_command(&parts),
+                "overlay" => return self.cmd_overlay(&parts),
                 "env" | "env.path" if !expanded.contains('>') && !expanded.contains('<') => {
                     return self.cmd_env(&parts);
                 }
@@ -1303,6 +1339,27 @@ impl Shell {
                 "exec" => {
                     let owned: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
                     return self.cmd_exec(&owned);
+                }
+                "bridge" => {
+                    let args_vec: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                    if !self.check_policy_and_audit(expanded, "bridge", &args_vec, false) {
+                        return Ok(None);
+                    }
+                    return self.cmd_bridge(&parts[1..]);
+                }
+                "z" => {
+                    let args_vec: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                    if !self.check_policy_and_audit(expanded, "z", &args_vec, false) {
+                        return Ok(None);
+                    }
+                    return self.cmd_z(&args_vec, false);
+                }
+                "zi" => {
+                    let args_vec: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                    if !self.check_policy_and_audit(expanded, "zi", &args_vec, false) {
+                        return Ok(None);
+                    }
+                    return self.cmd_z(&args_vec, true);
                 }
                 _ => {}
             }
@@ -3541,6 +3598,7 @@ pub(super) fn windows_drive_letter(path: &std::path::Path) -> Option<char> {
 }
 
 mod builtins;
+mod ecosystem;
 mod expand;
 mod jobs;
 mod pipeline;
