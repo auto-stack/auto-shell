@@ -207,6 +207,39 @@ fn kind_tag(kind: auto_shell::completions::CompletionKind) -> String {
     .to_string()
 }
 
+/// Find the byte start of the completion span within `prefix` (`&line[..pos]`),
+/// respecting open quotes and shell delimiters (`|`, `;`, `>`, `<`, `=`).
+pub(crate) fn find_completion_span_start(prefix: &str) -> usize {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut token_start = 0usize;
+
+    for (idx, ch) in prefix.char_indices() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            ' ' | '\t' | '|' | ';' | '>' | '<' | '=' => {
+                token_start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    token_start
+}
+
 impl Completer for ShellCompleter {
     /// Complete the input line at the given position.
     ///
@@ -216,8 +249,9 @@ impl Completer for ShellCompleter {
     /// GUI. Here we only: snapshot state → call the engine → convert
     /// `Completion` → reedline `Suggestion` with the right span.
     fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
-        // The span to replace: from the last word boundary to the cursor.
-        let start = line[..pos].rfind(' ').map(|i| i + 1).unwrap_or(0);
+        let pos = pos.min(line.len());
+        // The span to replace: from the last delimiter/quote-aware token start to the cursor.
+        let start = find_completion_span_start(&line[..pos]);
         let end = pos;
 
         // Snapshot the shared completion state once (cwd/last cmd/history/aliases).
@@ -567,5 +601,19 @@ mod tests {
             "AI subcommand candidate should merge when the key matches: {:?}",
             suggestions
         );
+    }
+
+    #[test]
+    fn plan104_find_completion_span_start_cases() {
+        // Mid-line cursor
+        assert_eq!(find_completion_span_start("echo src/m"), 5);
+        // Open double quote with spaces starts at the quote itself
+        assert_eq!(find_completion_span_start("cd \"My Doc"), 3);
+        // Flag value after '='
+        assert_eq!(find_completion_span_start("cmd --out=src/m"), 10);
+        // After pipe / redirect / semicolon
+        assert_eq!(find_completion_span_start("cat foo|gr"), 8);
+        assert_eq!(find_completion_span_start("echo hi>out"), 8);
+        assert_eq!(find_completion_span_start("ls;ec"), 3);
     }
 }

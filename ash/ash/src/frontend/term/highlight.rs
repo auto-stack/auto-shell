@@ -514,6 +514,12 @@ impl Highlighter for AshHighlighter {
                         }
                     } else if AUTO_KEYWORDS.contains(&word) {
                         op_style
+                    } else if cfg!(windows)
+                        && word.len() == 2
+                        && word.as_bytes()[0].is_ascii_alphabetic()
+                        && word.as_bytes()[1] == b':'
+                    {
+                        cmd_builtin_style
                     } else {
                         let mut ctx = ctx_lock.write().unwrap_or_else(|p| p.into_inner());
                         if ctx.is_builtin_like(word) {

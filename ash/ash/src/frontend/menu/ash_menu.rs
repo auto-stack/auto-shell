@@ -351,8 +351,12 @@ impl Menu for AshMenu {
                 let start = span.start.min(buf.len());
                 let end = span.end.min(buf.len());
                 let new_buf = format!("{}{}{}", &buf[..start], &common, &buf[end..]);
+                let new_cursor = start + common.len();
                 editor.edit_buffer(
-                    |lb| lb.set_buffer(new_buf),
+                    |lb| {
+                        lb.set_buffer(new_buf);
+                        lb.set_insertion_point(new_cursor);
+                    },
                     reedline::UndoBehavior::CreateUndoPoint,
                 );
                 self.update_values(editor, completer);
@@ -364,7 +368,7 @@ impl Menu for AshMenu {
 
     fn update_values(&mut self, editor: &mut Editor, completer: &mut dyn Completer) {
         let buf = editor.get_buffer();
-        let pos = buf.len(); // Use end of buffer as insertion point
+        let pos = editor.line_buffer().insertion_point().min(buf.len());
 
         let (input, input_pos) = completer_input(
             buf,

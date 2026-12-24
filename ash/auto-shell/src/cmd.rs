@@ -302,6 +302,10 @@ pub trait ShellContext {
     fn process_env(&self) -> ash_core::cmd::external::ProcessEnv {
         ash_core::cmd::external::ProcessEnv::default()
     }
+    /// PLAN-104: look up an environment variable from the shell's session view.
+    fn get_env_var(&self, key: &str) -> Option<String> {
+        std::env::var(key).ok()
+    }
 }
 
 /// Trait that all shell commands must implement

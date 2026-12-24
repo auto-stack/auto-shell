@@ -248,7 +248,8 @@ pub fn get_completions_with_context_and_vars(
             }
         }
         // Complete file paths - pass original input, not trimmed!
-        return file::complete_file(input);
+        let dirs_only = matches!(parts[0], "cd" | "pushd" | "rmdir");
+        return file::complete_file_with_options(input, dirs_only);
     }
 
     // First word: complete commands

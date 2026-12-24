@@ -6,53 +6,106 @@ use std::path::Path;
 
 use crate::completions::{Completion, CompletionKind};
 
-/// Complete file paths
+/// Complete file paths (all entries: files and directories).
 pub fn complete_file(input: &str) -> Vec<Completion> {
+    complete_file_with_options(input, false)
+}
+
+/// Complete file paths with optional directory-only filtering and quote handling.
+///
+/// - Strips an unmatched leading `"` or `'` so `"My Doc<Tab>` matches `My Doc*`.
+/// - Wraps `replacement` in double quotes when it contains whitespace or when
+///   the user started typing an opening quote.
+pub fn complete_file_with_options(input: &str, dirs_only: bool) -> Vec<Completion> {
     let mut completions = Vec::new();
 
-    // Find the last path segment to complete
-    let last_space_idx = input.rfind(|c: char| c.is_whitespace() || c == '|');
-    let path_start = last_space_idx.map(|i| i + 1).unwrap_or(0);
-    let partial_path = &input[path_start..];
+    // Find the last unquoted token boundary.
+    let (path_start, had_quote) = find_file_token_start(input);
+    let raw_partial = &input[path_start..];
+    let partial_path = if had_quote {
+        raw_partial
+            .strip_prefix('"')
+            .or_else(|| raw_partial.strip_prefix('\''))
+            .unwrap_or(raw_partial)
+    } else {
+        raw_partial
+    };
 
     // Expand `~` to the user's home directory so that Tab completion works for
     // paths like `~/.ashrc` or `~/src/`. Both bare `~` and `~/...` are handled.
-    // The expanded path is used for directory scanning; the original `~`-prefixed
-    // text is preserved in completion display so the user sees what they typed.
     let expanded_path = expand_tilde(partial_path);
 
     if expanded_path.is_empty() {
-        // Complete from current directory
-        complete_from_dir(Path::new("."), "", &mut completions);
+        complete_from_dir(Path::new("."), "", dirs_only, had_quote, &mut completions);
+    } else if expanded_path.ends_with('/') || expanded_path.ends_with('\\') {
+        complete_from_dir(
+            Path::new(&expanded_path),
+            "",
+            dirs_only,
+            had_quote,
+            &mut completions,
+        );
     } else {
-        // Check if path ends with a directory separator (e.g., "src/", "src/\")
-        // In this case, we want to list the contents of that directory
-        if expanded_path.ends_with('/') || expanded_path.ends_with('\\') {
-            // List contents of the directory
-            complete_from_dir(Path::new(&expanded_path), "", &mut completions);
-        } else {
-            // Extract directory and partial name
-            let path = Path::new(&expanded_path);
-
-            // Get parent directory, defaulting to "." if parent is empty or doesn't exist
-            let parent = if let Some(p) = path.parent() {
-                // path.parent() can return Some("") for relative paths like "s"
-                if p.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    p
-                }
-            } else {
+        let path = Path::new(&expanded_path);
+        let parent = if let Some(p) = path.parent() {
+            if p.as_os_str().is_empty() {
                 Path::new(".")
-            };
-
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-
-            complete_from_dir(parent, file_name, &mut completions);
-        }
+            } else {
+                p
+            }
+        } else {
+            Path::new(".")
+        };
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        complete_from_dir(parent, file_name, dirs_only, had_quote, &mut completions);
     }
 
     completions
+}
+
+/// Find the byte start of the current file token, respecting open quotes and
+/// shell delimiters (`|`, `;`, `>`, `<`, `=`). Returns `(start, had_open_quote)`.
+fn find_file_token_start(input: &str) -> (usize, bool) {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut token_start = 0usize;
+    let mut quote_open = false;
+
+    for (idx, ch) in input.char_indices() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                if token_start == idx {
+                    quote_open = true;
+                }
+                in_single = true;
+            }
+            '"' => {
+                if token_start == idx {
+                    quote_open = true;
+                }
+                in_double = true;
+            }
+            ' ' | '\t' | '|' | ';' | '>' | '<' | '=' => {
+                token_start = idx + ch.len_utf8();
+                quote_open = false;
+            }
+            _ => {}
+        }
+    }
+
+    (token_start, (in_single || in_double) && quote_open)
 }
 
 /// Expand a leading `~` (or `~/...`) to the home directory.
@@ -82,7 +135,13 @@ fn expand_tilde(path: &str) -> String {
 ///   appears in `uto-lang` → match.
 ///   Example: input `au` vs candidate `a2r-check.txt` → prefix `a`, remaining
 ///   `u` does NOT appear in `2r-check.txt` → no match.
-fn complete_from_dir(dir_path: &Path, partial: &str, completions: &mut Vec<Completion>) {
+fn complete_from_dir(
+    dir_path: &Path,
+    partial: &str,
+    dirs_only: bool,
+    had_quote: bool,
+    completions: &mut Vec<Completion>,
+) {
     // Try to read the directory
     let Ok(entries) = std::fs::read_dir(dir_path) else {
         return;
@@ -101,6 +160,9 @@ fn complete_from_dir(dir_path: &Path, partial: &str, completions: &mut Vec<Compl
         let name_lower = name.to_lowercase();
 
         let is_dir = entry.path().is_dir();
+        if dirs_only && !is_dir {
+            continue;
+        }
         let suffix = if is_dir { "/" } else { "" };
         let kind = if is_dir {
             CompletionKind::Directory
@@ -109,12 +171,17 @@ fn complete_from_dir(dir_path: &Path, partial: &str, completions: &mut Vec<Compl
         };
 
         // Build the replacement
-        let mut replacement = if dir_str == "." || dir_str.is_empty() {
+        let mut raw_replacement = if dir_str == "." || dir_str.is_empty() {
             name.clone()
         } else {
             format!("{}{}{}", dir_str, if needs_separator { "/" } else { "" }, name)
         };
-        replacement.push_str(suffix);
+        raw_replacement.push_str(suffix);
+        let replacement = if had_quote || raw_replacement.chars().any(|c| c == ' ' || c == '\t') {
+            format!("\"{}\"", raw_replacement)
+        } else {
+            raw_replacement
+        };
 
         let completion = Completion::with_kind(
             format!("{}{}", name, suffix),
@@ -344,5 +411,36 @@ mod tests {
         let completions = complete_file("cat ~/.ashr");
         // If ~/.ashrc exists, it should appear; either way, no panic.
         let _ = completions;
+    }
+
+    #[test]
+    fn plan104_dirs_only_and_space_quoting() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ash-p104-comp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = tmp_dir.join("My Folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(tmp_dir.join("notes.txt"), "hi").unwrap();
+
+        let dir_prefix = format!("{}/", tmp_dir.display());
+        let dirs_only = complete_file_with_options(&format!("cd {dir_prefix}"), true);
+        assert_eq!(dirs_only.len(), 1);
+        assert_eq!(dirs_only[0].display, "My Folder/");
+        assert!(
+            dirs_only[0].replacement.starts_with('"') && dirs_only[0].replacement.ends_with('"'),
+            "expected quoted replacement, got {}",
+            dirs_only[0].replacement
+        );
+
+        let quoted = complete_file_with_options(&format!("cat \"{dir_prefix}My F"), false);
+        assert_eq!(quoted.len(), 1);
+        assert_eq!(quoted[0].display, "My Folder/");
+        assert!(quoted[0].replacement.starts_with('"'));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -12,10 +12,13 @@
 //! - **user typing** → read cache only (zero I/O)
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use notify::EventKind;
 use super::config::AshConfig;
+
+const WATCHER_DEBOUNCE_MS: u64 = 150;
 
 // ── Data types ──────────────────────────────────────────────────────
 
@@ -47,10 +50,16 @@ pub struct GitStatus {
 static GIT_CACHE: std::sync::LazyLock<GitCache> =
     std::sync::LazyLock::new(GitCache::new);
 
-/// Git info cache with optional filesystem watcher.
+/// Git info cache with optional filesystem watcher and coalesced async refresh.
 struct GitCache {
     /// Current cached data: (cwd, git_info)
     data: Arc<Mutex<Option<(PathBuf, GitInfo)>>>,
+    /// Latest requested working directory (prevents stale refresh overwrites)
+    latest_cwd: Arc<Mutex<Option<PathBuf>>>,
+    /// Single-flight flag: true while a background refresh worker is running
+    refresh_in_flight: Arc<AtomicBool>,
+    /// Coalescing flag: true when another refresh was requested during a run
+    refresh_pending: Arc<AtomicBool>,
     /// Active filesystem watcher (None = not watching or not in a git repo)
     watcher: Arc<Mutex<Option<notify::RecommendedWatcher>>>,
 }
@@ -59,6 +68,9 @@ impl GitCache {
     fn new() -> Self {
         Self {
             data: Arc::new(Mutex::new(None)),
+            latest_cwd: Arc::new(Mutex::new(None)),
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            refresh_pending: Arc::new(AtomicBool::new(false)),
             watcher: Arc::new(Mutex::new(None)),
         }
     }
@@ -66,21 +78,32 @@ impl GitCache {
     /// Get cached git info for a directory. Returns None if not yet cached
     /// or if the directory doesn't match.
     fn get(&self, cwd: &Path) -> Option<GitInfo> {
-        let guard = self.data.lock().unwrap();
+        let guard = self.data.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_ref() {
             Some((cached_cwd, info)) if cached_cwd == cwd => Some(info.clone()),
             _ => None,
         }
     }
 
-    /// Update the cache with new data.
-    fn set(&self, cwd: PathBuf, info: Option<GitInfo>) {
-        let mut guard = self.data.lock().unwrap();
-        *guard = info.map(|i| (cwd, i));
+    /// Set the active cwd for staleness checks.
+    fn set_latest_cwd(&self, cwd: Option<PathBuf>) {
+        *self.latest_cwd.lock().unwrap_or_else(|p| p.into_inner()) = cwd;
+    }
+
+    /// Schedule a coalesced, single-flight background refresh for `cwd`.
+    fn schedule_refresh(&self, cwd: PathBuf, initial_debounce_ms: u64) {
+        self.set_latest_cwd(Some(cwd));
+        schedule_refresh_worker(
+            self.data.clone(),
+            self.latest_cwd.clone(),
+            self.refresh_in_flight.clone(),
+            self.refresh_pending.clone(),
+            initial_debounce_ms,
+        );
     }
 
     /// Start watching `.git/` directory for changes.
-    /// When a change is detected, triggers an async cache refresh.
+    /// When a change is detected, triggers a debounced single-flight async refresh.
     fn start_watch(&self, cwd: PathBuf) {
         // Find .git directory
         let git_path = match find_git_dir(&cwd) {
@@ -89,15 +112,13 @@ impl GitCache {
         };
 
         let git_dir = resolve_git_dir(&git_path);
-        let watch_target = if git_dir.join("index").exists() {
-            // Watch the .git directory itself for index/HEAD/refs changes
-            git_dir.clone()
-        } else {
-            git_dir.clone()
-        };
+        let watch_target = git_dir;
 
         let data = self.data.clone();
-        let cwd_for_refresh = cwd.clone();
+        let latest_cwd = self.latest_cwd.clone();
+        let refresh_in_flight = self.refresh_in_flight.clone();
+        let refresh_pending = self.refresh_pending.clone();
+        let cwd_for_refresh = cwd;
 
         let result = notify::Config::default()
             .with_poll_interval(std::time::Duration::from_secs(2))
@@ -115,16 +136,21 @@ impl GitCache {
                         _ => return,
                     }
 
-                    // Async refresh on .git change
-                    let data = data.clone();
-                    let cwd = cwd_for_refresh.clone();
-                    std::thread::spawn(move || {
-                        let info = discover_git_info_sync(&cwd);
-                        if let Some(info) = info {
-                            let mut guard = data.lock().unwrap();
-                            *guard = Some((cwd, info));
-                        }
-                    });
+                    // Coalesced, debounced async refresh on .git change
+                    let should_schedule = latest_cwd
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_deref()
+                        == Some(cwd_for_refresh.as_path());
+                    if should_schedule {
+                        schedule_refresh_worker(
+                            data.clone(),
+                            latest_cwd.clone(),
+                            refresh_in_flight.clone(),
+                            refresh_pending.clone(),
+                            WATCHER_DEBOUNCE_MS,
+                        );
+                    }
                 }
             },
             result,
@@ -140,45 +166,119 @@ impl GitCache {
         }
 
         // Store watcher (drops old one if exists)
-        *self.watcher.lock().unwrap() = Some(watcher);
+        *self.watcher.lock().unwrap_or_else(|p| p.into_inner()) = Some(watcher);
     }
 
     /// Stop the filesystem watcher.
     fn stop_watch(&self) {
-        *self.watcher.lock().unwrap() = None;
+        *self.watcher.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
+}
+
+/// Coalesced single-flight refresh worker with SeqCst lost-wakeup protection
+/// (required on weakly-ordered ARM64 macOS/Linux) and strict lock ordering
+/// (`latest_cwd` -> `data`) to prevent stale overwrites after a fast `cd`.
+fn schedule_refresh_worker(
+    data: Arc<Mutex<Option<(PathBuf, GitInfo)>>>,
+    latest_cwd: Arc<Mutex<Option<PathBuf>>>,
+    in_flight: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+    initial_debounce_ms: u64,
+) {
+    pending.store(true, Ordering::SeqCst);
+    if in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    std::thread::spawn(move || {
+        let mut debounce_ms = initial_debounce_ms;
+        loop {
+            if debounce_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(debounce_ms));
+            }
+            pending.store(false, Ordering::SeqCst);
+
+            let target = latest_cwd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            if let Some(target_cwd) = target {
+                let info = discover_git_info_sync(&target_cwd);
+                // Hold `latest_cwd` while writing `data` (lock order: latest_cwd -> data)
+                // so a concurrent `on_directory_changed` cannot be overwritten by stale data.
+                let latest_guard = latest_cwd.lock().unwrap_or_else(|p| p.into_inner());
+                if latest_guard.as_deref() == Some(target_cwd.as_path()) {
+                    let mut data_guard = data.lock().unwrap_or_else(|p| p.into_inner());
+                    *data_guard = info.map(|i| (target_cwd, i));
+                }
+            }
+
+            if pending.load(Ordering::SeqCst) {
+                debounce_ms = WATCHER_DEBOUNCE_MS;
+                continue;
+            }
+            in_flight.store(false, Ordering::SeqCst);
+            // SeqCst lost-wakeup guard: if a new request arrived right before clearing
+            // `in_flight`, re-acquire and continue instead of dropping the update.
+            if pending.load(Ordering::SeqCst)
+                && in_flight
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                debounce_ms = WATCHER_DEBOUNCE_MS;
+                continue;
+            }
+            break;
+        }
+    });
 }
 
 // ── Public API ──────────────────────────────────────────────────────
 
 /// Called when cd-ing into a new directory.
-/// - If inside a git repo: sync refresh + start watching `.git/`
+/// - If inside a git repo: instant `.git/HEAD` read + start watching `.git/`
+///   + schedule single-flight async full status refresh
 /// - If not in a git repo: clear cache + stop watcher
 pub fn on_directory_changed(cwd: PathBuf) {
     if find_git_dir(&cwd).is_some() {
-        // Sync refresh so prompt is immediately correct
-        let info = discover_git_info_sync(&cwd);
-        GIT_CACHE.set(cwd.clone(), info);
+        // Instant branch name only (zero subprocesses, microseconds).
+        let fast_info = discover_git_branch_fast(&cwd);
+        {
+            let mut latest_guard = GIT_CACHE
+                .latest_cwd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *latest_guard = Some(cwd.clone());
+            let mut data_guard = GIT_CACHE.data.lock().unwrap_or_else(|p| p.into_inner());
+            *data_guard = fast_info.map(|i| (cwd.clone(), i));
+        }
         // Start watching .git for future changes
-        GIT_CACHE.start_watch(cwd);
+        GIT_CACHE.start_watch(cwd.clone());
+        // Full porcelain status + ahead/behind asynchronously
+        GIT_CACHE.schedule_refresh(cwd, 0);
     } else {
-        // Not a git repo — clear cache and stop watching
+        // Not a git repo — clear cache under consistent lock order (latest_cwd -> data)
+        // and stop watching.
+        {
+            let mut latest_guard = GIT_CACHE
+                .latest_cwd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *latest_guard = None;
+            let mut data_guard = GIT_CACHE.data.lock().unwrap_or_else(|p| p.into_inner());
+            data_guard.take();
+        }
         GIT_CACHE.stop_watch();
-        GIT_CACHE.data.lock().unwrap().take();
     }
 }
 
-/// Trigger a background git info refresh. Called after command execution
-/// as a fallback (most changes are caught by the filesystem watcher).
+/// Trigger a coalesced background git info refresh. Called after command
+/// execution as a fallback (most changes are caught by the filesystem watcher).
 pub fn refresh_git_info_async(cwd: PathBuf) {
-    let data = GIT_CACHE.data.clone();
-    std::thread::spawn(move || {
-        let info = discover_git_info_sync(&cwd);
-        if let Some(info) = info {
-            let mut guard = data.lock().unwrap();
-            *guard = Some((cwd, info));
-        }
-    });
+    GIT_CACHE.schedule_refresh(cwd, 0);
 }
 
 /// Prompt rendering context, shared by all modules.
@@ -233,39 +333,41 @@ impl AshContext {
 
 // ── Fast git discovery ──────────────────────────────────────────────
 
-/// Synchronous git discovery — called from background thread or on cd.
+/// Instant branch discovery by reading `.git/HEAD` directly (zero subprocesses).
+fn discover_git_branch_fast(cwd: &Path) -> Option<GitInfo> {
+    let git_path = find_git_dir(cwd)?;
+    let git_dir = resolve_git_dir(&git_path);
+    let head_content = read_file(&git_dir.join("HEAD"))?;
+    let head_trimmed = head_content.trim();
+    let branch = head_trimmed
+        .strip_prefix("ref: refs/heads/")
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| head_trimmed.chars().take(7).collect());
+    if branch.is_empty() {
+        return None;
+    }
+    let root = git_path.parent()?.to_path_buf();
+    Some(GitInfo {
+        branch,
+        status: GitStatus::default(),
+        root,
+    })
+}
+
+/// Synchronous git discovery — called from background thread.
 fn discover_git_info_sync(cwd: &Path) -> Option<GitInfo> {
     let git_path = find_git_dir(cwd)?;
 
     // Resolve .git file (worktrees have `gitdir: ...` pointer)
     let git_dir = resolve_git_dir(&git_path);
 
-    // Read branch from HEAD (microseconds — just a file read)
-    let head_content = read_file(&git_dir.join("HEAD"))?;
-    let head_trimmed = head_content.trim();
-    let branch = head_trimmed
-        .strip_prefix("ref: refs/heads/")
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            // Detached HEAD — use short commit hash
-            head_trimmed.chars().take(8).collect()
-        });
-
-    if branch.is_empty() {
-        return None;
-    }
-
-    let root = git_dir.parent()?.to_path_buf();
+    let mut info = discover_git_branch_fast(cwd)?;
 
     // Get status (this is the only subprocess call)
     let status = read_porcelain_status(cwd).unwrap_or_default();
     let (ahead, behind) = read_ahead_behind(&git_dir, cwd);
-
-    Some(GitInfo {
-        branch,
-        status: GitStatus { ahead, behind, ..status },
-        root,
-    })
+    info.status = GitStatus { ahead, behind, ..status };
+    Some(info)
 }
 
 /// Find the .git directory by walking up from `cwd`.
@@ -415,5 +517,116 @@ mod tests {
         assert_eq!(ctx.cwd, PathBuf::from("/tmp"));
         assert_eq!(ctx.cmd_duration_ms, Some(1500));
         assert_eq!(ctx.last_status, Some(0));
+    }
+
+    #[test]
+    fn plan104_discover_git_branch_fast_normal_and_worktree() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ash-p104-git-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        // Non-git dir returns None
+        assert!(discover_git_branch_fast(&tmp_dir).is_none());
+
+        // Normal .git directory
+        let repo = tmp_dir.join("repo");
+        let dot_git = repo.join(".git");
+        std::fs::create_dir_all(&dot_git).unwrap();
+        std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let info = discover_git_branch_fast(&repo).expect("normal repo branch");
+        assert_eq!(info.branch, "main");
+        assert_eq!(info.root, repo);
+
+        // Detached HEAD
+        std::fs::write(dot_git.join("HEAD"), "abcdef1234567890\n").unwrap();
+        let detached = discover_git_branch_fast(&repo).expect("detached HEAD");
+        assert_eq!(detached.branch, "abcdef1");
+
+        // Worktree .git pointer file
+        let wt = tmp_dir.join("wt");
+        let wt_gitdir = tmp_dir.join("real-gitdir");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/feat/wt\n").unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        let wt_info = discover_git_branch_fast(&wt).expect("worktree branch");
+        assert_eq!(wt_info.branch, "feat/wt");
+        assert_eq!(wt_info.root, wt);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn plan104_burst_refresh_coalesces_cleanly() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ash-p104-git-burst-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let data = Arc::new(Mutex::new(None));
+        let latest_cwd = Arc::new(Mutex::new(Some(tmp_dir.clone())));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicBool::new(false));
+        for _ in 0..20 {
+            schedule_refresh_worker(
+                data.clone(),
+                latest_cwd.clone(),
+                in_flight.clone(),
+                pending.clone(),
+                10,
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(!in_flight.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn plan104_stale_cwd_does_not_overwrite_newer_cache() {
+        let base = std::env::temp_dir().join(format!(
+            "ash-p104-git-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        let new_git = new_dir.join(".git");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_git).unwrap();
+        std::fs::write(new_git.join("HEAD"), "ref: refs/heads/new-branch\n").unwrap();
+        let data = Arc::new(Mutex::new(Some((
+            old_dir.clone(),
+            GitInfo {
+                branch: "old-branch".into(),
+                status: GitStatus::default(),
+                root: old_dir.clone(),
+            },
+        ))));
+        let latest_cwd = Arc::new(Mutex::new(Some(new_dir.clone())));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicBool::new(false));
+
+        schedule_refresh_worker(data.clone(), latest_cwd.clone(), in_flight.clone(), pending, 0);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let guard = data.lock().unwrap();
+        assert_eq!(guard.as_ref().map(|(p, _)| p.as_path()), Some(new_dir.as_path()));
+        assert_eq!(guard.as_ref().map(|(_, info)| info.branch.as_str()), Some("new-branch"));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -27,13 +27,13 @@ const MAX_PREPARED_CACHE: usize = 64;
 
 /// PLAN-088: Bounded per-Shell cache of verified [`PreparedShellScript`]s
 /// keyed by `(session_id, schema_epoch, program_text)`.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 #[derive(Default)]
 pub(crate) struct PreparedSessionCache {
     entries: VecDeque<((u64, u64, String), auto_lang_ace_host::shell_bridge::PreparedShellScript)>,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 impl PreparedSessionCache {
     pub(crate) fn get(
         &self,
@@ -73,11 +73,11 @@ impl PreparedSessionCache {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, unix)))]
 #[derive(Default)]
 pub(crate) struct PreparedSessionCache;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, unix)))]
 impl PreparedSessionCache {
     pub(crate) fn clear(&mut self) {}
     pub(crate) fn len(&self) -> usize {
@@ -229,7 +229,7 @@ fn exit_code_of(message: &str) -> Option<i32> {
 const RUN_WALL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// One `AceRequest` through the public shell bridge, on the caller's thread.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 fn execute(
     shell: &mut Shell,
     program: &str,
@@ -338,7 +338,7 @@ fn execute(
 }
 
 /// This target has no ACE lane.
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(any(windows, unix)))]
 fn execute(
     _shell: &mut Shell,
     _program: &str,
@@ -356,7 +356,7 @@ fn execute(
 /// A non-empty stream therefore ends on a line of its own. The one byte
 /// counts against the captured-text budget, so a capture that fills the
 /// budget exactly and lacks the break is refused as over budget.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 fn line_terminated(mut text: String) -> String {
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -372,7 +372,7 @@ fn line_terminated(mut text: String) -> String {
 /// the host's refusal and the CLI exits non-zero. Nothing is printed by the
 /// host: `system()` returns what it captured, and `shell_run`'s output is
 /// written to the run's console by the executor, in program order.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 struct ShellCallbacks<'a, 'b> {
     shell: &'a mut Shell,
     /// The interactive session's carry table behind `state_save` and the
@@ -385,7 +385,7 @@ struct ShellCallbacks<'a, 'b> {
     cancel: Option<&'a AtomicBool>,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_, '_> {
     /// `system()` and `shell_run()`: the command runs with plain-text
     /// rendering and what the shell captured of it comes back. A command
@@ -526,14 +526,14 @@ impl auto_lang_ace_host::shell_bridge::ShellHost for ShellCallbacks<'_, '_> {
 }
 
 /// The refusal of a run without a carry table.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 fn no_carry() -> auto_lang_ace_host::shell_bridge::ShellHostError {
     auto_lang_ace_host::shell_bridge::ShellHostError::Failed(NO_STATE_CARRY.into())
 }
 
 /// A capture that produced nothing: the security policy's denials keep their
 /// own kind, so the diagnostic says the host refused rather than failed.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, unix))]
 fn capture_error(
     error: crate::shell::AvCaptureError,
 ) -> auto_lang_ace_host::shell_bridge::ShellHostError {

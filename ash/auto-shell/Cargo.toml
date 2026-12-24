@@ -78,10 +78,10 @@ notify = "7.0"
 miette = "7.0"
 thiserror = "1.0"
 
-# PLAN-084 T-02 / PLAN-086 T-02: the reference ACE executor bridge behind the
-# `av` script engine candidate (`--script-engine av`). The Shell host bridge
-# (`shell_bridge`) is portable across Windows and Linux.
-[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+# PLAN-084 T-02 / PLAN-086 T-02 / PLAN-104 T-02: the reference ACE executor
+# bridge behind the `av` script engine candidate (`--script-engine av`). The
+# Shell host bridge (`shell_bridge`) is portable across Windows and Unix (incl. macOS).
+[target.'cfg(any(windows, unix))'.dependencies]
 auto-lang-ace-host = { path = "../../../auto-lang/crates/auto-lang-ace-host" }
 
 [dev-dependencies]

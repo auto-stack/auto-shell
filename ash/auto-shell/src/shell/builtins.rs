@@ -1668,4 +1668,469 @@ impl Shell {
         Ok(Some(output))
     }
 
+    /// PLAN-104: `type [-a] <name...>` — describe how each name would be resolved.
+    pub(super) fn cmd_type(&mut self, args: &[String]) -> Result<Option<String>> {
+        let mut show_all = false;
+        let mut names: Vec<&str> = Vec::new();
+        for arg in args {
+            if arg == "-a" && names.is_empty() {
+                show_all = true;
+            } else {
+                names.push(arg.as_str());
+            }
+        }
+        if names.is_empty() {
+            self.last_exit_code = 1;
+            miette::bail!("type: missing command name");
+        }
+
+        let path_var = self.get_env_var("PATH");
+        let pathext_var = self.get_env_var("PATHEXT");
+        let mut lines: Vec<String> = Vec::new();
+        let mut any_missing = false;
+
+        for name in names {
+            let mut found = false;
+
+            if let Some(val) = self.aliases.get(name) {
+                lines.push(format!("{name} is aliased to `{val}`"));
+                found = true;
+            }
+            if !found || show_all {
+                let abbr_exp = self
+                    .abbreviations
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .list()
+                    .into_iter()
+                    .find(|e| e.name == name)
+                    .map(|e| e.expansion.clone());
+                if let Some(exp) = abbr_exp {
+                    lines.push(format!("{name} is an abbreviation for `{exp}`"));
+                    found = true;
+                }
+            }
+            if (!found || show_all) && self.custom_defs.contains_key(name) {
+                lines.push(format!("{name} is a custom command (def)"));
+                found = true;
+            }
+            if (!found || show_all)
+                && (self.registry.get(name).is_some() || is_shell_builtin_name(name))
+            {
+                lines.push(format!("{name} is a shell builtin"));
+                found = true;
+            }
+            if (!found || show_all) && self.has_auto_function(name) {
+                lines.push(format!("{name} is an Auto function"));
+                found = true;
+            }
+            if !found || show_all {
+                let ext_matches = crate::cmd::commands::which::find_in_path_with_env(
+                    name,
+                    path_var.as_deref(),
+                    pathext_var.as_deref(),
+                );
+                for m in ext_matches {
+                    lines.push(format!("{name} is {m}"));
+                    found = true;
+                    if !show_all {
+                        break;
+                    }
+                }
+            }
+
+            if !found {
+                lines.push(format!("{name}: not found"));
+                any_missing = true;
+            }
+        }
+
+        self.last_exit_code = if any_missing { 1 } else { 0 };
+        Ok(Some(lines.join("\n")))
+    }
+
+    /// PLAN-104: `kill [-s SIG | -SIG] <pid | %job_id>...` — signal processes or jobs.
+    pub(super) fn cmd_kill(&mut self, args: &[String]) -> Result<Option<String>> {
+        if args.is_empty() {
+            self.last_exit_code = 1;
+            miette::bail!("kill: usage: kill [-s SIG | -SIG] <pid | %job_id>...");
+        }
+
+        let mut sig = KillSignal::Term;
+        let mut idx = 0;
+        if let Some(first) = args.first() {
+            if first == "-s" {
+                let sig_name = args
+                    .get(1)
+                    .ok_or_else(|| miette::miette!("kill: -s requires a signal name"))?;
+                sig = parse_kill_signal(sig_name)?;
+                idx = 2;
+            } else if first.starts_with('-') && first.len() > 1 && first != "--" {
+                sig = parse_kill_signal(&first[1..])?;
+                idx = 1;
+            }
+        }
+        if args.get(idx).map(String::as_str) == Some("--") {
+            idx += 1;
+        }
+        let targets = &args[idx..];
+        if targets.is_empty() {
+            self.last_exit_code = 1;
+            miette::bail!("kill: missing target pid or %job_id");
+        }
+
+        let mut messages = Vec::new();
+        let mut had_error = false;
+        for target in targets {
+            if let Some(job_str) = target.strip_prefix('%') {
+                let Ok(job_id) = job_str.parse::<u32>() else {
+                    messages.push(format!("kill: invalid job id: {target}"));
+                    had_error = true;
+                    continue;
+                };
+                let res = match sig {
+                    KillSignal::Stop => self.jobs.suspend_job(job_id).map(|_| format!("[{job_id}] Stopped")),
+                    KillSignal::Cont => self.jobs.resume_job(job_id).map(|_| format!("[{job_id}] Continued")),
+                    _ => self.jobs.kill_job(job_id),
+                };
+                match res {
+                    Ok(msg) => {
+                        if !msg.is_empty() {
+                            messages.push(msg);
+                        }
+                    }
+                    Err(e) => {
+                        messages.push(format!("kill: {e}"));
+                        had_error = true;
+                    }
+                }
+            } else if let Ok(pid) = target.parse::<u32>() {
+                if pid == 0 || pid > i32::MAX as u32 {
+                    messages.push(format!("kill: invalid pid: {pid}"));
+                    had_error = true;
+                    continue;
+                }
+                if let Err(e) = send_signal_to_pid(pid, sig) {
+                    messages.push(format!("kill: ({pid}) - {e}"));
+                    had_error = true;
+                }
+            } else {
+                messages.push(format!("kill: invalid target: {target}"));
+                had_error = true;
+            }
+        }
+
+        self.last_exit_code = if had_error { 1 } else { 0 };
+        if messages.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(messages.join("\n")))
+        }
+    }
+
+    /// PLAN-104: `read [-p <prompt>] [var_name]` — read one line from stdin.
+    pub(super) fn cmd_read(&mut self, args: &[&str]) -> Result<Option<String>> {
+        let stdin = std::io::stdin();
+        let mut handle = stdin.lock();
+        self.read_from_reader(args, &mut handle)
+    }
+
+    /// Testable core for `read [-p <prompt>] [var_name]`.
+    pub(super) fn read_from_reader(
+        &mut self,
+        args: &[&str],
+        reader: &mut impl std::io::BufRead,
+    ) -> Result<Option<String>> {
+        use std::io::Write;
+        let mut prompt: Option<&str> = None;
+        let mut var_name = "REPLY";
+        let mut idx = 0;
+        while idx < args.len() {
+            if args[idx] == "-p" {
+                let p = args
+                    .get(idx + 1)
+                    .ok_or_else(|| miette::miette!("read: -p requires a prompt string"))?;
+                prompt = Some(p);
+                idx += 2;
+            } else {
+                var_name = args[idx];
+                break;
+            }
+        }
+        if let Some(p) = prompt {
+            print!("{p}");
+            let _ = std::io::stdout().flush();
+        }
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).into_diagnostic()?;
+        if n == 0 {
+            self.last_exit_code = 1;
+            return Ok(None);
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+        self.vars.set_local(var_name.to_string(), trimmed);
+        self.last_exit_code = 0;
+        Ok(None)
+    }
+
+    /// PLAN-104: `time <command...>` — measure wall-clock execution time.
+    pub(super) fn cmd_time(&mut self, rest: &str) -> Result<Option<String>> {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            eprintln!("real\t0.000s");
+            self.last_exit_code = 0;
+            return Ok(None);
+        }
+        let start = std::time::Instant::now();
+        let result = self.execute_inner(rest);
+        let elapsed = start.elapsed();
+        eprintln!("\nreal\t{:.3}s", elapsed.as_secs_f64());
+        result
+    }
+
+    /// PLAN-104: `eval <args...>` — execute joined arguments in the current shell.
+    pub(super) fn cmd_eval(&mut self, args: &[&str]) -> Result<Option<String>> {
+        let joined = args.join(" ");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            self.last_exit_code = 0;
+            return Ok(None);
+        }
+        self.execute_inner(trimmed)
+    }
+
+    /// PLAN-104: `exec <cmd> [args...]` — replace shell process (Unix) or
+    /// run and request REPL exit with the child's status (Windows).
+    pub(super) fn cmd_exec(&mut self, args: &[String]) -> Result<Option<String>> {
+        if args.is_empty() {
+            self.last_exit_code = 0;
+            return Ok(None);
+        }
+        let exec_cmd = &args[0];
+        let exec_args: Vec<String> = args[1..].to_vec();
+        let raw_tail = args.join(" ");
+        let audit_cmd = format!("exec {raw_tail}");
+        self.check_redirect_targets(&raw_tail)?;
+
+        // Check `exec` itself against explicit deny list and check target command as external.
+        if self.policy.deny.iter().any(|d| d == "exec") {
+            let reason = format!("security: command 'exec' is in deny list");
+            if !self.suppress_denial_print {
+                eprintln!("Error: {reason}");
+            }
+            self.last_exit_code = 1;
+            self.last_denial = Some(reason.clone());
+            self.policy.audit(&ash_core::security::AuditRecord {
+                command: audit_cmd,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                decision: "denied".into(),
+                exit_code: Some(1),
+                reason: Some(reason),
+            });
+            return Ok(None);
+        }
+        if !self.check_policy_and_audit(&audit_cmd, exec_cmd, &exec_args, true) {
+            return Ok(None);
+        }
+
+        let mut cmd = ash_core::cmd::external::build_direct_command(
+            exec_cmd,
+            &exec_args,
+            &self.current_dir,
+            &self.process_env(),
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let err = cmd.exec();
+            self.last_exit_code = 127;
+            Err(miette::miette!("exec: {exec_cmd}: {err}"))
+        }
+
+        #[cfg(windows)]
+        {
+            let status = cmd
+                .status()
+                .map_err(|e| miette::miette!("exec: {exec_cmd}: {e}"))?;
+            let code = status.code().unwrap_or(1);
+            self.last_exit_code = code;
+            self.host.request_exit(code);
+            Ok(None)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillSignal {
+    Hup,
+    Int,
+    Kill,
+    Term,
+    Stop,
+    Cont,
+    Number(i32),
+}
+
+fn parse_kill_signal(raw: &str) -> Result<KillSignal> {
+    let upper = raw.trim().to_ascii_uppercase();
+    let stripped = upper.strip_prefix("SIG").unwrap_or(&upper);
+    match stripped {
+        "HUP" | "1" => Ok(KillSignal::Hup),
+        "INT" | "2" => Ok(KillSignal::Int),
+        "KILL" | "9" => Ok(KillSignal::Kill),
+        "TERM" | "15" => Ok(KillSignal::Term),
+        "STOP" => Ok(KillSignal::Stop),
+        "CONT" => Ok(KillSignal::Cont),
+        other => {
+            if let Ok(n) = other.parse::<i32>() {
+                #[cfg(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd"
+                ))]
+                match n {
+                    17 => return Ok(KillSignal::Stop),
+                    19 => return Ok(KillSignal::Cont),
+                    _ => {}
+                }
+                #[cfg(not(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "netbsd"
+                )))]
+                match n {
+                    19 => return Ok(KillSignal::Stop),
+                    18 => return Ok(KillSignal::Cont),
+                    _ => {}
+                }
+                Ok(KillSignal::Number(n))
+            } else {
+                miette::bail!("kill: unknown signal: {raw}")
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_signal_to_pid(pid: u32, sig: KillSignal) -> Result<()> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        miette::bail!("invalid pid: {pid}");
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    const SIGSTOP: i32 = 17;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    const SIGSTOP: i32 = 19;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    const SIGCONT: i32 = 19;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    const SIGCONT: i32 = 18;
+
+    let sig_num = match sig {
+        KillSignal::Hup => 1,
+        KillSignal::Int => 2,
+        KillSignal::Kill => 9,
+        KillSignal::Term => 15,
+        KillSignal::Stop => SIGSTOP,
+        KillSignal::Cont => SIGCONT,
+        KillSignal::Number(n) => n,
+    };
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let ret = unsafe { kill(pid as i32, sig_num) };
+    if ret != 0 {
+        miette::bail!("{}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn send_signal_to_pid(pid: u32, sig: KillSignal) -> Result<()> {
+    match sig {
+        KillSignal::Stop => return crate::job::platform::suspend_pids(&[pid]),
+        KillSignal::Cont => return crate::job::platform::resume_pids(&[pid]),
+        KillSignal::Number(0) => {
+            // Signal 0 checks whether the process exists without terminating it.
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            extern "system" {
+                fn OpenProcess(
+                    dwDesiredAccess: u32,
+                    bInheritHandle: i32,
+                    dwProcessId: u32,
+                ) -> *mut std::ffi::c_void;
+                fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+            }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                miette::bail!("{}", std::io::Error::last_os_error());
+            }
+            unsafe { CloseHandle(handle) };
+            return Ok(());
+        }
+        _ => {}
+    }
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    extern "system" {
+        fn OpenProcess(
+            dwDesiredAccess: u32,
+            bInheritHandle: i32,
+            dwProcessId: u32,
+        ) -> *mut std::ffi::c_void;
+        fn TerminateProcess(hProcess: *mut std::ffi::c_void, uExitCode: u32) -> i32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        miette::bail!("{}", std::io::Error::last_os_error());
+    }
+    let ok = unsafe { TerminateProcess(handle, 1) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        miette::bail!("{}", std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn is_shell_builtin_name(name: &str) -> bool {
+    matches!(
+        name,
+        "cd" | "pwd" | "echo" | "help" | "clear" | "exit" | "quit"
+            | "alias" | "unalias" | "abbr" | "source" | "." | "set" | "export"
+            | "unset" | "use" | "jobs" | "fg" | "bg" | "disown" | "wait"
+            | "suspend" | "overlay" | "env-conv" | "history" | "up" | "u" | "b"
+            | "pushd" | "popd" | "dirs" | "hook" | "config" | "bind"
+            | "completions" | "def" | "env" | "env.path" | "path" | "type"
+            | "which" | "command" | "true" | "false" | "kill" | "read"
+            | "time" | "eval" | "exec"
+    )
 }

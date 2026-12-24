@@ -566,6 +566,7 @@ fn is_shell_hardcoded_builtin(name: &str) -> bool {
             | "jobs" | "fg" | "bg" | "suspend" | "def" | "hook" | "abbr" | "config"
             | "bind" | "up" | "u" | "b" | "set" | "export" | "unset" | "env"
             | "env.path" | "path" | "completions" | "command" | "use" | "exit" | "quit"
+            | "true" | "false" | "type" | "kill" | "read" | "time" | "eval" | "exec"
     )
 }
 

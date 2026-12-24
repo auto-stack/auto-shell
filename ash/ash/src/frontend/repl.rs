@@ -70,6 +70,15 @@ impl Repl {
         policy: ash_core::security::SecurityPolicy,
         private_mode: bool,
     ) -> Result<Self> {
+        Self::with_options(engine, policy, private_mode, false)
+    }
+
+    pub fn with_options(
+        engine: ScriptEngine,
+        policy: ash_core::security::SecurityPolicy,
+        private_mode: bool,
+        login_mode: bool,
+    ) -> Result<Self> {
         let mut shell = Shell::with_script_engine(engine);
         if engine == ScriptEngine::Av && policy.active() {
             shell.set_policy(policy.clone());
@@ -83,6 +92,13 @@ impl Repl {
         // highlighting and those commands are unavailable.
         shell.set_pager_hook(Box::new(crate::commands::TuiPagerHook));
         shell.register_commands(crate::commands::terminal_commands());
+        // PLAN-104: Login shell initialization — import /etc/profile env (Unix)
+        // BEFORE user-persisted env.at so user overrides win.
+        if login_mode {
+            #[cfg(unix)]
+            import_unix_etc_profile(&mut shell);
+        }
+
         // Plan 309 Task 1.2 P4: apply persisted env from ~/.config/ash/env.at.
         shell.load_env_persistence();
 
@@ -100,6 +116,14 @@ impl Repl {
         // discover the feature. Functions defined here register into the
         // persistent session and are callable from the prompt.
         if let Some(home) = auto_shell::auto_config::home_dir() {
+            if login_mode {
+                let profile_path = home.join(".ash_profile");
+                if profile_path.is_file() {
+                    if let Err(error) = shell.source_file(&profile_path) {
+                        eprintln!("Error: {error}");
+                    }
+                }
+            }
             let rc_path = home.join(".ashrc");
             if !rc_path.exists() {
                 // First run: create a default .ashrc with example functions.
@@ -1550,6 +1574,10 @@ impl Repl {
                     let cmd_cwd = self.shell.pwd().to_string_lossy().into_owned();
                     let cmd_start = std::time::Instant::now();
                     let (output_snippet, exit_code) = self.execute_with_header(&line);
+                    if self.shell.script_exit_requested() {
+                        self.exit_code = self.shell.script_exit_code();
+                        break;
+                    }
                     let elapsed = cmd_start.elapsed();
                     self.prompt.set_last_status(Some(exit_code));
                     self.prompt.set_cmd_duration_ms(Some(elapsed.as_millis() as u64));
@@ -2223,5 +2251,65 @@ mod read_recent_history_tests {
         let got = read_recent_history(&path, 50);
         assert_eq!(got, vec!["ls", "cd"]);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Parse a single `KEY=VALUE` line from `env` output, skipping keys that
+/// should not clobber the shell's own state (`PWD`, `OLDPWD`, `_`, `SHLVL`).
+#[cfg(any(unix, test))]
+fn parse_env_output_line(line: &str) -> Option<(String, String)> {
+    let (key, val) = line.split_once('=')?;
+    let mut chars = key.chars();
+    let valid_first = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_first || !valid_rest || matches!(key, "PWD" | "OLDPWD" | "_" | "SHLVL") {
+        return None;
+    }
+    Some((key.to_string(), val.to_string()))
+}
+
+#[cfg(unix)]
+fn import_unix_etc_profile(shell: &mut Shell) {
+    let etc_profile = std::path::Path::new("/etc/profile");
+    if !etc_profile.exists() {
+        return;
+    }
+    if let Ok(output) = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("if [ -r /etc/profile ]; then . /etc/profile >/dev/null 2>&1; fi; env")
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                if let Some((k, v)) = parse_env_output_line(line) {
+                    shell.set_env_var(&k, &v);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan104_login_env_tests {
+    use super::parse_env_output_line;
+
+    #[test]
+    fn parses_key_val_and_skips_protected_keys() {
+        assert_eq!(
+            parse_env_output_line("FOO=bar=baz"),
+            Some(("FOO".to_string(), "bar=baz".to_string()))
+        );
+        assert_eq!(parse_env_output_line("EMPTY="), Some(("EMPTY".to_string(), String::new())));
+        assert_eq!(parse_env_output_line("PWD=/tmp"), None);
+        assert_eq!(parse_env_output_line("OLDPWD=/"), None);
+        assert_eq!(parse_env_output_line("_=/bin/sh"), None);
+        assert_eq!(parse_env_output_line("SHLVL=3"), None);
+        assert_eq!(parse_env_output_line("=noval"), None);
+        assert_eq!(parse_env_output_line("noequals"), None);
+        assert_eq!(parse_env_output_line("1BAD=x"), None);
+        assert_eq!(parse_env_output_line("a-b=x"), None);
     }
 }

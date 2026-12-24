@@ -4,8 +4,9 @@
 > **约定**:立项时先读本文件取下一个可用编号,写计划文件的同时把本文件 +1
 > 并在同一次提交里入库;归档(移入 archive/)不改号。
 
-- 下一个可用编号:**104**
+- 下一个可用编号:**105**
 - 近期在册:
+  - 104 跨平台对等、标准内置命令与 Prompt/补全精修（设计 043 Stage 2）— [已归档](archive/104-daily-driver-phase2-cross-platform-parity.md)
   - 103 主力 CLI Shell 核心语义、TTY 透传与交互断线修复（设计 043 Stage 1）— [已归档](archive/103-daily-driver-phase1-core-ux-and-semantics.md)
   - 102 ARM64 上的 ash Linux C 字符指针 — [已归档](archive/102-arm64-landlock-c-char.md)
   - 101 Linux 交叉编译与 Aunix 虚拟机全功能分阶段验证及缺陷修复 — [已归档](archive/101-linux-cross-compile-and-aunix-vm-verification.md)
