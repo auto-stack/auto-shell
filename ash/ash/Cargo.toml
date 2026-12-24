@@ -1,6 +1,6 @@
 [package]
 name = "ash"
-version = "0.1.0"
+version = "0.5.1"
 edition = "2021"
 description = "ASH — AutoShell CLI: linear output + dynamic tail (frontend modules fused from ash-tui, Plan 071)"
 authors = ["AutoLang Contributors"]

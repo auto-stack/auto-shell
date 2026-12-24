@@ -48,7 +48,7 @@ fn candidate(scratch: &Scratch) -> ConsoleChild {
 
 fn at_prompt(child: &ConsoleChild) {
     assert!(
-        child.wait_for("AutoShell v0.1.0"),
+        child.wait_for(concat!("AutoShell v", env!("CARGO_PKG_VERSION"))),
         "no banner:\n{}",
         child.screen()
     );

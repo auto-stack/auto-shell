@@ -11,7 +11,7 @@ use miette::Result;
 
 pub struct VersionCommand;
 
-const VERSION: &str = "0.1.0";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NAME: &str = "auto-shell";
 const DESCRIPTION: &str = "A modern shell environment using AutoLang as the scripting language";
 
@@ -66,7 +66,7 @@ mod tests {
     #[test]
     fn test_build_version_record() {
         let obj = build_version_record();
-        assert_eq!(obj.get("version").unwrap(), Value::str("0.1.0"));
+        assert_eq!(obj.get("version").unwrap(), Value::str(env!("CARGO_PKG_VERSION")));
         assert_eq!(obj.get("name").unwrap(), Value::str("auto-shell"));
         assert_eq!(
             obj.get("description").unwrap(),
@@ -76,7 +76,8 @@ mod tests {
 
     #[test]
     fn test_version_constants() {
-        assert_eq!(VERSION, "0.1.0");
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(VERSION, "0.5.1");
         assert_eq!(NAME, "auto-shell");
     }
 }

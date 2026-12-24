@@ -256,7 +256,7 @@ fn last_command(_args: &[String]) -> String {
 
 /// Show help message
 fn help_command() -> String {
-    r#"AutoShell v0.1.0
+    concat!("AutoShell v", env!("CARGO_PKG_VERSION"), r#"
 
 File System Commands:
   ls [path]              List directory contents
@@ -332,7 +332,7 @@ AutoLang Integration:
   var x = 1              Define mutable variable
   fn f() int { ... }     Define Auto function
   for i in 0..10 { }     Range loop
-"#
+"#)
     .to_string()
 }
 

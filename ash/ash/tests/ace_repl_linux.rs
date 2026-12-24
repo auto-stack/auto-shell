@@ -365,7 +365,7 @@ fn v01_linux_installed_cli_and_pty_share_one_av_session() {
 
     let mut pty = PtySession::spawn(&bin, &["--script-engine", "av"], &pty_scratch);
     assert!(
-        pty.wait_for("AutoShell v0.1.0", Duration::from_secs(10)),
+        pty.wait_for(concat!("AutoShell v", env!("CARGO_PKG_VERSION")), Duration::from_secs(10)),
         "banner missing:\n{}",
         pty.screen()
     );
@@ -434,7 +434,7 @@ fn v02_linux_pty_cancel_reaps_child_and_readonly_denies() {
     let scratch = Scratch::new("v02-pty");
     let mut pty = PtySession::spawn(&bin, &["--script-engine", "av"], &scratch);
     assert!(
-        pty.wait_for("AutoShell v0.1.0", Duration::from_secs(10)),
+        pty.wait_for(concat!("AutoShell v", env!("CARGO_PKG_VERSION")), Duration::from_secs(10)),
         "banner missing:\n{}",
         pty.screen()
     );
