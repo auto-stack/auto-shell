@@ -2,7 +2,7 @@
 //!
 //! Uses sysinfo crate for cross-platform process listing.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline};
 use auto_val::{Value, Obj};
@@ -20,16 +20,6 @@ impl Command for PsCommand {
         Signature::new("ps", "List running processes")
             .flag_with_short("long", 'l', "Show detailed process information")
             .flag_with_short("all", 'a', "Show all processes (including system)")
-    }
-
-    fn run(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let value = self.build_process_list(args)?;
-        Ok(PipelineData::from_value(value))
     }
 
     fn run_atom(

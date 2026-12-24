@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -44,7 +44,6 @@ impl Command for SortCommand {
         input: AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
         let reverse = args.has_flag("reverse");
         let numeric = args.has_flag("numeric");
         let unique = args.has_flag("unique");
@@ -62,14 +61,12 @@ impl Command for SortCommand {
             // Rule 1 & 4: structured field sort. Input must be a Value::Array.
             // Accept `.field` (Auto-style field access) as equivalent to `field`.
             let field = field.strip_prefix('.').unwrap_or(field);
-            let arr = match &legacy_in {
-                PipelineData::Value(Value::Array(a)) => a.clone(),
+            let arr = match input.into_structured_value() {
+                Some(Value::Array(a)) => a,
                 _ => miette::bail!("sort -w requires a list of records"),
             };
             let sorted = sort_array_by_field(&arr, field, reverse, numeric)?;
-            Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(
-                PipelineData::from_value(Value::Array(sorted)),
-            ))
+            Ok(AtomPipeline::from_value(Value::Array(sorted)))
         } else {
             // Text mode: read file (via sandboxed resolve_path + BufReader) or stdin, then sort lines or columns.
             let text = if let Some(path) = args.first() {
@@ -80,7 +77,7 @@ impl Command for SortCommand {
                     .into_diagnostic()?;
                 lines.join("\n")
             } else {
-                get_text(legacy_in)?
+                get_text(input)?
             };
 
             let out = if let Some(k) = key {
@@ -96,16 +93,24 @@ impl Command for SortCommand {
     }
 }
 
-/// Extract text from PipelineData
-fn get_text(input: PipelineData) -> Result<String> {
+/// Extract text from AtomPipeline
+fn get_text(input: AtomPipeline) -> Result<String> {
     match input {
-        PipelineData::Text(s) => Ok(s),
-        PipelineData::Value(Value::Str(s)) => Ok(s.to_string()),
-        PipelineData::Value(Value::Array(arr)) => {
-            let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+        AtomPipeline::Atom(a) => match a.value {
+            Value::Str(s) => Ok(s.to_string()),
+            Value::Array(arr) => {
+                let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+                Ok(lines.join("\n"))
+            }
+            _ => miette::bail!("sort: input must be text"),
+        },
+        AtomPipeline::Stream(s) => {
+            let lines: Vec<String> = s.items.iter().map(|a| a.value.as_str().to_string()).collect();
             Ok(lines.join("\n"))
         }
-        _ => miette::bail!("sort: input must be text"),
+        other => other
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("sort: input must be text")),
     }
 }
 

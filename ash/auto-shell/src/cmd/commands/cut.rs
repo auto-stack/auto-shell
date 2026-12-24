@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -30,7 +30,6 @@ impl Command for CutCommand {
         input: AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
         let text = if let Some(path) = args.first() {
             let resolved = shell.resolve_path(path, false)?;
             let file = File::open(&resolved).into_diagnostic()?;
@@ -38,7 +37,7 @@ impl Command for CutCommand {
             let lines: Vec<String> = reader.lines().collect::<std::io::Result<_>>().into_diagnostic()?;
             lines.join("\n")
         } else {
-            get_text(legacy_in)?
+            get_text(input)?
         };
 
         // Plan 006 P0-3: -c / -b / -f are mutually exclusive (POSIX).
@@ -80,16 +79,24 @@ impl Command for CutCommand {
     }
 }
 
-/// Extract text from PipelineData
-fn get_text(input: PipelineData) -> Result<String> {
+/// Extract text from AtomPipeline
+fn get_text(input: AtomPipeline) -> Result<String> {
     match input {
-        PipelineData::Text(s) => Ok(s),
-        PipelineData::Value(Value::Str(s)) => Ok(s.to_string()),
-        PipelineData::Value(Value::Array(arr)) => {
-            let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+        AtomPipeline::Atom(a) => match a.value {
+            Value::Str(s) => Ok(s.to_string()),
+            Value::Array(arr) => {
+                let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+                Ok(lines.join("\n"))
+            }
+            _ => miette::bail!("cut: input must be text"),
+        },
+        AtomPipeline::Stream(s) => {
+            let lines: Vec<String> = s.items.iter().map(|a| a.value.as_str().to_string()).collect();
             Ok(lines.join("\n"))
         }
-        _ => miette::bail!("cut: input must be text"),
+        other => other
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("cut: input must be text")),
     }
 }
 

@@ -10,11 +10,11 @@ use std::path::Path;
 use auto_val::Value;
 use miette::{IntoDiagnostic, Result};
 
+use ash_core::pipeline::AtomPipeline;
 use crate::cmd::commands::from_csv::parse_csv;
 use crate::cmd::commands::from_json::parse_json;
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::pipeline_convert::{atom_to_pipeline_data, pipeline_data_to_atom};
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 
 /// The target output format for `show`.
@@ -51,17 +51,17 @@ fn resolve_format(args: &ParsedArgs, ext_hint: Option<&str>) -> Format {
 
 /// Parse already-loaded text according to a target format. Pure function,
 /// extracted for unit testing without touching the filesystem (rules 5/6/7).
-fn parse_text(text: &str, fmt: Format) -> Result<PipelineData> {
+fn parse_text(text: &str, fmt: Format) -> Result<AtomPipeline> {
     match fmt {
-        Format::Json => Ok(PipelineData::from_value(parse_json(text)?)),
-        Format::Csv => Ok(PipelineData::from_value(Value::Array(parse_csv(
+        Format::Json => Ok(AtomPipeline::from_value(parse_json(text)?)),
+        Format::Csv => Ok(AtomPipeline::from_value(Value::Array(parse_csv(
             text, ",", true,
         )?))),
-        Format::Text => Ok(PipelineData::from_text(text.to_string())),
+        Format::Text => Ok(AtomPipeline::text_or_empty(text)),
         Format::Code(ext) => {
             // Syntax-highlight the code with ANSI color escapes.
             let highlighted = super::code_highlight::highlight_code(text, &ext);
-            Ok(PipelineData::from_text(highlighted))
+            Ok(AtomPipeline::text_or_empty(highlighted))
         }
     }
 }
@@ -203,110 +203,21 @@ impl Command for ShowCommand {
             )
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        // Rule 10: only a single file is supported this iteration.
-        if args.positionals.len() > 1 {
-            miette::bail!("show: only one file argument is supported");
-        }
-
-        let (text, ext_hint) = if let Some(path) = args.positionals.first() {
-            // Rule 1 & 8: a file argument takes precedence over pipeline input.
-            // Plan 009: resolve via shell (honors --sandbox).
-            let resolved = shell.resolve_path(path, false)?;
-            if !resolved.exists() {
-                miette::bail!("show: {}: No such file or directory", path);
-            }
-            let content = std::fs::read_to_string(&resolved)
-                .into_diagnostic()
-                .map_err(|e| miette::miette!("show: {}: {}", path, e))?;
-            (content, extension_of(&resolved))
-        } else {
-            // Rule 2 & 3: no file → consume pipeline text, else error.
-            match input {
-                PipelineData::Text(s) => (s, None),
-                PipelineData::Value(Value::Str(s)) => (s.to_string(), None),
-                _ => miette::bail!("show: no input (provide a file or pipe text)"),
-            }
-        };
-
-        let range = match args.get_option("lines") {
-            Some(spec) => Some(parse_line_range(spec)?),
-            None => None,
-        };
-        let numbered = args.has_flag("number");
-        if range.is_some() || numbered {
-            let sliced = slice_lines(&text, range, numbered);
-            return Ok(PipelineData::from_text(sliced));
-        }
-
-        let fmt = resolve_format(args, ext_hint.as_deref());
-        let want_pager = args.has_flag("pager");
-
-        // `--pager` on a code file: enter interactive pager with lazy
-        // syntax highlighting — only the visible lines are highlighted,
-        // so the first screen appears in milliseconds regardless of file
-        // size.  Only when stdout is a terminal.
-        // Plan 037 M2.2: the pager lives in ash-tui and is injected via
-        // `ShellContext::pager_hook`. Without a hook (dep-free/embedded
-        // consumers), `--pager` falls through to streamed highlighting.
-        if want_pager {
-            if let Format::Code(ref ext) = fmt {
-                if std::io::stdout().is_terminal() {
-                    if let Some(pager) = shell.pager_hook() {
-                        let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-                        pager.run_code_pager(lines, ext.clone())?;
-                        return Ok(PipelineData::empty());
-                    }
-                }
-            }
-        }
-
-        // For code files when run() is called directly (non-pipeline-last, or
-        // via legacy bridge): produce plain text (ANSI highlighted for
-        // CLI/TUI). The structured Code spans path is in run_atom() above.
-        // JSON/CSV/Text go through parse_text.
-        match &fmt {
-            Format::Code(ext) => {
-                let highlighted = super::code_highlight::highlight_code(&text, ext);
-                Ok(PipelineData::from_text(highlighted))
-            }
-            _ => parse_text(&text, fmt),
-        }
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: ash_core::pipeline::AtomPipeline,
+        input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<ash_core::pipeline::AtomPipeline> {
-        // When --lines or --number is requested, return exact line-sliced text directly.
-        if args.get_option("lines").is_some() || args.has_flag("number") {
-            let legacy_in = atom_to_pipeline_data(input);
-            let legacy_out = self.run(args, legacy_in, shell)?;
-            return Ok(pipeline_data_to_atom(legacy_out));
-        }
+    ) -> Result<AtomPipeline> {
+        let want_slice = args.get_option("lines").is_some() || args.has_flag("number");
 
         // ── Streaming path for code files in a pipeline ──
-        //
-        // When `show file.rs` is NOT the last command (e.g. `show file.rs |
-        // less`) and the file is a code file, re-spawn ourselves as an
-        // `ash -c "show file.rs"` subprocess.  The child streams highlighted
-        // output through an OS pipe, giving the downstream consumer true
-        // lazy/streaming input.  We only do this for code files — JSON/CSV
-        // produce structured Values that must stay in-process.
-        if !shell.is_pipeline_last() && args.positionals.len() == 1 {
+        if !want_slice && !shell.is_pipeline_last() && args.positionals.len() == 1 {
             let path = &args.positionals[0];
             if let Ok(resolved) = shell.resolve_path(path, false) {
                 if resolved.exists() {
                     if let Some(ext) = extension_of(&resolved) {
                         if super::code_highlight::is_code_file(&ext) {
-                            // Spawn `ash -c "show <path>"` as a subprocess.
                             let cmd_str = format!("show {}", path);
                             if let Ok(ash_exe) = std::env::current_exe() {
                                 let mut child_cmd = std::process::Command::new(&ash_exe);
@@ -320,9 +231,7 @@ impl Command for ShowCommand {
                                 if let Ok(child) = child_cmd.spawn() {
                                     let stream =
                                         ash_core::pipeline::ExternalStream::new(child);
-                                    return Ok(ash_core::pipeline::AtomPipeline::ExternalStream(
-                                        stream,
-                                    ));
+                                    return Ok(AtomPipeline::ExternalStream(stream));
                                 }
                             }
                         }
@@ -331,33 +240,68 @@ impl Command for ShowCommand {
             }
         }
 
-        // Normal path: for code files (when pipeline-last), produce structured
-        // Code spans (Plan 042 M6 B1). For JSON/CSV/Text, bridge to run().
-        if shell.is_pipeline_last() && args.positionals.len() == 1 {
-            let path = &args.positionals[0];
-            if let Ok(resolved) = shell.resolve_path(path, false) {
-                if let Some(ext) = extension_of(&resolved) {
-                    if let Format::Code(ref lang) = resolve_format(args, Some(&ext)) {
-                        let text = std::fs::read_to_string(&resolved).into_diagnostic()?;
-                        let spans = super::code_highlight::highlight_code_spans(&text, lang);
-                        return Ok(ash_core::pipeline::AtomPipeline::Code {
-                            spans,
-                            language: lang.clone(),
-                        });
+        // Rule 10: only a single file is supported this iteration.
+        if args.positionals.len() > 1 {
+            miette::bail!("show: only one file argument is supported");
+        }
+
+        let (text, ext_hint) = if let Some(path) = args.positionals.first() {
+            let resolved = shell.resolve_path(path, false)?;
+            if !resolved.exists() {
+                miette::bail!("show: {}: No such file or directory", path);
+            }
+            let content = std::fs::read_to_string(&resolved)
+                .into_diagnostic()
+                .map_err(|e| miette::miette!("show: {}: {}", path, e))?;
+            (content, extension_of(&resolved))
+        } else {
+            match input.try_into_text() {
+                Some(s) => (s, None),
+                None => miette::bail!("show: no input (provide a file or pipe text)"),
+            }
+        };
+
+        let range = match args.get_option("lines") {
+            Some(spec) => Some(parse_line_range(spec)?),
+            None => None,
+        };
+        let numbered = args.has_flag("number");
+        if range.is_some() || numbered {
+            let sliced = slice_lines(&text, range, numbered);
+            return Ok(AtomPipeline::text_or_empty(sliced));
+        }
+
+        let fmt = resolve_format(args, ext_hint.as_deref());
+        let want_pager = args.has_flag("pager");
+
+        if want_pager {
+            if let Format::Code(ref ext) = fmt {
+                if std::io::stdout().is_terminal() {
+                    if let Some(pager) = shell.pager_hook() {
+                        let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+                        pager.run_code_pager(lines, ext.clone())?;
+                        return Ok(AtomPipeline::Empty);
                     }
                 }
             }
         }
 
-        // Non-code or non-last: bridge to run().
-        let legacy_in = atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(pipeline_data_to_atom(legacy_out))
+        if let Format::Code(ref lang) = fmt {
+            if shell.is_pipeline_last() && args.positionals.len() == 1 {
+                let spans = super::code_highlight::highlight_code_spans(&text, lang);
+                return Ok(AtomPipeline::Code {
+                    spans,
+                    language: lang.clone(),
+                });
+            }
+        }
+
+        parse_text(&text, fmt)
     }
 
     // Note: `show` does NOT set is_streamable_producer() = true because it
     // produces structured Values for JSON/CSV files (which need in-process
-    // AtomPipeline passing).  Code-file streaming is handled inside run().
+    // AtomPipeline passing).  Code-file streaming is handled inside run_atom().
 }
 
 #[cfg(test)]
@@ -429,8 +373,8 @@ mod tests {
     fn parse_text_csv_produces_array_of_obj() {
         let csv = "name,age\nalice,30\nbob,25\n";
         let out = parse_text(csv, Format::Csv).unwrap();
-        match out {
-            PipelineData::Value(Value::Array(arr)) => {
+        match out.into_structured_value() {
+            Some(Value::Array(arr)) => {
                 assert_eq!(arr.len(), 2, "two data rows");
                 let row0 = arr.get(0).unwrap();
                 match row0 {
@@ -451,22 +395,22 @@ mod tests {
     fn parse_text_json_array_produces_value() {
         let json = r#"[{"x":1},{"x":2}]"#;
         let out = parse_text(json, Format::Json).unwrap();
-        assert!(matches!(out, PipelineData::Value(Value::Array(_))));
+        assert!(matches!(out.into_structured_value(), Some(Value::Array(_))));
     }
 
     #[test]
     fn parse_text_json_object_produces_value() {
         let json = r#"{"a":1,"b":"two"}"#;
         let out = parse_text(json, Format::Json).unwrap();
-        assert!(matches!(out, PipelineData::Value(Value::Obj(_))));
+        assert!(matches!(out.into_structured_value(), Some(Value::Obj(_))));
     }
 
     #[test]
     fn parse_text_text_passes_through() {
         let out = parse_text("plain contents\n", Format::Text).unwrap();
         match out {
-            PipelineData::Text(s) => assert_eq!(s, "plain contents\n"),
-            other => panic!("expected Text, got {:?}", other),
+            AtomPipeline::Text(s) => assert_eq!(s, "plain contents\n"),
+            other => panic!("expected Text, got {:?}", other.atom_type()),
         }
     }
 
@@ -479,8 +423,8 @@ mod tests {
     #[test]
     fn parse_text_empty_csv_yields_empty_table() {
         let out = parse_text("", Format::Csv).unwrap();
-        match out {
-            PipelineData::Value(Value::Array(arr)) => assert_eq!(arr.len(), 0),
+        match out.into_structured_value() {
+            Some(Value::Array(arr)) => assert_eq!(arr.len(), 0),
             other => panic!("expected empty Array, got {:?}", other),
         }
     }

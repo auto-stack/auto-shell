@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -17,33 +17,21 @@ impl Command for StrJoinCommand {
             .optional("separator", "Separator between elements (default: \"\")")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let sep = args.first().unwrap_or("");
-        let arr = match &input {
-            PipelineData::Value(Value::Array(arr)) => arr.clone(),
+        let arr = match input.into_structured_value() {
+            Some(Value::Array(arr)) => arr,
             _ => miette::bail!("str-join: input must be an array"),
         };
 
         let parts: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
         let result = parts.join(sep);
-        Ok(PipelineData::from_text(result))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&text), AtomType::Text)))
+        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&result), AtomType::Text)))
     }
 }
 

@@ -13,7 +13,7 @@ use crate::data::convert::file_entry_to_value;
 
 /// Infer an AtomType by inspecting the structure of a Value.
 ///
-/// This is used by the bridge layer when converting legacy `PipelineData`
+/// Used when constructing a typed `AtomPipeline` from an untyped `Value`
 /// to `AtomPipeline` without explicit type information.
 ///
 /// ## Inference rules

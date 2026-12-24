@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -27,7 +27,6 @@ impl Command for PasteCommand {
         input: AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
         let has_delim = args.has_flag("delimiters");
         let mut delimiter = "\t".to_string();
         let mut file_paths = Vec::new();
@@ -53,7 +52,7 @@ impl Command for PasteCommand {
         let serial = args.has_flag("serial");
 
         let result = if file_paths.is_empty() {
-            let text = get_text(legacy_in)?;
+            let text = get_text(input)?;
             paste_single(&text, &delimiter, serial)
         } else if serial {
             let mut out = Vec::with_capacity(file_paths.len());
@@ -100,16 +99,24 @@ impl Command for PasteCommand {
     }
 }
 
-/// Extract text from PipelineData
-fn get_text(input: PipelineData) -> Result<String> {
+/// Extract text from AtomPipeline
+fn get_text(input: AtomPipeline) -> Result<String> {
     match input {
-        PipelineData::Text(s) => Ok(s),
-        PipelineData::Value(Value::Str(s)) => Ok(s.to_string()),
-        PipelineData::Value(Value::Array(arr)) => {
-            let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+        AtomPipeline::Atom(a) => match a.value {
+            Value::Str(s) => Ok(s.to_string()),
+            Value::Array(arr) => {
+                let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+                Ok(lines.join("\n"))
+            }
+            _ => miette::bail!("paste: input must be text"),
+        },
+        AtomPipeline::Stream(s) => {
+            let lines: Vec<String> = s.items.iter().map(|a| a.value.as_str().to_string()).collect();
             Ok(lines.join("\n"))
         }
-        _ => miette::bail!("paste: input must be text"),
+        other => other
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("paste: input must be text")),
     }
 }
 

@@ -3,11 +3,10 @@
 //! Reads files (or stdin via pipeline) and outputs their contents,
 //! with optional line numbering and blank-line squeezing.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline};
-use auto_val::Value;
 use miette::{IntoDiagnostic, Result};
 
 use std::fs::File;
@@ -28,12 +27,12 @@ impl Command for CatCommand {
             .flag_with_short("squeeze-blank", 's', "Suppress repeated blank lines")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let number = args.has_flag("number");
         let number_nonblank = args.has_flag("number-nonblank");
         let squeeze = args.has_flag("squeeze-blank");
@@ -72,35 +71,7 @@ impl Command for CatCommand {
                     line.clear();
                 }
             }
-            return Ok(PipelineData::from_text(out));
-        }
-
-        let content = match input {
-            PipelineData::Text(s) => s,
-            PipelineData::Value(Value::Str(s)) => s.to_string(),
-            PipelineData::Value(Value::String(s)) => s.to_string(),
-            PipelineData::Value(_) => {
-                miette::bail!("cat: no files given and pipeline input is not text");
-            }
-        };
-
-        let result = apply_cat_options(&content, number, number_nonblank, squeeze);
-        Ok(PipelineData::from_text(result))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let number = args.has_flag("number");
-        let number_nonblank = args.has_flag("number-nonblank");
-        let squeeze = args.has_flag("squeeze-blank");
-
-        if !args.positionals.is_empty() {
-            let pd = self.run(args, PipelineData::empty(), shell)?;
-            return Ok(AtomPipeline::from_atom(Atom::text(pd.into_text())));
+            return Ok(AtomPipeline::from_atom(Atom::text(out)));
         }
 
         match input {

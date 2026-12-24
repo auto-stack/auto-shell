@@ -4,7 +4,7 @@
 //! - Commands produce correctly typed Atoms
 //! - Pipeline data flows through AtomPipeline correctly
 //! - Bridge conversion is lossless
-//! - Default run_atom() delegation works for all commands
+//! - Native `AtomPipeline` helper conversions work cleanly
 
 use auto_shell::Shell;
 use auto_shell::pipeline::{AtomPipeline, AtomType};
@@ -150,30 +150,18 @@ fn test_atom_type_tags() {
 }
 
 #[test]
-fn test_bridge_conversion_value() {
-    use auto_shell::cmd::pipeline_convert::{pipeline_data_to_atom, atom_to_pipeline_data};
-    use auto_shell::cmd::PipelineData;
-
-    let pd = PipelineData::from_value(auto_val::Value::Int(42));
-    let atom = pipeline_data_to_atom(pd);
-    assert!(atom.is_atom());
-
-    let back = atom_to_pipeline_data(atom);
-    assert!(back.is_value());
+fn test_atom_pipeline_from_value_and_structured() {
+    let p = AtomPipeline::from_value(auto_val::Value::Int(42));
+    assert!(p.is_atom());
+    assert!(matches!(p.into_structured_value(), Some(auto_val::Value::Int(42))));
 }
 
 #[test]
-fn test_bridge_conversion_text() {
-    use auto_shell::cmd::pipeline_convert::{pipeline_data_to_atom, atom_to_pipeline_data};
-    use auto_shell::cmd::PipelineData;
-
-    let pd = PipelineData::from_text("hello".to_string());
-    let atom = pipeline_data_to_atom(pd);
-    assert!(atom.is_text());
-
-    let back = atom_to_pipeline_data(atom);
-    assert!(back.is_text());
-    assert_eq!(back.into_text(), "hello");
+fn test_atom_pipeline_text_helpers() {
+    assert!(AtomPipeline::text_or_empty("").is_empty());
+    let p = AtomPipeline::text_or_empty("hello");
+    assert!(p.is_text());
+    assert_eq!(p.try_into_text(), Some("hello".to_string()));
 }
 
 // ── Type inference ───────────────────────────────────────────

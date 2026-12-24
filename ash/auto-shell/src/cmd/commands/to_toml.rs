@@ -3,7 +3,7 @@
 //! Implements a simple TOML serializer: key = value for scalars,
 //! [section] for nested objects, [[array]] for arrays of tables.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -20,21 +20,6 @@ impl Command for ToTomlCommand {
 
     fn signature(&self) -> Signature {
         Signature::new("to_toml", "Convert structured Value to TOML string")
-    }
-
-    fn run(
-        &self,
-        _args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let value = match input {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(_s) => miette::bail!("to_toml: cannot convert text to TOML; expected structured data"),
-        };
-
-        let toml = value_to_toml(&value, &[], 0);
-        Ok(PipelineData::from_text(toml))
     }
 
     fn run_atom(

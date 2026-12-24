@@ -1,6 +1,6 @@
 //! from_csv command - Parse CSV text into a table (Array of Obj)
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -21,17 +21,15 @@ impl Command for FromCsvCommand {
             .flag("no-header", "No header row, fields named col0, col1, ...")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let text = match input {
-            PipelineData::Text(s) => s,
-            PipelineData::Value(Value::Str(s)) => s.to_string(),
-            _ => miette::bail!("from_csv: input must be text"),
-        };
+    ) -> Result<AtomPipeline> {
+        let text = input
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("from_csv: input must be text"))?;
 
         let delimiter = if args.has_flag("delimiter") {
             args.positionals
@@ -45,18 +43,7 @@ impl Command for FromCsvCommand {
 
         let has_header = !args.has_flag("no-header");
         let table = parse_csv(&text, &delimiter, has_header)?;
-        Ok(PipelineData::from_value(Value::Array(table)))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy_out))
+        Ok(AtomPipeline::from_value(Value::Array(table)))
     }
 }
 

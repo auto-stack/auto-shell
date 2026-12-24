@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -35,7 +35,6 @@ impl Command for SplitCommand {
             }
             Some("row") => run_split_row(&args.positionals[1..], input),
             _ => {
-                let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
                 let file_arg = args.positionals.iter().find(|p| {
                     !((args.has_flag("lines") || args.has_flag("number"))
                         && p.parse::<usize>().is_ok())
@@ -49,7 +48,7 @@ impl Command for SplitCommand {
                             .into_diagnostic()?;
                     lines.join("\n")
                 } else {
-                    get_text(legacy_in)?
+                    get_text(input)?
                 };
 
                 let lines_per_chunk = if args.has_flag("number") {
@@ -169,16 +168,24 @@ fn run_split_column(
     ))
 }
 
-/// Extract text from PipelineData
-fn get_text(input: PipelineData) -> Result<String> {
+/// Extract text from AtomPipeline
+fn get_text(input: AtomPipeline) -> Result<String> {
     match input {
-        PipelineData::Text(s) => Ok(s),
-        PipelineData::Value(Value::Str(s)) => Ok(s.to_string()),
-        PipelineData::Value(Value::Array(arr)) => {
-            let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+        AtomPipeline::Atom(a) => match a.value {
+            Value::Str(s) => Ok(s.to_string()),
+            Value::Array(arr) => {
+                let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+                Ok(lines.join("\n"))
+            }
+            _ => miette::bail!("split: input must be text"),
+        },
+        AtomPipeline::Stream(s) => {
+            let lines: Vec<String> = s.items.iter().map(|a| a.value.as_str().to_string()).collect();
             Ok(lines.join("\n"))
         }
-        _ => miette::bail!("split: input must be text"),
+        other => other
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("split: input must be text")),
     }
 }
 

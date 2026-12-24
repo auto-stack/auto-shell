@@ -15,8 +15,9 @@ use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use miette::{IntoDiagnostic, Result};
 
+use ash_core::pipeline::AtomPipeline;
 use auto_shell::cmd::parser::ParsedArgs;
-use auto_shell::cmd::{Command, PipelineData, Signature};
+use auto_shell::cmd::{Command, Signature};
 use auto_shell::cmd::ShellContext;
 
 // ── RAII terminal guards ────────────────────────────────────────────
@@ -988,7 +989,7 @@ fn truncate_to_width(s: &str, max_width: usize) -> &str {
 /// Read text content: file path takes precedence, then pipeline input.
 fn read_input(
     args: &ParsedArgs,
-    input: PipelineData,
+    input: AtomPipeline,
     shell: &mut dyn ShellContext,
 ) -> Result<Vec<String>> {
     let text = if let Some(path) = args.positionals.first() {
@@ -1000,11 +1001,9 @@ fn read_input(
             .into_diagnostic()
             .map_err(|e| miette::miette!("less: {}: {}", path, e))?
     } else {
-        match input {
-            PipelineData::Text(s) => s,
-            PipelineData::Value(auto_val::Value::Str(s)) => s.to_string(),
-            _ => miette::bail!("less: no input (provide a file or pipe text)"),
-        }
+        input
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("less: no input (provide a file or pipe text)"))?
     };
 
     Ok(text.lines().map(|l| l.to_string()).collect())
@@ -1039,21 +1038,12 @@ impl Command for LessCommand {
         )
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        run_less(args, input, shell)
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: ash_core::pipeline::AtomPipeline,
+        input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<ash_core::pipeline::AtomPipeline> {
+    ) -> Result<AtomPipeline> {
         run_less_atom(args, input, shell)
     }
 }
@@ -1087,21 +1077,12 @@ impl Command for MoreCommand {
         )
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        run_less(args, input, shell)
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: ash_core::pipeline::AtomPipeline,
+        input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<ash_core::pipeline::AtomPipeline> {
+    ) -> Result<AtomPipeline> {
         run_less_atom(args, input, shell)
     }
 }
@@ -1113,15 +1094,15 @@ impl Command for MoreCommand {
 /// a background thread reads the pipe while the pager displays what's arrived.
 fn run_less_atom(
     args: &ParsedArgs,
-    input: ash_core::pipeline::AtomPipeline,
+    input: AtomPipeline,
     shell: &mut dyn ShellContext,
-) -> Result<ash_core::pipeline::AtomPipeline> {
+) -> Result<AtomPipeline> {
     // File argument → read file directly (no streaming needed).
     let has_file = args.positionals.first().is_some();
 
     // ExternalStream input without a file arg → streaming pager.
     if !has_file {
-        if let ash_core::pipeline::AtomPipeline::ExternalStream(es) = input {
+        if let AtomPipeline::ExternalStream(es) = input {
             // Only pager when stdout is a terminal and we're pipeline-final.
             if std::io::stdout().is_terminal() && shell.is_pipeline_last() {
                 let lines = Arc::new(Mutex::new(Vec::new()));
@@ -1149,27 +1130,24 @@ fn run_less_atom(
                 let _alt = AltScreenGuard::enter()?;
                 let mut pager = StreamingPager::new(lines, done)?;
                 pager.run()?;
-                return Ok(ash_core::pipeline::AtomPipeline::Empty);
+                return Ok(AtomPipeline::Empty);
             }
 
             // Non-TTY: materialize the stream to text and dump (like cat).
             let text = es.read_all().unwrap_or_default();
-            return Ok(ash_core::pipeline::AtomPipeline::Text(text));
+            return Ok(AtomPipeline::Text(text));
         }
     }
 
-    // Non-streaming path: bridge to legacy run().
-    let legacy_in = auto_shell::cmd::pipeline_convert::atom_to_pipeline_data(input);
-    let legacy_out = run_less(args, legacy_in, shell)?;
-    Ok(auto_shell::cmd::pipeline_convert::pipeline_data_to_atom(legacy_out))
+    run_less(args, input, shell)
 }
 
 /// Shared implementation for both `less` and `more`.
 fn run_less(
     args: &ParsedArgs,
-    input: PipelineData,
+    input: AtomPipeline,
     shell: &mut dyn ShellContext,
-) -> Result<PipelineData> {
+) -> Result<AtomPipeline> {
     if args.positionals.len() > 1 {
         miette::bail!("less: only one file argument is supported");
     }
@@ -1182,7 +1160,7 @@ fn run_less(
     if !std::io::stdout().is_terminal() || !shell.is_pipeline_last() {
         // Non-TTY: just dump the content (like cat).
         let text = lines.join("\n");
-        return Ok(PipelineData::from_text(text));
+        return Ok(AtomPipeline::text_or_empty(text));
     }
 
     // Take over the terminal.
@@ -1193,5 +1171,5 @@ fn run_less(
     pager.run()?;
 
     // Guards drop here, restoring terminal.
-    Ok(PipelineData::empty())
+    Ok(AtomPipeline::Empty)
 }

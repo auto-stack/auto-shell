@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -18,13 +18,15 @@ impl Command for StrTrimCommand {
             .flag_with_short("right", 'r', "Trim only trailing whitespace")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let text = extract_text(&input)?;
+    ) -> Result<AtomPipeline> {
+        let text = input
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("str-trim: input must be text"))?;
         let trim_left = args.has_flag("left");
         let trim_right = args.has_flag("right");
 
@@ -36,27 +38,7 @@ impl Command for StrTrimCommand {
             text.trim()
         };
 
-        Ok(PipelineData::from_text(result.to_string()))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&text), AtomType::Text)))
-    }
-}
-
-fn extract_text(input: &PipelineData) -> Result<String> {
-    match input {
-        PipelineData::Text(s) => Ok(s.clone()),
-        PipelineData::Value(Value::Str(s)) => Ok(s.to_string()),
-        _ => miette::bail!("str-trim: input must be text"),
+        Ok(AtomPipeline::from_atom(Atom::new(Value::str(result), AtomType::Text)))
     }
 }
 

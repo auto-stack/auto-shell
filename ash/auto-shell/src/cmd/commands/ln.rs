@@ -2,7 +2,7 @@
 //!
 //! Creates hard or symbolic links. Supports force overwrite of existing links.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -23,12 +23,12 @@ impl Command for LnCommand {
             .flag_with_short("force", 'f', "Force overwrite existing link")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         if args.positionals.len() < 2 {
             miette::bail!("ln: missing target or link argument");
         }
@@ -90,17 +90,7 @@ impl Command for LnCommand {
             }
         }
 
-        Ok(PipelineData::empty())
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        _input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy = self.run(args, PipelineData::empty(), shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy))
+        Ok(AtomPipeline::Empty)
     }
 }
 

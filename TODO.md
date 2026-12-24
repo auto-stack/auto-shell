@@ -18,7 +18,7 @@
 
 ### P2(内核偿债,一个月)
 
-- [x] **Command 主契约倒置为 AtomPipeline**:`Command::run_atom` 已成为主方法,`run` 退化为默认兼容桥接(PLAN-096);彻底拆除 `pipeline_convert.rs` 待 47 个 legacy 命令逐个迁移后收口。
+- [x] **Command 主契约倒置为 AtomPipeline**:`Command::run_atom` 已成为唯一执行方法，旧 `Command::run`、`PipelineData` 与 `pipeline_convert.rs` 已全部删除（PLAN-096/108）。
 - [ ] 错误类型分域:thiserror 枚举替代 miette 即时字符串(现全仓仅 1 处 derive),denial 可编程识别;清理 157 处 `let _ =`/`.ok()` 吞错聚集。
 - [ ] 解析器诊断化:未闭合引号报错而非静默吞到 EOF;lexer 与 external.rs parse_command 两套 tokenizer 合一。
 - [x] **lazy operator 全覆盖与文件命令流式/沙箱加固**:16 算子纯懒下推(PLAN-091)+ `cat`/`head`/`tail`/`wc`/`grep`/`cut`/`diff`/`fmt`/`paste`/`sort`/`split` 全部流式读取并经 `resolve_path` 沙箱校验(PLAN-091/096)。

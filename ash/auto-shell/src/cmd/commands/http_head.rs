@@ -3,7 +3,7 @@
 //! Performs an HTTP HEAD request using `curl -I` as a fallback.
 //! Returns headers as a Record (structured object).
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -21,17 +21,6 @@ impl Command for HttpHeadCommand {
         Signature::new("http head", "Perform an HTTP HEAD request and return headers")
             .required("url", "URL to request headers for")
             .flag("header", "Custom header")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let url = args.first().ok_or_else(|| miette::miette!("http head: missing URL"))?;
-        let obj = curl_head(url, args)?;
-        Ok(PipelineData::from_value(Value::Obj(Box::new(obj))))
     }
 
     fn run_atom(

@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -20,12 +20,12 @@ impl Command for MathRoundCommand {
             .flag("abs", "Absolute value")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let precision: i32 = args
             .first()
             .and_then(|s| s.parse().ok())
@@ -34,17 +34,17 @@ impl Command for MathRoundCommand {
         let do_ceil = args.has_flag("ceil");
         let do_abs = args.has_flag("abs");
 
-        let result = match &input {
-            PipelineData::Value(Value::Int(i)) => {
-                let mut f = *i as f64;
+        let result = match input.into_structured_value() {
+            Some(Value::Int(i)) => {
+                let mut f = i as f64;
                 if do_abs {
                     f = f.abs();
                 }
                 // Int with no fractional op stays as int
                 Value::Int(f as i32)
             }
-            PipelineData::Value(Value::Float(f)) => {
-                let mut v = *f;
+            Some(Value::Float(f)) => {
+                let mut v = f;
                 if do_abs {
                     v = v.abs();
                 }
@@ -57,7 +57,7 @@ impl Command for MathRoundCommand {
                 };
                 f64_to_value(rounded)
             }
-            PipelineData::Value(Value::Array(arr)) => {
+            Some(Value::Array(arr)) => {
                 let results: Vec<Value> = arr
                     .iter()
                     .map(|v| {
@@ -80,22 +80,7 @@ impl Command for MathRoundCommand {
             _ => miette::bail!("math-round: input must be a number or array of numbers"),
         };
 
-        Ok(PipelineData::from_value(result))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let val = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::new(val, AtomType::Nothing)))
+        Ok(AtomPipeline::from_atom(Atom::new(result, AtomType::Nothing)))
     }
 }
 

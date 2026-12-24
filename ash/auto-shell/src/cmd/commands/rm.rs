@@ -2,7 +2,7 @@
 //!
 //! Provides cross-platform file and directory removal.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
 use auto_val::Value;
@@ -27,12 +27,12 @@ impl Command for RmCommand {
             .flag_with_short("verbose", 'v', "Show what files are being removed")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         if args.positionals.is_empty() {
             miette::bail!("rm: missing operand");
         }
@@ -91,17 +91,7 @@ impl Command for RmCommand {
             result_obj.set("success", Value::Bool(true));
         }
 
-        Ok(PipelineData::from_value(Value::Obj(Box::new(result_obj))))
-    }
-
-    fn run_atom(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        _input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy = self.run(args, PipelineData::empty(), shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy))
+        Ok(AtomPipeline::from_value(Value::Obj(Box::new(result_obj))))
     }
 }
 

@@ -3,7 +3,7 @@
 //! Creates empty files if they don't exist, or updates their modification
 //! timestamp if they do.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -27,12 +27,12 @@ impl Command for TouchCommand {
             .option_with_short("reference", 'r', "Use the times of REFERENCE file instead of now")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         if args.positionals.is_empty() {
             miette::bail!("touch: missing file operand");
         }
@@ -83,17 +83,7 @@ impl Command for TouchCommand {
         }
 
         let _ = (created, updated);
-        Ok(PipelineData::empty())
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        _input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy = self.run(args, PipelineData::empty(), shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy))
+        Ok(AtomPipeline::Empty)
     }
 }
 

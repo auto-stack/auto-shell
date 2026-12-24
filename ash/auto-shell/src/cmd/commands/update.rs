@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::closure::{parse_closure, Closure};
@@ -17,45 +17,6 @@ impl Command for UpdateCommand {
         Signature::new("update", "Update a field in each record")
             .required("field", "Field name to update")
             .required("value", "New value for the field")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let field = args.first().unwrap_or("");
-        let raw_value = args.second().unwrap_or("");
-
-        if field.is_empty() {
-            miette::bail!("update: field name is required");
-        }
-
-        let new_value = parse_value(raw_value);
-        let closure = parse_closure(raw_value);
-
-        match &input {
-            PipelineData::Value(Value::Array(arr)) => {
-                let result = if let Some(ref cl) = closure {
-                    update_array_closure(arr, field, cl)?
-                } else {
-                    update_array(arr, field, &new_value)
-                };
-                Ok(PipelineData::from_value(Value::Array(result)))
-            }
-            PipelineData::Value(Value::Obj(obj)) => {
-                let mut updated = obj.clone();
-                let val = if let Some(ref cl) = closure {
-                    cl.eval_one(&Value::Obj(obj.clone()))?
-                } else {
-                    new_value
-                };
-                updated.set(field, val);
-                Ok(PipelineData::from_value(Value::Obj(updated)))
-            }
-            _ => miette::bail!("update: input must be an object or array of objects"),
-        }
     }
 
     fn run_atom(

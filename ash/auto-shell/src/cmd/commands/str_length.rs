@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -16,38 +16,17 @@ impl Command for StrLengthCommand {
         Signature::new("str-length", "Get string length (Unicode-aware)")
     }
 
-    fn run(
-        &self,
-        _args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let text = extract_text(&input)?;
-        let len = text.chars().count() as i32;
-        Ok(PipelineData::from_value(Value::Int(len)))
-    }
-
     fn run_atom(
         &self,
-        args: &ParsedArgs,
+        _args: &ParsedArgs,
         input: AtomPipeline,
-        shell: &mut dyn ShellContext,
+        _shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let val = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::new(val, AtomType::Nothing)))
-    }
-}
-
-fn extract_text(input: &PipelineData) -> Result<String> {
-    match input {
-        PipelineData::Text(s) => Ok(s.clone()),
-        PipelineData::Value(Value::Str(s)) => Ok(s.to_string()),
-        _ => miette::bail!("str-length: input must be text"),
+        let text = input
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("str-length: input must be text"))?;
+        let len = text.chars().count() as i32;
+        Ok(AtomPipeline::from_atom(Atom::new(Value::Int(len), AtomType::Nothing)))
     }
 }
 

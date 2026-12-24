@@ -2,7 +2,7 @@
 //!
 //! Provides disk, cpu, and memory information using sysinfo crate.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Value, Obj};
@@ -19,16 +19,6 @@ impl Command for SysCommand {
     fn signature(&self) -> Signature {
         Signature::new("sys", "Get system information")
             .optional("subcommand", "Subcommand: disks, cpu, mem")
-    }
-
-    fn run(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let (value, _atom_type) = self.build_sys_info(args)?;
-        Ok(PipelineData::from_value(value))
     }
 
     fn run_atom(

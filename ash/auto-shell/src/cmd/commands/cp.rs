@@ -2,7 +2,7 @@
 //!
 //! Provides cross-platform file copying with progress reporting.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
 use auto_val::Value;
@@ -29,12 +29,12 @@ impl Command for CpCommand {
             .flag_with_short("verbose", 'v', "Show what files are being copied")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         if args.positionals.len() < 2 {
             miette::bail!("cp: missing source or destination argument");
         }
@@ -73,17 +73,7 @@ impl Command for CpCommand {
         result.set("files_copied", Value::I64(copied as i64));
         result.set("success", Value::Bool(true));
 
-        Ok(PipelineData::from_value(Value::Obj(Box::new(result))))
-    }
-
-    fn run_atom(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        _input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy = self.run(args, PipelineData::empty(), shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy))
+        Ok(AtomPipeline::from_value(Value::Obj(Box::new(result))))
     }
 }
 

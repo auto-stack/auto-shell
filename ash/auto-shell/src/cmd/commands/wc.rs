@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Value, Obj, Array};
@@ -20,239 +20,20 @@ impl Command for WcCommand {
             .flag_with_short("chars", 'm', "Count characters (Unicode-aware)")
     }
 
-    fn run(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        // Extract flags
-        let count_lines = args.has_flag("lines");
-        let count_words = args.has_flag("words");
-        let count_bytes = args.has_flag("bytes");
-        let count_chars = args.has_flag("chars");
-
-        // If no flags specified, count all
-        let count_all = !count_lines && !count_words && !count_bytes && !count_chars;
-
-        // If file arguments are provided, read and count them (POSIX wc behavior).
-        // This takes precedence over pipeline input.
-        if !args.positionals.is_empty() {
-            return wc_files(args, shell, count_lines, count_words, count_bytes, count_chars, count_all);
-        }
-
-        match input {
-            PipelineData::Value(Value::Array(arr)) => {
-                // For counting lines (-l), or counting all with non-text array, count array elements
-                if count_lines && !count_words && !count_bytes && !count_chars {
-                    // Special case: just counting elements (like "ls | wc -l")
-                    let mut obj = Obj::new();
-                    obj.set("lines", Value::Int(arr.len() as i32));
-                    Ok(PipelineData::from_value(Value::Obj(Box::new(obj))))
-                } else if count_all {
-                    // When counting all and array contains objects (like ls output),
-                    // just count the array elements
-                    let mut obj = Obj::new();
-                    obj.set("lines", Value::Int(arr.len() as i32));
-                    Ok(PipelineData::from_value(Value::Obj(Box::new(obj))))
-                } else {
-                    // Count text content in each element
-                    let mut results = Vec::new();
-
-                    for (index, item) in arr.iter().enumerate() {
-                        if let Some(text) = extract_text(item) {
-                            let mut obj = Obj::new();
-
-                            if count_lines || count_all {
-                                let lines = count_lines_in_text(&text);
-                                obj.set("lines", Value::Int(lines as i32));
-                            }
-
-                            if count_words || count_all {
-                                let words = count_words_in_text(&text);
-                                obj.set("words", Value::Int(words as i32));
-                            }
-
-                            if count_bytes || count_all {
-                                let bytes = text.len();
-                                obj.set("bytes", Value::Int(bytes as i32));
-                            }
-
-                            if count_chars || count_all {
-                                let chars = text.chars().count();
-                                obj.set("chars", Value::Int(chars as i32));
-                            }
-
-                            // Add index or filename if available
-                            if let Value::Str(filename) = item {
-                                obj.set("file", Value::str(filename.as_ref()));
-                            } else {
-                                obj.set("index", Value::Int(index as i32));
-                            }
-
-                            results.push(Value::Obj(Box::new(obj)));
-                        }
-                    }
-
-                    // Add total if counting multiple items
-                    if results.len() > 1 {
-                        let mut total = Obj::new();
-                        let mut total_lines = 0;
-                        let mut total_words = 0;
-                        let mut total_bytes = 0;
-                        let mut total_chars = 0;
-
-                        for result in &results {
-                            if let Value::Obj(obj) = result {
-                                if let Some(Value::Int(n)) = obj.get("lines") {
-                                    total_lines += n;
-                                }
-                                if let Some(Value::Int(n)) = obj.get("words") {
-                                    total_words += n;
-                                }
-                                if let Some(Value::Int(n)) = obj.get("bytes") {
-                                    total_bytes += n;
-                                }
-                                if let Some(Value::Int(n)) = obj.get("chars") {
-                                    total_chars += n;
-                                }
-                            }
-                        }
-
-                        if count_lines || count_all {
-                            total.set("lines", Value::Int(total_lines));
-                        }
-                        if count_words || count_all {
-                            total.set("words", Value::Int(total_words));
-                        }
-                        if count_bytes || count_all {
-                            total.set("bytes", Value::Int(total_bytes));
-                        }
-                        if count_chars || count_all {
-                            total.set("chars", Value::Int(total_chars));
-                        }
-                        total.set("file", Value::str("total"));
-
-                        results.push(Value::Obj(Box::new(total)));
-                    }
-
-                    if results.is_empty() {
-                        // If no text elements found, just return element count
-                        let mut obj = Obj::new();
-                        obj.set("lines", Value::Int(arr.len() as i32));
-                        Ok(PipelineData::from_value(Value::Obj(Box::new(obj))))
-                    } else {
-                        Ok(PipelineData::from_value(Value::Array(Array::from(results))))
-                    }
-                }
-            }
-            PipelineData::Value(Value::Str(text)) => {
-                // Count single string
-                let mut obj = Obj::new();
-
-                if count_lines || count_all {
-                    let lines = count_lines_in_text(text.as_ref());
-                    obj.set("lines", Value::Int(lines as i32));
-                }
-
-                if count_words || count_all {
-                    let words = count_words_in_text(text.as_ref());
-                    obj.set("words", Value::Int(words as i32));
-                }
-
-                if count_bytes || count_all {
-                    let bytes = text.len();
-                    obj.set("bytes", Value::Int(bytes as i32));
-                }
-
-                if count_chars || count_all {
-                    let chars = text.as_ref().chars().count();
-                    obj.set("chars", Value::Int(chars as i32));
-                }
-
-                Ok(PipelineData::from_value(Value::Obj(Box::new(obj))))
-            }
-            PipelineData::Value(Value::Obj(obj)) => {
-                // If it's an object with a "content" field, count that
-                if let Some(Value::Str(content)) = obj.get("content") {
-                    let mut result = Obj::new();
-
-                    if count_lines || count_all {
-                        let lines = count_lines_in_text(content.as_ref());
-                        result.set("lines", Value::Int(lines as i32));
-                    }
-
-                    if count_words || count_all {
-                        let words = count_words_in_text(content.as_ref());
-                        result.set("words", Value::Int(words as i32));
-                    }
-
-                    if count_bytes || count_all {
-                        let bytes = content.len();
-                        result.set("bytes", Value::Int(bytes as i32));
-                    }
-
-                    if count_chars || count_all {
-                        let chars = content.as_ref().chars().count();
-                        result.set("chars", Value::Int(chars as i32));
-                    }
-
-                    // Copy filename if present
-                    if let Some(filename) = obj.get("name") {
-                        result.set("file", filename.clone());
-                    }
-
-                    Ok(PipelineData::from_value(Value::Obj(Box::new(result))))
-                } else {
-                    miette::bail!("wc: cannot count non-text object");
-                }
-            }
-            PipelineData::Text(text) => {
-                // Count plain text input
-                let mut obj = Obj::new();
-
-                if count_lines || count_all {
-                    let lines = count_lines_in_text(&text);
-                    obj.set("lines", Value::Int(lines as i32));
-                }
-
-                if count_words || count_all {
-                    let words = count_words_in_text(&text);
-                    obj.set("words", Value::Int(words as i32));
-                }
-
-                if count_bytes || count_all {
-                    let bytes = text.len();
-                    obj.set("bytes", Value::Int(bytes as i32));
-                }
-
-                if count_chars || count_all {
-                    let chars = text.chars().count();
-                    obj.set("chars", Value::Int(chars as i32));
-                }
-
-                Ok(PipelineData::from_value(Value::Obj(Box::new(obj))))
-            }
-            PipelineData::Value(_) => {
-                miette::bail!("wc: input must be text, string, or array of texts");
-            }
-        }
-    }
-
     fn run_atom(
         &self,
         args: &crate::cmd::parser::ParsedArgs,
         input: AtomPipeline,
         shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let input = match input {
-            AtomPipeline::ExternalStream(es) if args.positionals.is_empty() => {
-                let count_lines = args.has_flag("lines");
-                let count_words = args.has_flag("words");
-                let count_bytes = args.has_flag("bytes");
-                let count_chars = args.has_flag("chars");
-                let count_all = !count_lines && !count_words && !count_bytes && !count_chars;
+        let count_lines = args.has_flag("lines");
+        let count_words = args.has_flag("words");
+        let count_bytes = args.has_flag("bytes");
+        let count_chars = args.has_flag("chars");
+        let count_all = !count_lines && !count_words && !count_bytes && !count_chars;
 
+        if let AtomPipeline::ExternalStream(es) = input {
+            if args.positionals.is_empty() {
                 let mut lines = 0i32;
                 let mut words = 0i32;
                 let mut bytes = 0i32;
@@ -281,13 +62,155 @@ impl Command for WcCommand {
                     AtomType::CountResult,
                 )));
             }
-            other => other,
-        };
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let value = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
+            return wc_files(args, shell, count_lines, count_words, count_bytes, count_chars, count_all);
+        }
+
+        // If file arguments are provided, read and count them (POSIX wc behavior).
+        // This takes precedence over pipeline input.
+        if !args.positionals.is_empty() {
+            return wc_files(args, shell, count_lines, count_words, count_bytes, count_chars, count_all);
+        }
+
+        let value = match input {
+            AtomPipeline::Atom(_) | AtomPipeline::Stream(_) => match input.into_structured_value() {
+                Some(Value::Array(arr)) => {
+                    if count_lines && !count_words && !count_bytes && !count_chars {
+                        let mut obj = Obj::new();
+                        obj.set("lines", Value::Int(arr.len() as i32));
+                        Value::Obj(Box::new(obj))
+                    } else if count_all {
+                        let mut obj = Obj::new();
+                        obj.set("lines", Value::Int(arr.len() as i32));
+                        Value::Obj(Box::new(obj))
+                    } else {
+                        let mut results = Vec::new();
+                        for (index, item) in arr.iter().enumerate() {
+                            if let Some(text) = extract_text(item) {
+                                let mut obj = Obj::new();
+                                if count_lines || count_all {
+                                    obj.set("lines", Value::Int(count_lines_in_text(&text) as i32));
+                                }
+                                if count_words || count_all {
+                                    obj.set("words", Value::Int(count_words_in_text(&text) as i32));
+                                }
+                                if count_bytes || count_all {
+                                    obj.set("bytes", Value::Int(text.len() as i32));
+                                }
+                                if count_chars || count_all {
+                                    obj.set("chars", Value::Int(text.chars().count() as i32));
+                                }
+                                if let Value::Str(filename) = item {
+                                    obj.set("file", Value::str(filename.as_ref()));
+                                } else {
+                                    obj.set("index", Value::Int(index as i32));
+                                }
+                                results.push(Value::Obj(Box::new(obj)));
+                            }
+                        }
+                        if results.len() > 1 {
+                            let mut total = Obj::new();
+                            let mut total_lines = 0;
+                            let mut total_words = 0;
+                            let mut total_bytes = 0;
+                            let mut total_chars = 0;
+                            for result in &results {
+                                if let Value::Obj(obj) = result {
+                                    if let Some(Value::Int(n)) = obj.get("lines") {
+                                        total_lines += n;
+                                    }
+                                    if let Some(Value::Int(n)) = obj.get("words") {
+                                        total_words += n;
+                                    }
+                                    if let Some(Value::Int(n)) = obj.get("bytes") {
+                                        total_bytes += n;
+                                    }
+                                    if let Some(Value::Int(n)) = obj.get("chars") {
+                                        total_chars += n;
+                                    }
+                                }
+                            }
+                            if count_lines || count_all {
+                                total.set("lines", Value::Int(total_lines));
+                            }
+                            if count_words || count_all {
+                                total.set("words", Value::Int(total_words));
+                            }
+                            if count_bytes || count_all {
+                                total.set("bytes", Value::Int(total_bytes));
+                            }
+                            if count_chars || count_all {
+                                total.set("chars", Value::Int(total_chars));
+                            }
+                            total.set("file", Value::str("total"));
+                            results.push(Value::Obj(Box::new(total)));
+                        }
+                        if results.is_empty() {
+                            let mut obj = Obj::new();
+                            obj.set("lines", Value::Int(arr.len() as i32));
+                            Value::Obj(Box::new(obj))
+                        } else {
+                            Value::Array(Array::from(results))
+                        }
+                    }
+                }
+                Some(Value::Str(text)) => {
+                    let mut obj = Obj::new();
+                    if count_lines || count_all {
+                        obj.set("lines", Value::Int(count_lines_in_text(text.as_ref()) as i32));
+                    }
+                    if count_words || count_all {
+                        obj.set("words", Value::Int(count_words_in_text(text.as_ref()) as i32));
+                    }
+                    if count_bytes || count_all {
+                        obj.set("bytes", Value::Int(text.len() as i32));
+                    }
+                    if count_chars || count_all {
+                        obj.set("chars", Value::Int(text.as_ref().chars().count() as i32));
+                    }
+                    Value::Obj(Box::new(obj))
+                }
+                Some(Value::Obj(obj)) => {
+                    if let Some(Value::Str(content)) = obj.get("content") {
+                        let mut result = Obj::new();
+                        if count_lines || count_all {
+                            result.set("lines", Value::Int(count_lines_in_text(content.as_ref()) as i32));
+                        }
+                        if count_words || count_all {
+                            result.set("words", Value::Int(count_words_in_text(content.as_ref()) as i32));
+                        }
+                        if count_bytes || count_all {
+                            result.set("bytes", Value::Int(content.len() as i32));
+                        }
+                        if count_chars || count_all {
+                            result.set("chars", Value::Int(content.as_ref().chars().count() as i32));
+                        }
+                        if let Some(filename) = obj.get("name") {
+                            result.set("file", filename.clone());
+                        }
+                        Value::Obj(Box::new(result))
+                    } else {
+                        miette::bail!("wc: cannot count non-text object");
+                    }
+                }
+                _ => miette::bail!("wc: input must be text, string, or array of texts"),
+            },
+            other => {
+                let text = other.into_text();
+                let mut obj = Obj::new();
+                if count_lines || count_all {
+                    obj.set("lines", Value::Int(count_lines_in_text(&text) as i32));
+                }
+                if count_words || count_all {
+                    obj.set("words", Value::Int(count_words_in_text(&text) as i32));
+                }
+                if count_bytes || count_all {
+                    obj.set("bytes", Value::Int(text.len() as i32));
+                }
+                if count_chars || count_all {
+                    obj.set("chars", Value::Int(text.chars().count() as i32));
+                }
+                Value::Obj(Box::new(obj))
+            }
         };
         Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::CountResult)))
     }
@@ -303,7 +226,7 @@ fn wc_files(
     count_bytes: bool,
     count_chars: bool,
     count_all: bool,
-) -> Result<PipelineData> {
+) -> Result<AtomPipeline> {
     let mut results: Vec<Value> = Vec::new();
     let mut total_lines = 0i32;
     let mut total_words = 0i32;
@@ -386,11 +309,12 @@ fn wc_files(
     }
 
     // Single file → return a single object; multiple → array.
-    if results.len() == 1 {
-        Ok(PipelineData::from_value(results.into_iter().next().unwrap()))
+    let value = if results.len() == 1 {
+        results.into_iter().next().unwrap()
     } else {
-        Ok(PipelineData::from_value(Value::Array(Array::from(results))))
-    }
+        Value::Array(Array::from(results))
+    };
+    Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::CountResult)))
 }
 
 /// Extract text content from a Value
@@ -480,10 +404,10 @@ mod tests {
         arr.push(Value::Obj(Box::new(obj2)));
         arr.push(Value::Obj(Box::new(obj3)));
 
-        let input = PipelineData::from_value(Value::Array(arr));
-        let result = wc.run(&args, input, &mut Shell::new()).unwrap();
+        let input = AtomPipeline::from_value(Value::Array(arr));
+        let result = wc.run_atom(&args, input, &mut Shell::new()).unwrap();
 
-        if let PipelineData::Value(Value::Obj(obj)) = result {
+        if let Some(Value::Obj(obj)) = result.into_structured_value() {
             assert_eq!(obj.get("lines"), Some(Value::Int(3)));
         } else {
             panic!("Expected Value::Obj with lines count");
@@ -510,13 +434,13 @@ mod tests {
 
         let mut shell = Shell::new();
         // Use absolute path so resolve_path works regardless of cwd.
-        let result = wc.run(&args, PipelineData::empty(), &mut shell).unwrap();
+        let result = wc.run_atom(&args, AtomPipeline::Empty, &mut shell).unwrap();
 
-        if let PipelineData::Value(Value::Obj(obj)) = result {
+        if let Some(Value::Obj(obj)) = result.into_structured_value() {
             let lines = obj.get("lines");
             assert_eq!(lines, Some(Value::Int(3)), "should count 3 lines in the file");
         } else {
-            panic!("Expected Value::Obj, got {:?}", result);
+            panic!("Expected Value::Obj from wc -l file");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

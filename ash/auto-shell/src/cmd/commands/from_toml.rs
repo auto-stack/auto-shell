@@ -3,7 +3,7 @@
 //! Implements a simple TOML parser for basic key=value pairs and [sections].
 //! Supports: strings, integers, floats, booleans, arrays, inline tables.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -20,22 +20,6 @@ impl Command for FromTomlCommand {
 
     fn signature(&self) -> Signature {
         Signature::new("from_toml", "Parse TOML string into structured Value")
-    }
-
-    fn run(
-        &self,
-        _args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let text = match input {
-            PipelineData::Text(s) => s,
-            PipelineData::Value(Value::Str(s)) => s.to_string(),
-            _ => miette::bail!("from_toml: input must be text"),
-        };
-
-        let value = parse_toml(&text)?;
-        Ok(PipelineData::from_value(value))
     }
 
     fn run_atom(

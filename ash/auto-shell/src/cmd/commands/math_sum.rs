@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -16,42 +16,27 @@ impl Command for MathSumCommand {
         Signature::new("math-sum", "Sum numeric values in an array or record")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         _args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        match &input {
-            PipelineData::Value(Value::Array(arr)) => {
-                let sum = sum_array(arr);
-                Ok(PipelineData::from_value(sum))
+    ) -> Result<AtomPipeline> {
+        match input.into_structured_value() {
+            Some(Value::Array(arr)) => {
+                let sum = sum_array(&arr);
+                Ok(AtomPipeline::from_atom(Atom::new(sum, AtomType::Nothing)))
             }
-            PipelineData::Value(Value::Obj(obj)) => {
+            Some(Value::Obj(obj)) => {
                 // Sum all numeric fields in a record
                 let mut sum = 0.0f64;
                 for (_, val) in obj.iter() {
                     sum += value_to_f64(val);
                 }
-                Ok(PipelineData::from_value(f64_to_value(sum)))
+                Ok(AtomPipeline::from_atom(Atom::new(f64_to_value(sum), AtomType::Nothing)))
             }
             _ => miette::bail!("math-sum: input must be an array or record"),
         }
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let val = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::new(val, AtomType::Nothing)))
     }
 }
 

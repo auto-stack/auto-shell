@@ -3,7 +3,7 @@
 //! Shows the current date/time with configurable formatting.
 //! Supports local time, UTC, and unix timestamp output.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::units::parse_duration_ms;
@@ -29,17 +29,6 @@ impl Command for DateCommand {
             .flag("format", "strftime format string (default: \"%Y-%m-%d %H:%M:%S\")")
             .flag_with_short("utc", 'u', "Use UTC time instead of local")
             .flag("unix", "Show unix timestamp")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
 
     fn run_atom(

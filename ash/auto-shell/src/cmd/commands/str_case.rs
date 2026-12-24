@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -17,14 +17,16 @@ impl Command for StrCaseCommand {
             .required("operation", "Operation: upper, lower, capitalize, title, camel, snake, kebab")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let op = args.first().unwrap_or("");
-        let text = extract_text(&input)?;
+        let text = input
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("str-case: input must be text"))?;
 
         let result = match op {
             "upper" => text.to_uppercase(),
@@ -40,27 +42,7 @@ impl Command for StrCaseCommand {
             ),
         };
 
-        Ok(PipelineData::from_text(result))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&text), AtomType::Text)))
-    }
-}
-
-fn extract_text(input: &PipelineData) -> Result<String> {
-    match input {
-        PipelineData::Text(s) => Ok(s.clone()),
-        PipelineData::Value(Value::Str(s)) => Ok(s.to_string()),
-        _ => miette::bail!("str-case: input must be text"),
+        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&result), AtomType::Text)))
     }
 }
 

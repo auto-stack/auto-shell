@@ -10,7 +10,7 @@
 //! > . path/to/script.ash          # shorter alias (bash-compatible)
 //! ```
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -49,16 +49,6 @@ impl Command for SourceCommand {
             .required("file", "Path to the .ash script file")
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        _input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        do_source(args, shell)?;
-        Ok(PipelineData::from_text(String::new()))
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
@@ -89,16 +79,6 @@ impl Command for DotCommand {
     fn signature(&self) -> Signature {
         Signature::new(".", "Execute a .ash script in the current shell session (alias for source)")
             .required("file", "Path to the .ash script file")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        _input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        do_source(args, shell)?;
-        Ok(PipelineData::from_text(String::new()))
     }
 
     fn run_atom(

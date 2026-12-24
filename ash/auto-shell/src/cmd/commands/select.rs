@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
 use auto_val::{Value, Array};
@@ -16,20 +16,20 @@ impl Command for SelectCommand {
             .required("fields", "Field name(s) to select (can specify multiple)")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &crate::cmd::parser::ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         if args.positionals.is_empty() {
             miette::bail!("select: requires at least one field name");
         }
 
         let fields: Vec<&str> = args.positionals.iter().map(|s| s.as_str()).collect();
 
-        match input {
-            PipelineData::Value(Value::Array(arr)) => {
+        match input.into_structured_value() {
+            Some(Value::Array(arr)) => {
                 let mut result = Array::new();
                 for item in arr.iter() {
                     if let Value::Obj(obj) = item {
@@ -42,35 +42,23 @@ impl Command for SelectCommand {
                         result.push(Value::Obj(Box::new(new_obj)));
                     }
                 }
-                Ok(PipelineData::from_value(Value::Array(result)))
+                Ok(AtomPipeline::from_value(Value::Array(result)))
             }
-            PipelineData::Value(Value::Obj(obj)) => {
+            Some(Value::Obj(obj)) => {
                 let mut new_obj = auto_val::Obj::new();
                 for field in &fields {
                     if let Some(value) = obj.get(*field) {
                         new_obj.set(*field, value.clone());
                     }
                 }
-                Ok(PipelineData::from_value(Value::Obj(Box::new(new_obj))))
+                Ok(AtomPipeline::from_value(Value::Obj(Box::new(new_obj))))
             }
-            PipelineData::Value(_) => {
+            Some(_) => {
                 miette::bail!("select: input must be an object or array of objects");
             }
-            PipelineData::Text(_) => {
+            None => {
                 miette::bail!("select: cannot select fields from text input");
             }
         }
-    }
-
-    fn run_atom(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        // Delegate: select preserves structured data, type inference handles it
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy_out))
     }
 }

@@ -1,7 +1,7 @@
 //! head command - Display first lines or bytes of files (streaming, PLAN-091 T-04)
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::pipeline::{Atom, AtomPipeline};
 use auto_val::{Array, Value};
 use miette::{IntoDiagnostic, Result};
@@ -20,42 +20,6 @@ impl Command for HeadCommand {
             .optional("file", "File to read (default: pipeline input)")
             .option_with_short("lines", 'n', "Number of lines to show (default: 10)")
             .option_with_short("bytes", 'c', "Number of bytes to show")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let num_lines = resolve_count(args, "lines", 10);
-        let num_bytes = args.get_option("bytes").and_then(|s| s.parse::<usize>().ok());
-
-        if let Some(path_str) = find_file_arg(args) {
-            let path = shell.resolve_path(path_str, false)?;
-            let file = File::open(&path)
-                .into_diagnostic()
-                .map_err(|e| miette::miette!("head: {}: {}", path_str, e))?;
-            let result = if let Some(bytes) = num_bytes {
-                read_first_bytes(BufReader::new(file), bytes)?
-            } else {
-                read_first_lines(BufReader::new(file), num_lines)
-            };
-            return Ok(PipelineData::from_text(result));
-        }
-
-        let text = match input {
-            PipelineData::Text(s) => s,
-            PipelineData::Value(Value::Str(s)) => s.to_string(),
-            PipelineData::Value(Value::String(s)) => s.to_string(),
-            _ => miette::bail!("head: no file argument and no pipeline input"),
-        };
-        let result = if let Some(bytes) = num_bytes {
-            take_first_bytes_str(&text, bytes)
-        } else {
-            text.lines().take(num_lines).collect::<Vec<_>>().join("\n")
-        };
-        Ok(PipelineData::from_text(result))
     }
 
     fn run_atom(

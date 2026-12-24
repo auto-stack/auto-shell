@@ -20,11 +20,8 @@ pub mod commands;
 pub mod format;
 pub mod fs;
 pub mod parser;
-pub mod pipeline_convert;
-pub mod pipeline_data;
 pub mod registry;
 
-pub use pipeline_data::PipelineData;
 pub use registry::CommandRegistry;
 
 /// Argument type for command signatures
@@ -313,21 +310,6 @@ pub trait Command {
 
     /// Get the command signature
     fn signature(&self) -> Signature;
-
-    /// Execute the command (legacy compatibility shim).
-    ///
-    /// Default implementation delegates to [`Command::run_atom`] via
-    /// `pipeline_convert`. New commands should only implement `run_atom`.
-    fn run(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(pipeline_convert::atom_to_pipeline_data(atom_out))
-    }
 
     /// Execute the command with typed AtomPipeline data (primary method).
     fn run_atom(

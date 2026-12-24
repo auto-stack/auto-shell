@@ -2,7 +2,7 @@
 //!
 //! Performs an HTTP GET request using `curl` as a fallback HTTP client.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -21,17 +21,6 @@ impl Command for HttpGetCommand {
             .required("url", "URL to request")
             .flag("header", "Custom header (can be repeated)")
             .flag("timeout", "Timeout in seconds")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let url = args.first().ok_or_else(|| miette::miette!("http get: missing URL"))?;
-        let output = curl_get(url, args)?;
-        Ok(PipelineData::from_text(output))
     }
 
     fn run_atom(
