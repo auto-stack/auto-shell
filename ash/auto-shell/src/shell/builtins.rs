@@ -1499,14 +1499,14 @@ impl Shell {
                     self.vars.push_scope();
                     self.vars
                         .set_env_scoped("ASH_HOOK_EVENT".to_string(), event.to_string());
-                    if let Some(a1) = args.first() {
-                        self.vars
-                            .set_env_scoped("ASH_HOOK_ARG1".to_string(), (*a1).to_string());
-                    }
-                    if let Some(a2) = args.get(1) {
-                        self.vars
-                            .set_env_scoped("ASH_HOOK_ARG2".to_string(), (*a2).to_string());
-                    }
+                    self.vars.set_env_scoped(
+                        "ASH_HOOK_ARG1".to_string(),
+                        args.first().copied().unwrap_or("").to_string(),
+                    );
+                    self.vars.set_env_scoped(
+                        "ASH_HOOK_ARG2".to_string(),
+                        args.get(1).copied().unwrap_or("").to_string(),
+                    );
                     let res = self.execute_inner(&cmd);
                     self.vars.pop_scope();
                     if let Err(e) = res {

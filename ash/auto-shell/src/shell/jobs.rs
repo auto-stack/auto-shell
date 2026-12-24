@@ -184,11 +184,12 @@ impl Shell {
                 let mut i = 2;
                 while i < parts.len() {
                     if parts[i] == "--as" {
-                        if let Some(n) = parts.get(i + 1) {
-                            custom_name = Some((*n).to_string());
-                            i += 2;
-                            continue;
-                        }
+                        let n = parts
+                            .get(i + 1)
+                            .ok_or_else(|| miette::miette!("overlay venv: --as requires a name"))?;
+                        custom_name = Some((*n).to_string());
+                        i += 2;
+                        continue;
                     } else if path_arg.is_none() {
                         path_arg = Some(parts[i]);
                     }
@@ -222,32 +223,39 @@ impl Shell {
                 let mut i = 3;
                 while i < parts.len() {
                     if parts[i] == "--as" {
-                        if let Some(n) = parts.get(i + 1) {
-                            custom_name = Some((*n).to_string());
-                            i += 2;
-                            continue;
-                        }
+                        let n = parts
+                            .get(i + 1)
+                            .ok_or_else(|| miette::miette!("overlay conda: --as requires a name"))?;
+                        custom_name = Some((*n).to_string());
+                        i += 2;
+                        continue;
                     }
                     i += 1;
                 }
                 let env_conda = self.get_env_var("CONDA_PREFIX");
                 let home = dirs::home_dir();
-                let prefix = if target.contains('/') || target.contains('\\') || std::path::Path::new(target).is_dir() {
+                let raw_prefix = if target.contains('/')
+                    || target.contains('\\')
+                    || self.current_dir.join(target).is_dir()
+                {
                     self.resolve_path(target, false)?
                 } else {
-                    crate::shell::ecosystem::resolve_conda_prefix(
+                    let found = crate::shell::ecosystem::resolve_conda_prefix(
                         target,
                         home.as_deref(),
                         env_conda.as_deref(),
                     )
-                    .ok_or_else(|| miette::miette!("overlay conda: environment '{target}' not found"))?
+                    .ok_or_else(|| miette::miette!("overlay conda: environment '{target}' not found"))?;
+                    // Enforce --sandbox / path policy on resolved conda prefix too.
+                    self.resolve_path(&found.to_string_lossy(), false)?
                 };
                 let env_name = std::path::Path::new(target)
                     .file_name()
                     .and_then(|n| n.to_str())
+                    .or_else(|| raw_prefix.file_name().and_then(|n| n.to_str()))
                     .unwrap_or(target);
                 let name = custom_name.unwrap_or_else(|| "conda".to_string());
-                let spec = crate::shell::ecosystem::build_conda_overlay_spec(&prefix, env_name, &name)?;
+                let spec = crate::shell::ecosystem::build_conda_overlay_spec(&raw_prefix, env_name, &name)?;
                 self.overlays
                     .use_overlay(name.clone(), spec, &mut self.vars, &mut self.aliases)?;
                 Ok(Some(format!("overlay '{}' active", name)))

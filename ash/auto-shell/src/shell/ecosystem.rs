@@ -16,11 +16,27 @@ use std::time::{Duration, Instant};
 
 const BRIDGE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Validate overlay name used in generated `deactivate` alias to block
+/// command injection and quoting ambiguities.
+pub(crate) fn validate_overlay_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    if !valid {
+        miette::bail!(
+            "overlay: invalid name '{name}' (allowed: ASCII letters, digits, '_', '-', '.')"
+        );
+    }
+    Ok(())
+}
+
 /// Build a reversible `OverlaySpec` for a Python virtualenv directory.
 pub(crate) fn build_venv_overlay_spec(
     venv_root: &Path,
     overlay_name: &str,
 ) -> Result<OverlaySpec> {
+    validate_overlay_name(overlay_name)?;
     let canonical = venv_root
         .canonicalize()
         .map_err(|e| miette::miette!("overlay venv: {}: {}", venv_root.display(), e))?;
@@ -139,6 +155,7 @@ pub(crate) fn build_conda_overlay_spec(
     env_name: &str,
     overlay_name: &str,
 ) -> Result<OverlaySpec> {
+    validate_overlay_name(overlay_name)?;
     let canonical = prefix
         .canonicalize()
         .map_err(|e| miette::miette!("overlay conda: {}: {}", prefix.display(), e))?;
@@ -186,8 +203,13 @@ pub(crate) fn build_conda_overlay_spec(
 /// Strip Windows `\\?\` verbatim disk prefix for clean env vars / PATH entries.
 fn strip_windows_verbatim(s: &str) -> String {
     #[cfg(windows)]
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        return rest.to_string();
+    {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
     }
     s.to_string()
 }
@@ -353,7 +375,10 @@ impl Shell {
 
     fn fire_zoxide_add(&self, new_dir: &str) {
         let args = vec!["add".to_string(), "--".to_string(), new_dir.to_string()];
-        if self.policy.check("zoxide", &args, true).is_err() {
+        if !matches!(
+            self.policy.check("zoxide", &args, true),
+            Ok(ash_core::security::Decision::Allow)
+        ) {
             return;
         }
         let mut cmd = ash_core::cmd::external::build_direct_command(
@@ -374,7 +399,10 @@ impl Shell {
 
     fn fire_direnv_sync(&mut self) {
         let args = vec!["export".to_string(), "json".to_string()];
-        if self.policy.check("direnv", &args, true).is_err() {
+        if !matches!(
+            self.policy.check("direnv", &args, true),
+            Ok(ash_core::security::Decision::Allow)
+        ) {
             return;
         }
         let mut cmd = ash_core::cmd::external::build_direct_command(

@@ -1498,6 +1498,30 @@
         shell.execute("hook precmd --cmd true").unwrap();
         shell.execute("false").unwrap();
         assert_eq!(shell.last_exit_code(), 1, "precmd `true` hook must not clobber exit 1");
+        shell.last_pipestatus = vec![2, 1];
+        shell.fire_hook("precmd", &["1"]);
+        assert_eq!(shell.last_pipestatus(), &[2, 1], "precmd hook must preserve PIPESTATUS");
+    }
+
+    #[test]
+    fn plan105_overlay_name_validation_and_dry_run_bridge_guard() {
+        assert!(crate::shell::ecosystem::validate_overlay_name("venv").is_ok());
+        assert!(crate::shell::ecosystem::validate_overlay_name("py-3.12_dev").is_ok());
+        assert!(crate::shell::ecosystem::validate_overlay_name("a; echo pwned").is_err());
+        assert!(crate::shell::ecosystem::validate_overlay_name("my venv").is_err());
+        assert!(crate::shell::ecosystem::validate_overlay_name("").is_err());
+
+        // Under --dry-run, direnv sync and zoxide add must NOT mutate vars or run.
+        let mut shell = Shell::new();
+        shell.set_policy(ash_core::security::SecurityPolicy {
+            dry_run: true,
+            ..Default::default()
+        });
+        shell.enable_bridge("zoxide").unwrap();
+        shell.enable_bridge("direnv").unwrap();
+        // Should cleanly no-op under dry-run without spawning or erroring.
+        shell.fire_bridge_hook("zoxide", "chdir", &[".", "."]);
+        shell.fire_bridge_hook("direnv", "chdir", &[".", "."]);
     }
 
     #[test]

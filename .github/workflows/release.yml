@@ -100,7 +100,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "ash\target\${{ matrix.target }}\release\${{ matrix.artifact }}" $stage
           if (Test-Path skills) { Copy-Item -Recurse skills "$stage\skills" }
-          Compress-Archive -Path "$stage\*" -DestinationPath "dist\${{ matrix.asset_name }}.zip" -Force
+          Compress-Archive -Path "$stage" -DestinationPath "dist\${{ matrix.asset_name }}.zip" -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

@@ -11,6 +11,21 @@ if [ ! -x "$ASH_BIN" ]; then
     exit 1
 fi
 
+# Probe whether `date +%s%N` returns pure nanoseconds (GNU coreutils) or literal `N` (macOS/BSD).
+USE_PY_TIME=0
+_probe="$(date +%s%N 2>/dev/null || true)"
+case "$_probe" in
+    ''|*[!0-9]*) USE_PY_TIME=1 ;;
+esac
+
+now_ns() {
+    if [ "$USE_PY_TIME" -eq 0 ]; then
+        date +%s%N
+    else
+        python3 -c 'import time; print(time.time_ns())'
+    fi
+}
+
 measure_cmd() {
     label="$1"
     shift
@@ -23,9 +38,9 @@ measure_cmd() {
     tmp="$(mktemp)"
     i=0
     while [ "$i" -lt "$ITERATIONS" ]; do
-        start_ns="$(date +%s%N 2>/dev/null || python3 -c 'import time; print(time.time_ns())')"
+        start_ns="$(now_ns)"
         "$@" >/dev/null 2>&1 || true
-        end_ns="$(date +%s%N 2>/dev/null || python3 -c 'import time; print(time.time_ns())')"
+        end_ns="$(now_ns)"
         echo "$(( (end_ns - start_ns) / 1000 ))" >> "$tmp"
         i=$((i + 1))
     done
