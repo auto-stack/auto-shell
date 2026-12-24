@@ -6,7 +6,7 @@
 
 - 下一个可用编号:**110**
 - 近期在册:
-  - 109 v0.5.1 里程碑发版准备（版本统一与 Release Notes） — [进行中](109-release-v0-5-1-prep.md)
+  - 109 v0.5.1 里程碑发版准备（版本统一与 Release Notes） — [已归档](archive/109-release-v0-5-1-prep.md)
   - 108 彻底清理遗留 Command::run / PipelineData / pipeline_convert 分支 — [已归档](archive/108-remove-legacy-command-run-and-pipeline-data.md)
   - 107 根 Workspace 合并与文档命令 Smoke Check — [已归档](archive/107-root-workspace-and-docs-smoke-check.md)
   - 106 CLI 工程收口：零编译告警、消除测试 Flake、安全加固与包管理器清单 — [已归档](archive/106-engineering-polish-zero-warnings-and-packaging.md)
