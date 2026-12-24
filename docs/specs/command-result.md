@@ -61,6 +61,6 @@ AV 脚本中 `shell_exec` 返回 `VT::Dyn`：
 
 ## 5. 验证入口
 
-- `cargo test --manifest-path ash/Cargo.toml -p ash --test command_result`（4/4，使用独立编译的确定性辅助程序覆盖 V-01～V-04）。
+- `cargo test -p ash --test command_result`（4/4，使用独立编译的确定性辅助程序覆盖 V-01～V-04）。
 - `cargo test --manifest-path experimental/ace/Cargo.toml -p ace-core --lib shell_ops`（5/5）。
 - `cargo test -p ace-av-core --lib shell_host`（18/18）与 `cargo test -p auto-lang-ace-host --lib`（1/1）。

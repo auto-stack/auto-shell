@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/auto-stack/auto-shell/main/install.
 irm https://raw.githubusercontent.com/auto-stack/auto-shell/main/install.ps1 | iex
 ```
 
-脚本逻辑：克隆 `auto-stack/auto-shell`、`auto-stack/auto-lang`、`auto-stack/auto-ai` 到临时目录的同级布局 → `cargo install --locked --path auto-shell/ash/auto-shell` → 装到 `~/.cargo/bin`（cargo 默认）。
+脚本逻辑：克隆 `auto-stack/auto-shell`、`auto-stack/auto-lang`、`auto-stack/auto-ai` 到临时目录的同级布局 → `cargo install --locked --path auto-shell/ash/ash` → 装到 `~/.cargo/bin`（cargo 默认）。
 
 可选环境变量：
 
@@ -57,7 +57,7 @@ git clone https://github.com/auto-stack/auto-ai.git
 ### 2. 构建 ash
 
 ```bash
-cd auto-shell/ash
+cd auto-shell
 cargo build --release
 ```
 
@@ -68,17 +68,17 @@ cargo build --release
 或者直接 `cargo install` 到 `~/.cargo/bin`：
 
 ```bash
-cargo install --locked --path auto-shell/ash/auto-shell
+cargo install --locked --path auto-shell/ash/ash
 ```
 
 ### 3. 加入 PATH（仅 build 方式需要；cargo install 方式装到 ~/.cargo/bin）
 
 ```bash
 # Linux/macOS（加到 ~/.bashrc 或 ~/.zshrc）
-export PATH="$PATH:/path/to/autostack/auto-shell/ash/target/release"
+export PATH="$PATH:/path/to/autostack/auto-shell/target/release"
 
 # Windows（加到系统环境变量，或用 PowerShell）
-$env:PATH += ";D:\autostack\auto-shell\ash\target\release"
+$env:PATH += ";D:\autostack\auto-shell\target\release"
 ```
 
 ### 4. 验证
@@ -149,7 +149,7 @@ ash 的 80 命令 + pipeline + 脚本不依赖 AI。AI 是可选增强。不配�
 
 ```bash
 # 删除构建产物
-rm -rf auto-shell/ash/target/
+rm -rf auto-shell/target/
 
 # 删除配置（可选）
 rm -rf ~/.config/ash/
@@ -160,7 +160,7 @@ rm -f ~/.ashrc ~/.auto-shell-history
 
 ### Q: `cargo build` 报找不到 auto-lang / auto-ai
 
-确保三个仓库同级放置。检查 `auto-shell/ash/auto-shell/Cargo.toml` 里的 path 依赖指向正确（`../../../auto-lang/crates/auto-lang`）。
+确保三个仓库同级放置。检查 `auto-shell/ash/auto-shell/Cargo.toml` 里的 path 依赖指向正确（`../../../auto-lang/crates/auto-host-runtime`、`../../../auto-lang/crates/auto-val`、`../../../auto-ai/crates/auto-ai-client`）。
 
 ### Q: ash 启动时报 "aaid daemon unavailable"
 
@@ -174,7 +174,7 @@ rm -f ~/.ashrc ~/.auto-shell-history
 
 ```bash
 cd auto-shell && git pull
-cd ash && cargo build --release
+cargo build --release
 ```
 
 ---

@@ -1,0 +1,14 @@
+# Unified root workspace for ASH CLI & core crates (PLAN-107).
+# ash-gui/ash-server stays an independent workspace because `auto run -r av`
+# loads its cdylib from `ash-gui/ash-server/target/` and aligns its own
+# Windows DX12 bindings (`windows = "0.58"`) with `wgpu-hal`.
+[workspace]
+members = [
+    "ash-core",
+    "ash/auto-shell",
+    "ash/ash",
+]
+exclude = [
+    "ash-gui/ash-server",
+]
+resolver = "2"

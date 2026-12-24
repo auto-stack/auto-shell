@@ -9,8 +9,8 @@
 ### P1(结构止血,建议紧随 070)
 
 - [x] **CI 修复与全量化**:ash workspace `cargo test --workspace` + Phase 0A-3D 集成测试全量入 CI(PLAN-093/096 已补齐;clippy 因存量警告仍保留 continue-on-error)。
-- [ ] **文档止血**:README/for-agents/SKILL 删除代码中不存在的 `ash agent` 子命令族与已退役 F3 流程;README 项目结构图修正(auto-shell/ash 角色写反、漏 ash-tui);补一个"文档冒烟"脚本(校验文档中 `ash xxx` 子命令真实存在)。
-- [ ] **合并根 workspace**:统一 Cargo.lock/target,消 axum 0.7+0.8 双版本与 windows 0.58/0.61/0.62 三版本共存(双 target 实测 ~6.9GB)。
+- [x] **文档止血（smoke check 落地）**:修复 `docs/installation.md`、`docs/for-agents.md`、`docs/plugin-development.md`、`skills/ash-scripting/SKILL.md` 中的过时路径与子命令，并新增 `ash/ash/tests/docs_smoke.rs` 自动校验文档中 `ash` CLI 调用与技能命令清单（`README.md` 因本地未提交改动暂未触碰）。
+- [x] **合并根 workspace**:根 `Cargo.toml` 统一纳管 `ash-core`、`ash/auto-shell`、`ash/ash`，统一 `Cargo.lock`/`target/`（PLAN-107；`ash-gui/ash-server` 因 DX12 `windows = "0.58"` 与 `auto run -r av` cdylib 路径约定保持独立 workspace）。
 - [x] **shell.rs 模块化拆分**:已拆分为 `shell/{mod,pipeline,expand,builtins,jobs,tests}.rs` 内聚子模块(PLAN-096)。
 - [ ] **前后端契约 codegen**:serde 结构体为源生成 TS 类型,删 ash-server/src/types.rs 与 vue 侧 api.ts 两处手工镜像。
 - [x] **外部命令 fallback 引号注入修复**(PLAN-093)+ **中文控制台编码**(PLAN-093 Windows CP936/GB18030 自适应解码)。

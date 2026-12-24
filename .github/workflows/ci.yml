@@ -52,33 +52,32 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            ash/target
-            ash-core/target
+            target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build ash-core
-        run: cargo build --manifest-path ash-core/Cargo.toml
+        run: cargo build -p ash-core
 
       - name: Test ash-core
-        run: cargo test --manifest-path ash-core/Cargo.toml
+        run: cargo test -p ash-core
 
       - name: Build auto-shell (default features)
-        run: cargo build --manifest-path ash/Cargo.toml -p auto-shell
+        run: cargo build -p auto-shell
 
       - name: Test auto-shell (default features)
-        run: cargo test --manifest-path ash/Cargo.toml -p auto-shell
+        run: cargo test -p auto-shell
 
       - name: Test auto-shell phase integration suites
-        run: cargo test --manifest-path ash/Cargo.toml -p auto-shell --test phase0a_hardening --test phase0b_streaming_and_sandbox --test phase1a_agent_runtime --test phase1b_agent_jobs_and_hygiene --test phase4a_checkpoints_and_side_effects --test phase4b_sandbox_and_atomic_tools --test phase3a_engine --test phase3b_shell --test phase3c_closures_and_types --test phase3d_job_control
+        run: cargo test -p auto-shell --test phase0a_hardening --test phase0b_streaming_and_sandbox --test phase1a_agent_runtime --test phase1b_agent_jobs_and_hygiene --test phase4a_checkpoints_and_side_effects --test phase4b_sandbox_and_atomic_tools --test phase3a_engine --test phase3b_shell --test phase3c_closures_and_types --test phase3d_job_control
 
       - name: Test ash binary & command_result
         run: |
-          cargo test --manifest-path ash/Cargo.toml -p ash --lib
-          cargo test --manifest-path ash/Cargo.toml -p ash --test command_result --test phase1a_agent_cli_mcp --test phase3d_explore_and_prompt
+          cargo test -p ash --lib
+          cargo test -p ash --test command_result --test docs_smoke --test phase1a_agent_cli_mcp --test phase3d_explore_and_prompt
 
       - name: Test ACE/AV integration suites (Linux/Windows)
         if: runner.os != 'macOS'
-        run: cargo test --manifest-path ash/Cargo.toml -p ash --test ace_script --test ace_reuse --test ace_repl
+        run: cargo test -p ash --test ace_script --test ace_reuse --test ace_repl
 
       # Plan 036 P4: parity tests as a CI gate. Strict mode turns parity
       # divergences into test failures (default is warning-only). Skipped on
@@ -88,11 +87,11 @@ jobs:
         if: runner.os != 'Windows'
         env:
           ASH_PARITY_STRICT: "1"
-        run: cargo test --manifest-path ash/Cargo.toml -p ash --test parity
+        run: cargo test -p ash --test parity
 
       # Plan 030 M0: verify feature isolation (pure engine builds without reedline)
       - name: Build auto-shell (no-default-features, pure engine)
-        run: cargo build --manifest-path ash/Cargo.toml -p auto-shell --no-default-features
+        run: cargo build -p auto-shell --no-default-features
 
   # Quick clippy check on Linux only (clippy is platform-agnostic for most lints)
   clippy:
@@ -113,8 +112,8 @@ jobs:
         with:
           components: clippy
       - name: Clippy ash-core
-        run: cargo clippy --manifest-path ash-core/Cargo.toml -- -W clippy::all
-        continue-on-error: true  # ash-core has pre-existing warnings; don't block CI
+        run: cargo clippy -p ash-core -- -W clippy::all
+        continue-on-error: true
       - name: Clippy auto-shell
-        run: cargo clippy --manifest-path ash/Cargo.toml -p auto-shell -- -W clippy::all
-        continue-on-error: true  # auto-shell has pre-existing warnings too
+        run: cargo clippy -p auto-shell -- -W clippy::all
+        continue-on-error: true
