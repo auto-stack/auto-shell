@@ -99,6 +99,202 @@ impl ProcessEnv {
     }
 }
 
+/// Outcome of resolving a Windows executable against session `PATH` + `PATHEXT`.
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedWinCmd {
+    /// Executable runnable directly via `Command::new(path)` (`.exe`, `.com`, `.cmd`, `.bat`, ...).
+    Direct(std::path::PathBuf),
+    /// PowerShell script (`.ps1`) runnable via `pwsh`/`powershell -NoProfile -File`.
+    PowerShellScript(std::path::PathBuf),
+}
+
+/// Read an environment variable with `ProcessEnv` overrides applied over the
+/// current process environment. On Windows, variable names match case-insensitively.
+#[cfg(windows)]
+fn effective_env_os(env: &ProcessEnv, key: &str) -> Option<std::ffi::OsString> {
+    let mut removed = false;
+    let mut set_val: Option<&str> = None;
+    for r in &env.remove {
+        if r.eq_ignore_ascii_case(key) {
+            removed = true;
+            set_val = None;
+        }
+    }
+    for (k, v) in &env.set {
+        if k.eq_ignore_ascii_case(key) {
+            removed = false;
+            set_val = Some(v.as_str());
+        }
+    }
+    if let Some(v) = set_val {
+        return Some(std::ffi::OsString::from(v));
+    }
+    if removed {
+        return None;
+    }
+    std::env::var_os(key)
+}
+
+#[cfg(windows)]
+fn classify_windows_cmd(path: std::path::PathBuf) -> ResolvedWinCmd {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+    {
+        ResolvedWinCmd::PowerShellScript(path)
+    } else {
+        ResolvedWinCmd::Direct(path)
+    }
+}
+
+#[cfg(windows)]
+fn windows_pathext(env: &ProcessEnv) -> Vec<String> {
+    const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.PS1";
+    let raw = effective_env_os(env, "PATHEXT")
+        .and_then(|s| s.into_string().ok())
+        .unwrap_or_else(|| DEFAULT_PATHEXT.to_string());
+    let mut exts: Vec<String> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('.') {
+                s.to_string()
+            } else {
+                format!(".{s}")
+            }
+        })
+        .collect();
+    if exts.is_empty() {
+        exts = DEFAULT_PATHEXT.split(';').map(str::to_string).collect();
+    }
+    if !exts.iter().any(|e| e.eq_ignore_ascii_case(".PS1")) {
+        exts.push(".PS1".to_string());
+    }
+    exts
+}
+
+#[cfg(windows)]
+fn append_ext_to_path(base: &Path, ext: &str) -> std::path::PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(ext);
+    std::path::PathBuf::from(os)
+}
+
+/// Resolve a command name on Windows against `current_dir`, effective session `PATH`,
+/// and `PATHEXT` (avoiding the slow PowerShell 5.1 fallback for `.cmd`/`.bat`/`.ps1`
+/// and ensuring session `PATH` additions are honored by `CreateProcessW`).
+#[cfg(windows)]
+pub fn resolve_windows_executable(
+    cmd_name: &str,
+    current_dir: &Path,
+    env: &ProcessEnv,
+) -> Option<ResolvedWinCmd> {
+    if cmd_name.is_empty() {
+        return None;
+    }
+    let pathext = windows_pathext(env);
+    let has_drive_prefix = cmd_name.len() >= 2
+        && cmd_name.as_bytes()[0].is_ascii_alphabetic()
+        && cmd_name.as_bytes()[1] == b':';
+    let has_sep = cmd_name.contains('/') || cmd_name.contains('\\') || has_drive_prefix;
+
+    if has_sep {
+        let base = if Path::new(cmd_name).is_absolute() {
+            std::path::PathBuf::from(cmd_name)
+        } else {
+            current_dir.join(cmd_name)
+        };
+        if base.is_file() {
+            return Some(classify_windows_cmd(base));
+        }
+        for ext in &pathext {
+            let candidate = append_ext_to_path(&base, ext);
+            if candidate.is_file() {
+                return Some(classify_windows_cmd(candidate));
+            }
+        }
+        return None;
+    }
+
+    let effective_path = effective_env_os(env, "PATH")?;
+    let has_ext = Path::new(cmd_name).extension().is_some();
+    for dir in std::env::split_paths(&effective_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        if has_ext {
+            let candidate = dir.join(cmd_name);
+            if candidate.is_file() {
+                return Some(classify_windows_cmd(candidate));
+            }
+        }
+        let base = dir.join(cmd_name);
+        for ext in &pathext {
+            let candidate = append_ext_to_path(&base, ext);
+            if candidate.is_file() {
+                return Some(classify_windows_cmd(candidate));
+            }
+        }
+    }
+    None
+}
+
+/// Prefer `pwsh` (PowerShell 7+) over Windows PowerShell 5.1 when running `.ps1` scripts.
+#[cfg(windows)]
+fn find_powershell_host(env: &ProcessEnv) -> std::ffi::OsString {
+    if let Some(effective_path) = effective_env_os(env, "PATH") {
+        for dir in std::env::split_paths(&effective_path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join("pwsh.exe");
+            if candidate.is_file() {
+                return candidate.into_os_string();
+            }
+        }
+    }
+    std::ffi::OsString::from("powershell")
+}
+
+/// Build a `std::process::Command` with session `PATH`/`PATHEXT` resolution on Windows,
+/// working directory, and `ProcessEnv` applied.
+pub fn build_direct_command(
+    cmd_name: &str,
+    args: &[String],
+    current_dir: &Path,
+    env: &ProcessEnv,
+) -> Command {
+    #[cfg(windows)]
+    let mut cmd = match resolve_windows_executable(cmd_name, current_dir, env) {
+        Some(ResolvedWinCmd::Direct(path)) => {
+            let mut c = Command::new(path);
+            c.args(args);
+            c
+        }
+        Some(ResolvedWinCmd::PowerShellScript(path)) => {
+            let mut c = Command::new(find_powershell_host(env));
+            c.args(["-NoProfile", "-File"]).arg(path).args(args);
+            c
+        }
+        None => {
+            let mut c = Command::new(cmd_name);
+            c.args(args);
+            c
+        }
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new(cmd_name);
+        c.args(args);
+        c
+    };
+    cmd.current_dir(current_dir);
+    env.apply_to(&mut cmd);
+    cmd
+}
+
 #[cfg(unix)]
 fn set_new_process_group(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
@@ -177,12 +373,8 @@ pub fn execute_external_tailed_with_env(
     let cmd_name = &parts[0];
     let args = &parts[1..];
 
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args)
-        .current_dir(current_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    env.apply_to(&mut cmd);
+    let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     restore_sigint_in_child(&mut cmd);
 
     let mut child = match cmd.spawn() {
@@ -392,13 +584,10 @@ pub fn spawn_external_chained_with_env(
 
     // Direct spawn — chain only works with direct executables on PATH.
     // If the command isn't found, the error propagates (no string fallback).
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args)
-        .current_dir(current_dir)
-        .stdin(Stdio::from(stdin_source)) // OS pipe: prev stdout → this stdin
+    let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
+    cmd.stdin(Stdio::from(stdin_source)) // OS pipe: prev stdout → this stdin
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    env.apply_to(&mut cmd);
 
     restore_sigint_in_child(&mut cmd);
     let child = cmd.spawn().map_err(not_started)?;
@@ -477,13 +666,10 @@ fn try_spawn_background(
     current_dir: &Path,
     env: &ProcessEnv,
 ) -> Result<Child> {
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args)
-        .current_dir(current_dir)
-        .stdin(Stdio::null())
+    let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    env.apply_to(&mut cmd);
     #[cfg(unix)]
     set_new_process_group(&mut cmd);
     restore_sigint_in_child(&mut cmd);
@@ -582,12 +768,9 @@ pub fn spawn_external_stream_with_stderr_file(
     let cmd_name = &parts[0];
     let args = &parts[1..];
 
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args)
-        .current_dir(current_dir)
-        .stdout(Stdio::piped())
+    let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
+    cmd.stdout(Stdio::piped())
         .stderr(Stdio::from(stderr_file));
-    env.apply_to(&mut cmd);
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -607,9 +790,7 @@ fn spawn_with_mode_direct(
     mode: StreamCapture,
     env: &ProcessEnv,
 ) -> Result<ExternalStream> {
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args).current_dir(current_dir);
-    env.apply_to(&mut cmd);
+    let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
     match mode {
         StreamCapture::Stdout => {
             cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
@@ -654,13 +835,10 @@ pub fn execute_external_complete_with_env(
     let cmd_name = &parts[0];
     let args = &parts[1..];
 
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args)
-        .current_dir(current_dir)
-        .stdin(Stdio::null())
+    let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    env.apply_to(&mut cmd);
     restore_sigint_in_child(&mut cmd);
 
     let output = match cmd.output() {
@@ -751,12 +929,8 @@ fn try_spawn_command_impl(
     stdin_data: Option<&str>,
     env: &ProcessEnv,
 ) -> Result<ExternalStream> {
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args)
-        .current_dir(current_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    env.apply_to(&mut cmd);
+    let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
 
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());
@@ -850,12 +1024,8 @@ fn try_execute_command(
     env: &ProcessEnv,
 ) -> Result<Option<String>> {
     if capture_output {
-        let mut cmd = Command::new(cmd_name);
-        cmd.args(args)
-            .current_dir(current_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        env.apply_to(&mut cmd);
+        let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         restore_sigint_in_child(&mut cmd);
         let output = cmd.output().map_err(not_started)?;
 
@@ -872,9 +1042,7 @@ fn try_execute_command(
             Err(miette!("Command failed: {}", stderr.trim()))
         }
     } else {
-        let mut cmd = Command::new(cmd_name);
-        cmd.args(args).current_dir(current_dir);
-        env.apply_to(&mut cmd);
+        let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
         restore_sigint_in_child(&mut cmd);
         let status = cmd.status().map_err(not_started)?;
 
@@ -1421,9 +1589,7 @@ pub fn execute_external_foreground_with_env(
     let cmd_name = &parts[0];
     let args = &parts[1..];
 
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args).current_dir(current_dir);
-    env.apply_to(&mut cmd);
+    let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
     prepare_foreground_child(&mut cmd);
 
     match cmd.spawn() {
@@ -1475,12 +1641,8 @@ pub fn execute_external_tailed_suspendable_with_env(
     let cmd_name = &parts[0];
     let args = &parts[1..];
 
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args)
-        .current_dir(current_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    env.apply_to(&mut cmd);
+    let mut cmd = build_direct_command(cmd_name, args, current_dir, env);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     prepare_foreground_child(&mut cmd);
 
     let mut child = match cmd.spawn() {
@@ -1776,5 +1938,61 @@ mod tests {
             &["a; rm -rf /".into(), "$(id)".into(), "it's".into()],
         );
         assert_eq!(sh, "echo 'a; rm -rf /' '$(id)' 'it'\\''s'");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plan104_windows_pathext_and_session_path_resolution() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ash-p104-ext-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let shim = tmp_dir.join("ash_test_shim.cmd");
+        std::fs::write(&shim, "@echo hello-from-cmd %1\r\n").unwrap();
+        let ps1 = tmp_dir.join("ash_test_script.ps1");
+        std::fs::write(&ps1, "Write-Output 'hi'\r\n").unwrap();
+
+        let env = ProcessEnv {
+            set: vec![("PATH".to_string(), tmp_dir.to_string_lossy().to_string())],
+            remove: Vec::new(),
+        };
+
+        let resolved_cmd = resolve_windows_executable("ash_test_shim", &tmp_dir, &env);
+        match resolved_cmd {
+            Some(ResolvedWinCmd::Direct(p)) => {
+                assert!(
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(&shim.to_string_lossy()),
+                    "expected {:?}, got {:?}",
+                    shim,
+                    p
+                );
+            }
+            other => panic!("expected Direct, got {:?}", other),
+        }
+
+        let resolved_ps1 = resolve_windows_executable("ash_test_script", &tmp_dir, &env);
+        match resolved_ps1 {
+            Some(ResolvedWinCmd::PowerShellScript(p)) => {
+                assert!(
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(&ps1.to_string_lossy()),
+                    "expected {:?}, got {:?}",
+                    ps1,
+                    p
+                );
+            }
+            other => panic!("expected PowerShellScript, got {:?}", other),
+        }
+
+        let out = execute_external_with_env("ash_test_shim world", &tmp_dir, true, &env)
+            .expect("session PATH .cmd should execute cleanly");
+        assert_eq!(out.as_deref(), Some("hello-from-cmd world"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

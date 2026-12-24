@@ -358,6 +358,16 @@ impl Shell {
 
             // ── Phase 0.5: User-defined structured `def` command ──
             if !force_external {
+                if cmd_name == "type" {
+                    let out = self.cmd_type(&args_vec)?.unwrap_or_default();
+                    let pipe = Some(AtomPipeline::text(out));
+                    self.pending_pipe_statuses.push((None, self.last_exit_code));
+                    if is_last {
+                        finish_last_stage!(pipe);
+                    }
+                    input_pipeline = pipe;
+                    continue;
+                }
                 if let Some(def) = self.custom_defs.get(cmd_name).cloned() {
                     let input = input_pipeline.take().unwrap_or_else(AtomPipeline::empty);
                     self.set_pipeline_last(is_last);
@@ -655,6 +665,11 @@ impl Shell {
 
     /// Change the current directory
     pub fn cd(&mut self, path: &str) -> Result<()> {
+        #[cfg(windows)]
+        if let Some(drive) = windows_drive_letter(&self.current_dir) {
+            self.drive_cwds.insert(drive, self.current_dir.clone());
+        }
+
         let new_dir = if path == "-" {
             // Handle cd - (swap to previous dir)
             if let Some(prev) = &self.previous_dir {
@@ -662,6 +677,28 @@ impl Shell {
                 prev.clone()
             } else {
                 miette::bail!("cd: oldpwd not set");
+            }
+        } else if {
+            #[cfg(windows)]
+            {
+                is_bare_windows_drive(path).is_some()
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        } {
+            #[cfg(windows)]
+            {
+                let drive = is_bare_windows_drive(path).unwrap();
+                self.drive_cwds
+                    .get(&drive)
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from(format!("{drive}:\\")))
+            }
+            #[cfg(not(windows))]
+            {
+                unreachable!()
             }
         } else if path.starts_with('/') {
             PathBuf::from(path)
@@ -713,6 +750,10 @@ impl Shell {
             self.previous_dir = Some(self.current_dir.clone());
             let old_dir = self.current_dir.clone();
             self.current_dir = canonical.clone();
+            #[cfg(windows)]
+            if let Some(drive) = windows_drive_letter(&canonical) {
+                self.drive_cwds.insert(drive, canonical.clone());
+            }
             // Update OS state (so Prompt and child processes see it)
             std::env::set_current_dir(&canonical).into_diagnostic()?;
             // Notify git cache: sync refresh + start filesystem watcher
@@ -743,10 +784,16 @@ impl Shell {
         }
 
         // 1. Auto keywords (strongest signal).
-        for kw in ["fn ", "let ", "mut ", "const ", "use ", "type ", "enum "] {
+        // `type ` is shared between AutoLang type declarations and the shell
+        // `type` builtin, so only treat `type ...` as Auto when it looks like a
+        // declaration (`type Point { ... }`, `type Alias = ...`, etc.).
+        for kw in ["fn ", "let ", "mut ", "const ", "use ", "enum "] {
             if trimmed.starts_with(kw) {
                 return true;
             }
+        }
+        if looks_like_auto_type_decl(trimmed) {
+            return true;
         }
 
         // 2. Known Auto function call: name(...)
@@ -803,10 +850,13 @@ impl Shell {
     pub(super) fn is_likely_genuine_auto(&self, input: &str) -> bool {
         let trimmed = input.trim();
         // Keyword-prefixed code is definitely Auto — don't fallback.
-        for kw in ["fn ", "let ", "mut ", "const ", "use ", "type ", "enum "] {
+        for kw in ["fn ", "let ", "mut ", "const ", "use ", "enum "] {
             if trimmed.starts_with(kw) {
                 return true;
             }
+        }
+        if looks_like_auto_type_decl(trimmed) {
+            return true;
         }
         // Known Auto function call is definitely Auto.
         if self.is_function_call(trimmed) {
@@ -822,11 +872,11 @@ impl Shell {
         if let Some(paren_pos) = input.find('(') {
             if input.ends_with(')') {
                 let func_name = input[..paren_pos].trim();
-                // Check if this is a registered Auto function or builtin.
-                // Builtins must be recognized here too: without this,
-                // `print("hello")` fell through auto-detection to the Shell
-                // path (PowerShell tried to run `print(hello)`).
-                return self.has_auto_function(func_name)
+        // Check if this is a registered Auto function or builtin.
+        // Builtins must be recognized here too: without this,
+        // `print("hello")` fell through auto-detection to the Shell
+        // path (PowerShell tried to run `print(hello)`).
+        return self.has_auto_function(func_name)
                     || auto_builtin_names().contains(func_name);
             }
         }
@@ -874,4 +924,21 @@ impl Shell {
         self.execute_auto(code)
     }
 
+}
+
+/// Distinguish AutoLang `type` declarations (`type Point { ... }`, `type A = ...`)
+/// from the shell `type` builtin (`type ls`, `type -a echo`).
+fn looks_like_auto_type_decl(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("type ") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    if rest.starts_with('-') {
+        return false;
+    }
+    rest.contains('{')
+        || rest.contains('=')
+        || rest.contains(':')
+        || rest.contains(" is ")
+        || rest.contains(" as ")
 }

@@ -331,31 +331,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Interactive REPL (with optional login mode)
-    if login_mode {
-        // Login shell: source /etc/profile, then ~/.ash_profile or ~/.ashrc
-        #[cfg(unix)]
-        {
-            let etc_profile = std::path::Path::new("/etc/profile");
-            if etc_profile.exists() {
-                // Best-effort: source /etc/profile via external shell
-                let _ = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg("source /etc/profile 2>/dev/null && env")
-                    .output()
-                    .ok();
-            }
-        }
-    }
-
     println!("AutoShell v0.1.0");
     println!("Type 'exit' or press Ctrl+D to exit");
     println!();
 
-    let mut repl = ash::frontend::Repl::with_script_engine_and_private(
+    let mut repl = ash::frontend::Repl::with_options(
         script_engine,
         policy,
         private_mode,
+        login_mode,
     )?;
     repl.run()?;
     let exit_code = repl.exit_code();

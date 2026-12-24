@@ -1,4 +1,4 @@
-# install.ps1 — install ash on Windows (Plan 035 M3).
+﻿# install.ps1 — install ash on Windows (Plan 035 M3).
 #
 # PowerShell equivalent of install.sh. ash depends on two sibling repos
 # (auto-lang, auto-ai) via relative path deps in Cargo.toml, so this script
@@ -51,7 +51,7 @@ foreach ($repo in $repos) {
 
 # ── build & install ─────────────────────────────────────────────────────────
 Write-Host 'install: building ash (compiles auto-lang + auto-ai from source; a few minutes)'
-& cargo install --locked --path (Join-Path $tmp 'auto-shell\ash\auto-shell')
+& cargo install --locked --path (Join-Path $tmp 'auto-shell\ash\ash')
 if ($LASTEXITCODE -ne 0) {
     Write-Warning "install: cargo install failed. Temp clones left at $tmp for inspection."
     exit 1

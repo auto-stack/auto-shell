@@ -373,7 +373,7 @@ impl JobManager {
 
 // ── Platform-specific suspend/resume ────────────────────────
 
-mod platform {
+pub(crate) mod platform {
     #[cfg(unix)]
     use miette::miette;
     use miette::Result;

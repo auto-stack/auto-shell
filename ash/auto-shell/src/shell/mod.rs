@@ -163,6 +163,8 @@ pub(crate) enum AvCaptureError {
 
 pub struct Shell {
     current_dir: PathBuf,
+    #[cfg(windows)]
+    drive_cwds: HashMap<char, PathBuf>,
     vars: ShellVars,
     av_session: Rc<AvSession>,
     pub(crate) av_prepared_cache: crate::script_engine_av::PreparedSessionCache,
@@ -438,6 +440,9 @@ impl ShellContext for Shell {
     fn process_env(&self) -> ash_core::cmd::external::ProcessEnv {
         Shell::process_env(self)
     }
+    fn get_env_var(&self, key: &str) -> Option<String> {
+        Shell::get_env_var(self, key)
+    }
 }
 
 impl Shell {
@@ -582,9 +587,28 @@ impl Shell {
         // set_policy — see canon_writable_roots).
         let writable_roots_canon = Self::canon_writable_roots(&policy);
 
+        let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        #[cfg(windows)]
+        let drive_cwds = {
+            let mut map = HashMap::new();
+            if let Some(drive) = windows_drive_letter(&current_dir) {
+                map.insert(drive, current_dir.clone());
+            }
+            map
+        };
+        let mut vars = ShellVars::new();
+        let next_shlvl = std::env::var("SHLVL")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .saturating_add(1);
+        vars.set_env("SHLVL".to_string(), next_shlvl.to_string());
+
         let shell = Self {
-            current_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
-            vars: ShellVars::new(),
+            current_dir,
+            #[cfg(windows)]
+            drive_cwds,
+            vars,
             av_session: Rc::default(),
             av_prepared_cache: crate::script_engine_av::PreparedSessionCache::default(),
             av_cancel: None,
@@ -807,9 +831,12 @@ impl Shell {
         }
     }
 
-    /// PLAN-089: read an environment variable from the shell's view (including process env).
+    /// PLAN-089 / PLAN-104: read an environment variable from the shell's view
+    /// (session env vars, universal vars, then inherited process env).
     pub fn get_env_var(&self, key: &str) -> Option<String> {
-        self.vars.get_env(key)
+        self.vars
+            .get_env(key)
+            .or_else(|| self.universal_vars.get(key))
     }
 
     /// PLAN-089: collect all built-in / registered / AutoLang builtin command names
@@ -827,7 +854,8 @@ impl Shell {
             "unset", "use", "jobs", "fg", "bg", "suspend", "history",
             "up", "u", "b", "pushd", "popd", "dirs", "hook", "config",
             "bind", "completions", "def", "env", "path", "with", "type",
-            "which", "l", "command",
+            "which", "l", "command", "true", "false", "kill", "read",
+            "time", "eval", "exec",
         ] {
             names.insert(name.to_string());
         }
@@ -1022,6 +1050,9 @@ impl Shell {
         if crate::cmd::builtin::is_legacy_builtin(cmd_name) {
             return false;
         }
+        if matches!(cmd_name, "true" | "false" | "type" | "read" | "time" | "eval") {
+            return false;
+        }
         if self.has_auto_function(cmd_name) || self.custom_defs.contains_key(cmd_name) {
             return false;
         }
@@ -1139,6 +1170,23 @@ impl Shell {
         // Plan 309 Task 2.4: Arithmetic expansion $(( ))
         let expanded = expand_arithmetic(&expanded);
 
+        // PLAN-104: top-level `time <cmd...>` times the full pipeline/chain
+        // when no top-level `&&`, `||`, or `;` splits `time` from a later statement.
+        if trimmed == "time" {
+            return self.cmd_time("");
+        }
+        if let Some(rest) = trimmed.strip_prefix("time") {
+            if rest.starts_with(|c: char| c.is_whitespace()) {
+                let segs = parse_chain(trimmed);
+                let has_chain = segs
+                    .iter()
+                    .any(|s| matches!(s.op, Some(ChainOp::And | ChainOp::Or | ChainOp::Seq)));
+                if !has_chain {
+                    return self.cmd_time(rest);
+                }
+            }
+        }
+
         // Plan 302 Step 1.4: Expand aliases (only first word of each segment)
         let expanded = self.expand_aliases(&expanded);
 
@@ -1180,6 +1228,15 @@ impl Shell {
         let parsed = ash_core::parser::quote::parse_args(expanded);
         let parts: Vec<&str> = parsed.iter().map(String::as_str).collect();
         if let Some(&first) = parts.first() {
+            #[cfg(windows)]
+            if parts.len() == 1
+                && is_bare_windows_drive(first).is_some()
+                && !expanded.contains('>')
+                && !expanded.contains('<')
+            {
+                self.cd(first)?;
+                return Ok(None);
+            }
             match first {
                 "set" | "export" | "unset" => return self.execute_var_command(&parts),
                 "env" | "env.path" if !expanded.contains('>') && !expanded.contains('<') => {
@@ -1193,6 +1250,28 @@ impl Shell {
                 }
                 "up" | "u" => return self.execute_up_command(&parts),
                 "b" => return self.execute_bookmark_command(&parts),
+                "true" if !expanded.contains('>') && !expanded.contains('<') => {
+                    self.last_exit_code = 0;
+                    return Ok(None);
+                }
+                "false" if !expanded.contains('>') && !expanded.contains('<') => {
+                    self.last_exit_code = 1;
+                    return Ok(None);
+                }
+                "read" => return self.cmd_read(&parts[1..]),
+                "time" => {
+                    let rest = expanded
+                        .trim_start()
+                        .strip_prefix("time")
+                        .unwrap_or("")
+                        .trim_start();
+                    return self.cmd_time(rest);
+                }
+                "eval" => return self.cmd_eval(&parts[1..]),
+                "exec" => {
+                    let owned: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                    return self.cmd_exec(&owned);
+                }
                 _ => {}
             }
         }
@@ -1303,6 +1382,24 @@ impl Shell {
         // If there are redirects AND it's an external command, use redirect-aware execution
         if let Some(ref redir) = redirect {
             if !force_external {
+                if cmd_name == "type" {
+                    let out = self.cmd_type(args)?.unwrap_or_default();
+                    if redir.stdout.is_some() {
+                        self.apply_output_redirect(&out, redir)?;
+                        return Ok(None);
+                    }
+                    return Ok(Some(out));
+                }
+                if cmd_name == "kill" {
+                    let out = self.cmd_kill(args)?;
+                    if let Some(ref s) = out {
+                        if redir.stdout.is_some() {
+                            self.apply_output_redirect(s, redir)?;
+                            return Ok(None);
+                        }
+                    }
+                    return Ok(out);
+                }
                 // For registry/builtin/auto commands: execute normally, then write output to file
                 self.set_pipeline_last(false); // redirect target is a file, not terminal
                 if let Some(cmd) = self.registry.get(cmd_name) {
@@ -1360,6 +1457,12 @@ impl Shell {
 
         // No redirects — normal execution path
         if !force_external {
+            if cmd_name == "type" {
+                return self.cmd_type(args);
+            }
+            if cmd_name == "kill" {
+                return self.cmd_kill(args);
+            }
             // Check user-defined structured `def` commands first
             if let Some(def) = self.custom_defs.get(cmd_name).cloned() {
                 self.set_pipeline_last(true);
@@ -1528,7 +1631,6 @@ impl Shell {
         redirect: &Redirect,
     ) -> Result<Option<String>> {
         use std::fs::File;
-        use std::process::Command;
 
         let parts = crate::parser::quote::parse_args(clean_input);
         if parts.is_empty() {
@@ -1538,9 +1640,12 @@ impl Shell {
         let cmd_name = &parts[0];
         let args = &parts[1..];
 
-        let mut cmd = Command::new(cmd_name);
-        cmd.args(args).current_dir(&self.current_dir);
-        self.process_env().apply_to(&mut cmd);
+        let mut cmd = ash_core::cmd::external::build_direct_command(
+            cmd_name,
+            args,
+            &self.current_dir,
+            &self.process_env(),
+        );
 
         // stdin redirect: < file
         if let Some(ref path) = redirect.stdin {
@@ -3324,6 +3429,34 @@ pub(super) fn strip_force_external_prefix(input: &str) -> &str {
         }
     }
     trimmed
+}
+
+#[cfg(windows)]
+pub(super) fn is_bare_windows_drive(s: &str) -> Option<char> {
+    let bytes = s.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn windows_drive_letter(path: &std::path::Path) -> Option<char> {
+    use std::path::{Component, Prefix};
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        return match prefix.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some((d as char).to_ascii_uppercase()),
+            _ => None,
+        };
+    }
+    let s = path.to_str()?;
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some((bytes[0] as char).to_ascii_uppercase())
+    } else {
+        None
+    }
 }
 
 mod builtins;

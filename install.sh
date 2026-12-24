@@ -54,9 +54,9 @@ done
 
 # ── build & install ─────────────────────────────────────────────────────────
 # Path deps resolve in the sibling layout:
-#   auto-shell/ash/auto-shell → ../../../auto-lang/... , ../../../auto-ai/... , ../../ash-core
+#   auto-shell/ash/ash → ../../../auto-lang/... , ../../../auto-ai/... , ../../ash-core
 echo "install: building ash (this compiles auto-lang + auto-ai from source; a few minutes)"
-if ! cargo install --locked --path "$TMPDIR/auto-shell/ash/auto-shell"; then
+if ! cargo install --locked --path "$TMPDIR/auto-shell/ash/ash"; then
     echo "install: cargo install failed." >&2
     echo "  the temp clones were left for inspection at: $TMPDIR" >&2
     trap - EXIT  # don't auto-clean on failure so the user can retry/debug

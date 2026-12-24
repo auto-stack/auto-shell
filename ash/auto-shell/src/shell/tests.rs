@@ -1242,4 +1242,180 @@
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn plan104_shlvl_initialized_and_incremented() {
+        let inherited = std::env::var("SHLVL")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let shell = Shell::new();
+        let shlvl: u32 = shell
+            .get_env_var("SHLVL")
+            .expect("SHLVL must be set")
+            .parse()
+            .expect("SHLVL must be numeric");
+        assert!(shlvl >= 1);
+        assert_eq!(shlvl, inherited.saturating_add(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plan104_windows_drive_helpers_and_switch() {
+        assert_eq!(is_bare_windows_drive("D:"), Some('D'));
+        assert_eq!(is_bare_windows_drive("d:"), Some('D'));
+        assert_eq!(is_bare_windows_drive("D:\\foo"), None);
+        assert_eq!(is_bare_windows_drive("cd"), None);
+
+        let mut shell = Shell::new();
+        let start = shell.pwd();
+        let drive = windows_drive_letter(&start).expect("cwd should have drive letter");
+        shell
+            .execute(&format!("{drive}:"))
+            .expect("switching to current drive should succeed");
+        assert_eq!(shell.pwd(), start);
+    }
+
+    #[test]
+    fn plan104_which_reads_session_path() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p104-which");
+        #[cfg(windows)]
+        let (cmd_name, file_name, body) = ("ash_p104_tool", "ash_p104_tool.cmd", "@echo ok\r\n");
+        #[cfg(unix)]
+        let (cmd_name, file_name, body) = ("ash_p104_tool", "ash_p104_tool", "#!/bin/sh\necho ok\n");
+        let bin = dir.join(file_name);
+        std::fs::write(&bin, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+        }
+
+        shell
+            .execute(&format!("env.path pre \"{}\"", dir.display()))
+            .unwrap();
+        let out = shell
+            .execute(&format!("which {cmd_name}"))
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            out.contains("ash_p104_tool"),
+            "expected which to find session PATH binary, got {out:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan104_true_and_false_chain_semantics() {
+        let mut shell = Shell::new();
+        assert!(shell.execute("true").unwrap().is_none());
+        assert_eq!(shell.last_exit_code(), 0);
+
+        assert!(shell.execute("false").unwrap().is_none());
+        assert_eq!(shell.last_exit_code(), 1);
+
+        let res = shell.execute("false && echo should_not_run").unwrap();
+        assert_eq!(shell.last_exit_code(), 1);
+        assert!(res.is_none());
+
+        shell.execute("false || echo fallback_ran").unwrap();
+        assert_eq!(shell.last_exit_code(), 0);
+
+        shell.execute("false; echo after_seq").unwrap();
+        assert_eq!(shell.last_exit_code(), 0);
+    }
+
+    #[test]
+    fn plan104_type_builtin_and_auto_type_decl_coexist() {
+        let mut shell = Shell::new();
+        assert!(shell.is_auto_expression("type Point { x int }"));
+        assert!(shell.is_auto_expression("type Alias = int"));
+        assert!(!shell.is_auto_expression("type ls"));
+        assert!(!shell.is_auto_expression("type -a echo"));
+
+        shell.execute("alias ll=ls").unwrap();
+        let ll_out = shell.execute("type ll").unwrap().unwrap_or_default();
+        assert!(ll_out.contains("aliased to `ls`"), "got: {ll_out}");
+
+        let all_out = shell.execute("type -a ll").unwrap().unwrap_or_default();
+        assert!(all_out.contains("aliased to `ls`"), "got: {all_out}");
+
+        let ls_out = shell.execute("type ls").unwrap().unwrap_or_default();
+        assert!(ls_out.contains("shell builtin"), "got: {ls_out}");
+
+        let miss = shell
+            .execute("type nonexistent_xyz_104")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(miss.contains("not found"), "got: {miss}");
+        assert_eq!(shell.last_exit_code(), 1);
+    }
+
+    #[test]
+    fn plan104_read_from_reader_and_eof() {
+        let mut shell = Shell::new();
+        let mut r1 = std::io::Cursor::new(b"hello\n".as_slice());
+        shell.read_from_reader(&[], &mut r1).unwrap();
+        assert_eq!(shell.last_exit_code(), 0);
+        assert_eq!(shell.vars.get_local("REPLY").map(String::as_str), Some("hello"));
+
+        let mut r2 = std::io::Cursor::new(b"alice\r\n".as_slice());
+        shell
+            .read_from_reader(&["-p", "Name: ", "myvar"], &mut r2)
+            .unwrap();
+        assert_eq!(shell.last_exit_code(), 0);
+        assert_eq!(shell.vars.get_local("myvar").map(String::as_str), Some("alice"));
+
+        let mut r3 = std::io::Cursor::new(b"".as_slice());
+        shell.read_from_reader(&["eofvar"], &mut r3).unwrap();
+        assert_eq!(shell.last_exit_code(), 1);
+    }
+
+    #[test]
+    fn plan104_time_and_eval_builtins() {
+        let mut shell = Shell::new();
+        let timed = shell
+            .execute("time echo timed_ok")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(timed.contains("timed_ok"), "got: {timed:?}");
+        assert_eq!(shell.last_exit_code(), 0);
+
+        let evaled = shell
+            .execute("eval \"echo eval_ok\"")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(evaled.contains("eval_ok"), "got: {evaled:?}");
+        assert_eq!(shell.last_exit_code(), 0);
+    }
+
+    #[test]
+    fn plan104_exec_respects_no_exec_policy() {
+        let mut shell = Shell::new();
+        shell.set_policy(ash_core::security::SecurityPolicy {
+            no_exec: true,
+            ..Default::default()
+        });
+        let res = shell.execute_for_agent("exec echo hi", false, true);
+        let err = res.expect_err("exec must be blocked under --no-exec");
+        assert!(
+            err.to_string().contains("no-exec") || err.to_string().contains("disabled"),
+            "unexpected denial reason: {err}"
+        );
+        assert_eq!(shell.last_exit_code(), 1);
+        assert!(!shell.script_exit_requested());
+    }
+
+    #[test]
+    fn plan104_kill_validation() {
+        let mut shell = Shell::new();
+        assert!(shell.execute("kill").is_err());
+        assert!(shell.execute("kill -BOGUS 999999").is_err());
+        let out = shell.execute("kill %99999").unwrap().unwrap_or_default();
+        assert_eq!(shell.last_exit_code(), 1);
+        assert!(!out.is_empty());
+    }
+
     
