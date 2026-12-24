@@ -1,4 +1,4 @@
-﻿# install.ps1 — install ash on Windows (Plan 035 M3).
+# install.ps1 — install ash on Windows (Plan 035 M3).
 #
 # PowerShell equivalent of install.sh. ash depends on two sibling repos
 # (auto-lang, auto-ai) via relative path deps in Cargo.toml, so this script

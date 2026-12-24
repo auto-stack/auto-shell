@@ -85,12 +85,6 @@ impl GitCache {
         }
     }
 
-    /// Update the cache with new data.
-    fn set(&self, cwd: PathBuf, info: Option<GitInfo>) {
-        let mut guard = self.data.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = info.map(|i| (cwd, i));
-    }
-
     /// Set the active cwd for staleness checks.
     fn set_latest_cwd(&self, cwd: Option<PathBuf>) {
         *self.latest_cwd.lock().unwrap_or_else(|p| p.into_inner()) = cwd;
@@ -181,7 +175,9 @@ impl GitCache {
     }
 }
 
-/// Coalesced single-flight refresh worker with lost-wakeup protection.
+/// Coalesced single-flight refresh worker with SeqCst lost-wakeup protection
+/// (required on weakly-ordered ARM64 macOS/Linux) and strict lock ordering
+/// (`latest_cwd` -> `data`) to prevent stale overwrites after a fast `cd`.
 fn schedule_refresh_worker(
     data: Arc<Mutex<Option<(PathBuf, GitInfo)>>>,
     latest_cwd: Arc<Mutex<Option<PathBuf>>>,
@@ -189,9 +185,9 @@ fn schedule_refresh_worker(
     pending: Arc<AtomicBool>,
     initial_debounce_ms: u64,
 ) {
-    pending.store(true, Ordering::Release);
+    pending.store(true, Ordering::SeqCst);
     if in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
         return;
@@ -203,7 +199,7 @@ fn schedule_refresh_worker(
             if debounce_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(debounce_ms));
             }
-            pending.store(false, Ordering::Release);
+            pending.store(false, Ordering::SeqCst);
 
             let target = latest_cwd
                 .lock()
@@ -211,28 +207,25 @@ fn schedule_refresh_worker(
                 .clone();
             if let Some(target_cwd) = target {
                 let info = discover_git_info_sync(&target_cwd);
-                // Only store if cwd has not moved while git status was running.
-                let still_current = latest_cwd
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .as_deref()
-                    == Some(target_cwd.as_path());
-                if still_current {
-                    let mut guard = data.lock().unwrap_or_else(|p| p.into_inner());
-                    *guard = info.map(|i| (target_cwd, i));
+                // Hold `latest_cwd` while writing `data` (lock order: latest_cwd -> data)
+                // so a concurrent `on_directory_changed` cannot be overwritten by stale data.
+                let latest_guard = latest_cwd.lock().unwrap_or_else(|p| p.into_inner());
+                if latest_guard.as_deref() == Some(target_cwd.as_path()) {
+                    let mut data_guard = data.lock().unwrap_or_else(|p| p.into_inner());
+                    *data_guard = info.map(|i| (target_cwd, i));
                 }
             }
 
-            if pending.load(Ordering::Acquire) {
+            if pending.load(Ordering::SeqCst) {
                 debounce_ms = WATCHER_DEBOUNCE_MS;
                 continue;
             }
-            in_flight.store(false, Ordering::Release);
-            // Lost-wakeup guard: if a new request arrived right before clearing `in_flight`,
-            // try to re-acquire and continue instead of dropping the update.
-            if pending.load(Ordering::Acquire)
+            in_flight.store(false, Ordering::SeqCst);
+            // SeqCst lost-wakeup guard: if a new request arrived right before clearing
+            // `in_flight`, re-acquire and continue instead of dropping the update.
+            if pending.load(Ordering::SeqCst)
                 && in_flight
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
             {
                 debounce_ms = WATCHER_DEBOUNCE_MS;
@@ -253,17 +246,32 @@ pub fn on_directory_changed(cwd: PathBuf) {
     if find_git_dir(&cwd).is_some() {
         // Instant branch name only (zero subprocesses, microseconds).
         let fast_info = discover_git_branch_fast(&cwd);
-        GIT_CACHE.set(cwd.clone(), fast_info);
-        GIT_CACHE.set_latest_cwd(Some(cwd.clone()));
+        {
+            let mut latest_guard = GIT_CACHE
+                .latest_cwd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *latest_guard = Some(cwd.clone());
+            let mut data_guard = GIT_CACHE.data.lock().unwrap_or_else(|p| p.into_inner());
+            *data_guard = fast_info.map(|i| (cwd.clone(), i));
+        }
         // Start watching .git for future changes
         GIT_CACHE.start_watch(cwd.clone());
         // Full porcelain status + ahead/behind asynchronously
         GIT_CACHE.schedule_refresh(cwd, 0);
     } else {
-        // Not a git repo — clear cache and stop watching
-        GIT_CACHE.set_latest_cwd(None);
+        // Not a git repo — clear cache under consistent lock order (latest_cwd -> data)
+        // and stop watching.
+        {
+            let mut latest_guard = GIT_CACHE
+                .latest_cwd
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *latest_guard = None;
+            let mut data_guard = GIT_CACHE.data.lock().unwrap_or_else(|p| p.into_inner());
+            data_guard.take();
+        }
         GIT_CACHE.stop_watch();
-        GIT_CACHE.data.lock().unwrap_or_else(|p| p.into_inner()).take();
     }
 }
 
@@ -581,7 +589,44 @@ mod tests {
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
-        assert!(!in_flight.load(Ordering::Acquire));
+        assert!(!in_flight.load(Ordering::SeqCst));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn plan104_stale_cwd_does_not_overwrite_newer_cache() {
+        let base = std::env::temp_dir().join(format!(
+            "ash-p104-git-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        let new_git = new_dir.join(".git");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_git).unwrap();
+        std::fs::write(new_git.join("HEAD"), "ref: refs/heads/new-branch\n").unwrap();
+        let data = Arc::new(Mutex::new(Some((
+            old_dir.clone(),
+            GitInfo {
+                branch: "old-branch".into(),
+                status: GitStatus::default(),
+                root: old_dir.clone(),
+            },
+        ))));
+        let latest_cwd = Arc::new(Mutex::new(Some(new_dir.clone())));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicBool::new(false));
+
+        schedule_refresh_worker(data.clone(), latest_cwd.clone(), in_flight.clone(), pending, 0);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let guard = data.lock().unwrap();
+        assert_eq!(guard.as_ref().map(|(p, _)| p.as_path()), Some(new_dir.as_path()));
+        assert_eq!(guard.as_ref().map(|(_, info)| info.branch.as_str()), Some("new-branch"));
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

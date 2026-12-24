@@ -872,11 +872,11 @@ impl Shell {
         if let Some(paren_pos) = input.find('(') {
             if input.ends_with(')') {
                 let func_name = input[..paren_pos].trim();
-        // Check if this is a registered Auto function or builtin.
-        // Builtins must be recognized here too: without this,
-        // `print("hello")` fell through auto-detection to the Shell
-        // path (PowerShell tried to run `print(hello)`).
-        return self.has_auto_function(func_name)
+                // Check if this is a registered Auto function or builtin.
+                // Builtins must be recognized here too: without this,
+                // `print("hello")` fell through auto-detection to the Shell
+                // path (PowerShell tried to run `print(hello)`).
+                return self.has_auto_function(func_name)
                     || auto_builtin_names().contains(func_name);
             }
         }

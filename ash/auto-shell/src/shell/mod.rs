@@ -1135,6 +1135,31 @@ impl Shell {
             }
         }
 
+        // PLAN-104: top-level `time <cmd...>` runs BEFORE command/var substitution
+        // so `$(...)` and backticks execute exactly once inside the timer.
+        if trimmed == "time" {
+            let empty: Vec<String> = Vec::new();
+            if !self.check_policy_and_audit(trimmed, "time", &empty, false) {
+                return Ok(None);
+            }
+            return self.cmd_time("");
+        }
+        if let Some(rest) = trimmed.strip_prefix("time") {
+            if rest.starts_with(|c: char| c.is_whitespace()) {
+                let segs = parse_chain(trimmed);
+                let has_chain = segs
+                    .iter()
+                    .any(|s| matches!(s.op, Some(ChainOp::And | ChainOp::Or | ChainOp::Seq)));
+                if !has_chain {
+                    let args_vec: Vec<String> = rest.split_whitespace().map(str::to_string).collect();
+                    if !self.check_policy_and_audit(trimmed, "time", &args_vec, false) {
+                        return Ok(None);
+                    }
+                    return self.cmd_time(rest);
+                }
+            }
+        }
+
         // Plan 322: Locked mode overrides auto-detection.
         match self.locked_mode {
             Some(crate::repl_mode::InputMode::AutoScript) => {
@@ -1169,23 +1194,6 @@ impl Shell {
         let expanded = self.expand_variables(&expanded);
         // Plan 309 Task 2.4: Arithmetic expansion $(( ))
         let expanded = expand_arithmetic(&expanded);
-
-        // PLAN-104: top-level `time <cmd...>` times the full pipeline/chain
-        // when no top-level `&&`, `||`, or `;` splits `time` from a later statement.
-        if trimmed == "time" {
-            return self.cmd_time("");
-        }
-        if let Some(rest) = trimmed.strip_prefix("time") {
-            if rest.starts_with(|c: char| c.is_whitespace()) {
-                let segs = parse_chain(trimmed);
-                let has_chain = segs
-                    .iter()
-                    .any(|s| matches!(s.op, Some(ChainOp::And | ChainOp::Or | ChainOp::Seq)));
-                if !has_chain {
-                    return self.cmd_time(rest);
-                }
-            }
-        }
 
         // Plan 302 Step 1.4: Expand aliases (only first word of each segment)
         let expanded = self.expand_aliases(&expanded);
@@ -1251,15 +1259,33 @@ impl Shell {
                 "up" | "u" => return self.execute_up_command(&parts),
                 "b" => return self.execute_bookmark_command(&parts),
                 "true" if !expanded.contains('>') && !expanded.contains('<') => {
+                    let args_vec: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                    if !self.check_policy_and_audit(expanded, "true", &args_vec, false) {
+                        return Ok(None);
+                    }
                     self.last_exit_code = 0;
                     return Ok(None);
                 }
                 "false" if !expanded.contains('>') && !expanded.contains('<') => {
+                    let args_vec: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                    if !self.check_policy_and_audit(expanded, "false", &args_vec, false) {
+                        return Ok(None);
+                    }
                     self.last_exit_code = 1;
                     return Ok(None);
                 }
-                "read" => return self.cmd_read(&parts[1..]),
+                "read" => {
+                    let args_vec: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                    if !self.check_policy_and_audit(expanded, "read", &args_vec, false) {
+                        return Ok(None);
+                    }
+                    return self.cmd_read(&parts[1..]);
+                }
                 "time" => {
+                    let args_vec: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                    if !self.check_policy_and_audit(expanded, "time", &args_vec, false) {
+                        return Ok(None);
+                    }
                     let rest = expanded
                         .trim_start()
                         .strip_prefix("time")
@@ -1267,7 +1293,13 @@ impl Shell {
                         .trim_start();
                     return self.cmd_time(rest);
                 }
-                "eval" => return self.cmd_eval(&parts[1..]),
+                "eval" => {
+                    let args_vec: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
+                    if !self.check_policy_and_audit(expanded, "eval", &args_vec, false) {
+                        return Ok(None);
+                    }
+                    return self.cmd_eval(&parts[1..]);
+                }
                 "exec" => {
                     let owned: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
                     return self.cmd_exec(&owned);
@@ -1276,6 +1308,55 @@ impl Shell {
             }
         }
         self.execute_single_command(expanded)
+    }
+
+    /// Centralized security policy check + audit logging helper.
+    /// Returns `true` when execution may proceed, `false` when denied or dry-run.
+    pub(super) fn check_policy_and_audit(
+        &mut self,
+        raw_cmd: &str,
+        cmd_name: &str,
+        args: &[String],
+        is_external: bool,
+    ) -> bool {
+        match self.policy.check(cmd_name, args, is_external) {
+            Ok(ash_core::security::Decision::Allow) => {
+                self.policy.audit(&ash_core::security::AuditRecord {
+                    command: raw_cmd.trim().to_string(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    decision: "allowed".into(),
+                    exit_code: Some(self.last_exit_code),
+                    reason: None,
+                });
+                true
+            }
+            Ok(ash_core::security::Decision::DryRun) => {
+                eprintln!("[dry-run] would execute: {}", raw_cmd.trim());
+                self.policy.audit(&ash_core::security::AuditRecord {
+                    command: raw_cmd.trim().to_string(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    decision: "dry-run".into(),
+                    exit_code: Some(0),
+                    reason: None,
+                });
+                false
+            }
+            Err(e) => {
+                if !self.suppress_denial_print {
+                    eprintln!("Error: {e}");
+                }
+                self.last_exit_code = 1;
+                self.last_denial = Some(format!("{e}"));
+                self.policy.audit(&ash_core::security::AuditRecord {
+                    command: raw_cmd.trim().to_string(),
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    decision: "denied".into(),
+                    exit_code: Some(1),
+                    reason: Some(format!("{e}")),
+                });
+                false
+            }
+        }
     }
 
     /// Execute a single command (built-in, Auto function, or external)

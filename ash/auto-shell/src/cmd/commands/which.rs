@@ -109,12 +109,16 @@ pub(crate) fn find_in_path_with_env(
             .map(str::to_string)
             .or_else(|| std::env::var_os("PATHEXT").map(|v| v.to_string_lossy().to_string()))
             .unwrap_or_else(|| ".EXE;.CMD;.BAT;.COM".to_string());
-        pathext
+        let mut exts: Vec<String> = pathext
             .split(';')
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
-            .collect()
+            .collect();
+        if !exts.iter().any(|e| e.eq_ignore_ascii_case(".PS1")) {
+            exts.push(".PS1".to_string());
+        }
+        exts
     } else {
         vec![String::new()]
     };

@@ -1805,8 +1805,8 @@ impl Shell {
                     }
                 }
             } else if let Ok(pid) = target.parse::<u32>() {
-                if pid == 0 {
-                    messages.push(format!("kill: refusing to signal pid 0"));
+                if pid == 0 || pid > i32::MAX as u32 {
+                    messages.push(format!("kill: invalid pid: {pid}"));
                     had_error = true;
                     continue;
                 }
@@ -1909,22 +1909,28 @@ impl Shell {
         let exec_cmd = &args[0];
         let exec_args: Vec<String> = args[1..].to_vec();
         let raw_tail = args.join(" ");
+        let audit_cmd = format!("exec {raw_tail}");
         self.check_redirect_targets(&raw_tail)?;
 
-        match self.policy.check(exec_cmd, &exec_args, true) {
-            Ok(ash_core::security::Decision::Allow) => {}
-            Ok(ash_core::security::Decision::DryRun) => {
-                eprintln!("[dry-run] would exec: {raw_tail}");
-                return Ok(None);
+        // Check `exec` itself against explicit deny list and check target command as external.
+        if self.policy.deny.iter().any(|d| d == "exec") {
+            let reason = format!("security: command 'exec' is in deny list");
+            if !self.suppress_denial_print {
+                eprintln!("Error: {reason}");
             }
-            Err(e) => {
-                if !self.suppress_denial_print {
-                    eprintln!("Error: {e}");
-                }
-                self.last_exit_code = 1;
-                self.last_denial = Some(format!("{e}"));
-                return Ok(None);
-            }
+            self.last_exit_code = 1;
+            self.last_denial = Some(reason.clone());
+            self.policy.audit(&ash_core::security::AuditRecord {
+                command: audit_cmd,
+                timestamp: chrono::Utc::now().to_rfc3339(),
+                decision: "denied".into(),
+                exit_code: Some(1),
+                reason: Some(reason),
+            });
+            return Ok(None);
+        }
+        if !self.check_policy_and_audit(&audit_cmd, exec_cmd, &exec_args, true) {
+            return Ok(None);
         }
 
         let mut cmd = ash_core::cmd::external::build_direct_command(
@@ -2012,6 +2018,9 @@ fn parse_kill_signal(raw: &str) -> Result<KillSignal> {
 
 #[cfg(unix)]
 fn send_signal_to_pid(pid: u32, sig: KillSignal) -> Result<()> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        miette::bail!("invalid pid: {pid}");
+    }
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
@@ -2070,6 +2079,24 @@ fn send_signal_to_pid(pid: u32, sig: KillSignal) -> Result<()> {
     match sig {
         KillSignal::Stop => return crate::job::platform::suspend_pids(&[pid]),
         KillSignal::Cont => return crate::job::platform::resume_pids(&[pid]),
+        KillSignal::Number(0) => {
+            // Signal 0 checks whether the process exists without terminating it.
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            extern "system" {
+                fn OpenProcess(
+                    dwDesiredAccess: u32,
+                    bInheritHandle: i32,
+                    dwProcessId: u32,
+                ) -> *mut std::ffi::c_void;
+                fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+            }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                miette::bail!("{}", std::io::Error::last_os_error());
+            }
+            unsafe { CloseHandle(handle) };
+            return Ok(());
+        }
         _ => {}
     }
     const PROCESS_TERMINATE: u32 = 0x0001;

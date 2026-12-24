@@ -92,15 +92,15 @@ impl Repl {
         // highlighting and those commands are unavailable.
         shell.set_pager_hook(Box::new(crate::commands::TuiPagerHook));
         shell.register_commands(crate::commands::terminal_commands());
-        // Plan 309 Task 1.2 P4: apply persisted env from ~/.config/ash/env.at.
-        shell.load_env_persistence();
-
         // PLAN-104: Login shell initialization — import /etc/profile env (Unix)
-        // and source ~/.ash_profile before ~/.ashrc.
+        // BEFORE user-persisted env.at so user overrides win.
         if login_mode {
             #[cfg(unix)]
             import_unix_etc_profile(&mut shell);
         }
+
+        // Plan 309 Task 1.2 P4: apply persisted env from ~/.config/ash/env.at.
+        shell.load_env_persistence();
 
         // Plan 302 Step 4.2: Load ~/.config/ash.toml
         let shell_config = auto_shell::config::AshShellConfig::load();
@@ -2259,7 +2259,12 @@ mod read_recent_history_tests {
 #[cfg(any(unix, test))]
 fn parse_env_output_line(line: &str) -> Option<(String, String)> {
     let (key, val) = line.split_once('=')?;
-    if key.is_empty() || matches!(key, "PWD" | "OLDPWD" | "_" | "SHLVL") {
+    let mut chars = key.chars();
+    let valid_first = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_first || !valid_rest || matches!(key, "PWD" | "OLDPWD" | "_" | "SHLVL") {
         return None;
     }
     Some((key.to_string(), val.to_string()))
@@ -2304,5 +2309,7 @@ mod plan104_login_env_tests {
         assert_eq!(parse_env_output_line("SHLVL=3"), None);
         assert_eq!(parse_env_output_line("=noval"), None);
         assert_eq!(parse_env_output_line("noequals"), None);
+        assert_eq!(parse_env_output_line("1BAD=x"), None);
+        assert_eq!(parse_env_output_line("a-b=x"), None);
     }
 }

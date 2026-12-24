@@ -1272,7 +1272,10 @@
         shell
             .execute(&format!("{drive}:"))
             .expect("switching to current drive should succeed");
-        assert_eq!(shell.pwd(), start);
+        assert_eq!(
+            shell.pwd().canonicalize().unwrap(),
+            start.canonicalize().unwrap()
+        );
     }
 
     #[test]
@@ -1406,6 +1409,16 @@
         );
         assert_eq!(shell.last_exit_code(), 1);
         assert!(!shell.script_exit_requested());
+
+        // Explicit --deny exec and --deny eval must also block.
+        let mut shell2 = Shell::new();
+        shell2.set_policy(ash_core::security::SecurityPolicy {
+            deny: vec!["exec".into(), "eval".into()],
+            ..Default::default()
+        });
+        assert!(shell2.execute_for_agent("exec echo hi", false, true).is_err());
+        assert!(!shell2.script_exit_requested());
+        assert!(shell2.execute_for_agent("eval \"echo hi\"", false, true).is_err());
     }
 
     #[test]
@@ -1416,6 +1429,16 @@
         let out = shell.execute("kill %99999").unwrap().unwrap_or_default();
         assert_eq!(shell.last_exit_code(), 1);
         assert!(!out.is_empty());
+
+        // u32::MAX must be rejected rather than wrapping to Unix kill(-1, ...).
+        let wrap = shell.execute("kill 4294967295").unwrap().unwrap_or_default();
+        assert_eq!(shell.last_exit_code(), 1);
+        assert!(wrap.contains("invalid pid"), "got: {wrap}");
+
+        // Signal 0 checks existence without killing the current process.
+        let self_pid = std::process::id();
+        shell.execute(&format!("kill -0 {self_pid}")).unwrap();
+        assert_eq!(shell.last_exit_code(), 0);
     }
 
     
