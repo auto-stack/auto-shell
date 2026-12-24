@@ -12,7 +12,6 @@ use miette::Result;
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::pipeline_convert::{atom_to_pipeline_data, pipeline_data_to_atom};
 use crate::cmd::{Command, PipelineData, Signature};
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 
 pub struct OpenCommand;
@@ -79,7 +78,7 @@ fn resolve_path(arg: &str, shell: &dyn ShellContext) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::shell::Shell;
 
     #[test]
     fn open_nonexistent_file_errors() {

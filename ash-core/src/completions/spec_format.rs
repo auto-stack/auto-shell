@@ -164,6 +164,7 @@ pub fn deserialize(text: &str) -> Result<CompletionSpec, String> {
 enum Atom {
     Str(String),
     Obj {
+        #[allow(dead_code)] // retained for spec AST parity with parser
         tag: Option<String>,
         fields: Vec<(String, Atom)>,
     },

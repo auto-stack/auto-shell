@@ -571,7 +571,7 @@ impl Shell {
 
         // Flush any trailing DSL ops (defensive — is_last normally handles it).
         flush_dsl_ops!();
-        Ok(None)
+        Ok(input_pipeline)
     }
 
     /// Get the current working directory

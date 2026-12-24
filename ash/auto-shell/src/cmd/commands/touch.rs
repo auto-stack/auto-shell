@@ -5,7 +5,6 @@
 
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
 use miette::{IntoDiagnostic, Result};
@@ -166,6 +165,7 @@ mod filetime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::Shell;
 
     #[test]
     fn test_touch_command_name() {

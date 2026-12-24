@@ -146,19 +146,10 @@ fn group_into_hunks(ops: &[DiffOp]) -> Vec<Hunk> {
     }
 
     // Simple: put everything in one hunk
-    let mut old_count = 0usize;
-    let mut new_count = 0usize;
-    for op in ops {
-        match op {
-            DiffOp::Equal(_) | DiffOp::Delete(_) => old_count += 1,
-            DiffOp::Insert(_) => new_count += 1,
-        }
-    }
-    for op in ops {
-        if let DiffOp::Insert(_) = op {
-            new_count += 0; // already counted
-        }
-    }
+    let old_count = ops
+        .iter()
+        .filter(|op| matches!(op, DiffOp::Equal(_) | DiffOp::Delete(_)))
+        .count();
 
     let range_str = format!("-1,{} +1,{}", old_count, ops.len());
     vec![Hunk {

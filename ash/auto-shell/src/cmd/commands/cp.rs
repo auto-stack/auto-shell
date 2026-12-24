@@ -3,13 +3,12 @@
 //! Provides cross-platform file copying with progress reporting.
 
 use crate::cmd::{Command, PipelineData, Signature};
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
 use auto_val::Value;
 use miette::{IntoDiagnostic, Result};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub struct CpCommand;
 

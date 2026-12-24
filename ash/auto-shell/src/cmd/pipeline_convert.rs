@@ -4,7 +4,7 @@
 //! migrate from `PipelineData` to `AtomPipeline` without breaking
 //! existing commands.
 
-use ash_core::pipeline::{Atom, AtomPipeline, AtomType, convert::infer_atom_type};
+use ash_core::pipeline::{Atom, AtomPipeline, convert::infer_atom_type};
 use auto_val::Value;
 use super::pipeline_data::PipelineData;
 
@@ -69,6 +69,7 @@ pub fn opt_atom_to_pipeline(data: Option<AtomPipeline>) -> Option<PipelineData> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash_core::pipeline::AtomType;
     use auto_val::Obj;
 
     #[test]

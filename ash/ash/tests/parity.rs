@@ -8,7 +8,6 @@
 //! Run: cargo test --test parity
 //! Run one case: cargo test --test parity -- 01_echo
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

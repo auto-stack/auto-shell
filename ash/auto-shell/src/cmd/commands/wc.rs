@@ -1,5 +1,4 @@
 use crate::cmd::{Command, PipelineData, Signature};
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Value, Obj, Array};
@@ -419,6 +418,7 @@ fn count_words_in_text(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::Shell;
 
     #[test]
     fn test_count_lines() {

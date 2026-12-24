@@ -90,7 +90,7 @@ mod tests {
     #[test]
     fn test_stream_new() {
         let atoms = vec![Atom::text("a"), Atom::text("b"), Atom::text("c")];
-        let mut stream = AtomStream::new(atoms);
+        let stream = AtomStream::new(atoms);
         assert_eq!(stream.total_count(), 3);
         assert_eq!(stream.remaining_count(), 3);
         assert!(stream.has_next());

@@ -97,6 +97,7 @@ mod platform {
     type DWORD = u32;
 
     // Handler routine callback signature
+    #[allow(non_camel_case_types)]
     type PHANDLER_ROUTINE = Option<unsafe extern "system" fn(DWORD) -> BOOL>;
 
     extern "system" {

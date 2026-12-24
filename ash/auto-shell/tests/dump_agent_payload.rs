@@ -58,7 +58,7 @@ fn dump_request_payload() {
     session.set_context_str(auto_shell::ai::context::build_context_block(&shell));
 
     let on_event: Arc<dyn Fn(StreamEvent) + Send + Sync> = Arc::new(|_| {});
-    auto_shell::ai::block_on_async(session.send_turn_streaming(
+    let _ = auto_shell::ai::block_on_async(session.send_turn_streaming(
         "你能够帮我统计一下这个目录下的各个子目录占用了多少磁盘空间吗？",
         on_event,
     ));

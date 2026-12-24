@@ -236,35 +236,6 @@ impl<'a> Scanner<'a> {
         self.bytes.get(self.pos + offset).copied()
     }
 
-    /// The final nonempty statement after a top-level semicolon. Keep
-    /// comments and trailing separators outside the captured expression.
-    fn tail_after_semicolon(&mut self) -> Option<(usize, usize)> {
-        let mut groups = 0usize;
-        let mut after_separator = None;
-        let mut start = None;
-        let mut end = 0;
-        loop {
-            self.skip_space();
-            let Some(byte) = self.peek() else { break };
-            let top_level = self.depth == 0 && groups == 0;
-            self.next_token();
-            if top_level && byte == b';' {
-                after_separator = Some(self.pos);
-                continue;
-            }
-            if let Some(offset) = after_separator.take() {
-                start = Some(offset);
-            }
-            end = self.pos;
-            match byte {
-                b'(' | b'[' => groups += 1,
-                b')' | b']' => groups = groups.saturating_sub(1),
-                _ => {}
-            }
-        }
-        Some((start?, end))
-    }
-
     /// Whether a statement can start here.
     fn at_statement_start(&self) -> bool {
         matches!(

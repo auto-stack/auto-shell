@@ -5,10 +5,9 @@
 
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
-use miette::{IntoDiagnostic, Result};
+use miette::Result;
 use auto_val::Value;
 
 pub struct RealpathCommand;
@@ -69,6 +68,7 @@ impl Command for RealpathCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::Shell;
 
     #[test]
     fn test_realpath_command_name() {

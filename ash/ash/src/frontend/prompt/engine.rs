@@ -64,6 +64,9 @@ pub struct AshPrompt {
     /// PLAN-105: opt-in external Starship prompt bridge (500ms timeout + fallback).
     starship: bool,
     starship_active: Cell<bool>,
+    /// PLAN-106: session environment deltas forwarded to Starship so overlays
+    /// (`venv`/`conda`), `direnv`, and `export` vars reflect in external prompts.
+    process_env: Arc<RwLock<ash_core::cmd::external::ProcessEnv>>,
 }
 
 impl AshPrompt {
@@ -84,6 +87,7 @@ impl AshPrompt {
             venv_name: Arc::new(RwLock::new(None)),
             starship: false,
             starship_active: Cell::new(false),
+            process_env: Arc::new(RwLock::new(ash_core::cmd::external::ProcessEnv::default())),
             config,
         };
 
@@ -147,6 +151,13 @@ impl AshPrompt {
     /// PLAN-105: expose shared handle so `Repl::sync_completion_state` can sync venv state.
     pub fn venv_handle(&self) -> Arc<RwLock<Option<String>>> {
         Arc::clone(&self.venv_name)
+    }
+
+    /// PLAN-106: update session `ProcessEnv` forwarded to external Starship prompt.
+    pub fn set_process_env(&self, env: ash_core::cmd::external::ProcessEnv) {
+        if let Ok(mut guard) = self.process_env.write() {
+            *guard = env;
+        }
     }
 
     /// PLAN-095: format active job badge (`None` when both counts are 0).
@@ -313,6 +324,7 @@ fn run_starship_prompt(
     status: Option<i32>,
     duration_ms: Option<u64>,
     jobs: usize,
+    env: &ash_core::cmd::external::ProcessEnv,
 ) -> Option<String> {
     let mut cmd = Command::new("starship");
     cmd.arg("prompt");
@@ -326,6 +338,7 @@ fn run_starship_prompt(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    env.apply_to(&mut cmd);
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
@@ -369,9 +382,19 @@ impl reedline::Prompt for AshPrompt {
         if self.starship {
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let total_jobs = self.active_jobs.0 + self.active_jobs.1;
-            if let Some(rendered) =
-                run_starship_prompt(false, &cwd, self.last_status, self.cmd_duration_ms, total_jobs)
-            {
+            let env = self
+                .process_env
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if let Some(rendered) = run_starship_prompt(
+                false,
+                &cwd,
+                self.last_status,
+                self.cmd_duration_ms,
+                total_jobs,
+                &env,
+            ) {
                 self.starship_active.set(true);
                 let osc_a = if self.osc133 {
                     crate::term::osc133::OSC_PROMPT_START
@@ -390,9 +413,21 @@ impl reedline::Prompt for AshPrompt {
         if self.starship && self.starship_active.get() {
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let total_jobs = self.active_jobs.0 + self.active_jobs.1;
+            let env = self
+                .process_env
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
             return Cow::Owned(
-                run_starship_prompt(true, &cwd, self.last_status, self.cmd_duration_ms, total_jobs)
-                    .unwrap_or_default(),
+                run_starship_prompt(
+                    true,
+                    &cwd,
+                    self.last_status,
+                    self.cmd_duration_ms,
+                    total_jobs,
+                    &env,
+                )
+                .unwrap_or_default(),
             );
         }
         let (_, right, _) = self.render_all();
@@ -555,6 +590,16 @@ mod tests {
         // Even when starship is missing on PATH (or times out), prompt must never panic/empty out.
         let p_star = AshPrompt::new(AshConfig::default()).with_starship(true);
         p_star.set_venv_name(Some("demo-env".to_string()));
+        let env = ash_core::cmd::external::ProcessEnv {
+            set: vec![("VIRTUAL_ENV".to_string(), "/tmp/demo-env".to_string())],
+            remove: Vec::new(),
+        };
+        p_star.set_process_env(env);
+        assert_eq!(
+            p_star.process_env.read().unwrap().set.len(),
+            1,
+            "session ProcessEnv should be stored for Starship forwarding"
+        );
         let left = p_star.render_prompt_left();
         assert!(!left.is_empty());
     }

@@ -5,7 +5,6 @@
 
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::units::parse_duration_ms;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};

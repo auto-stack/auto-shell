@@ -27,8 +27,6 @@ pub mod registry;
 pub use pipeline_data::PipelineData;
 pub use registry::CommandRegistry;
 
-use crate::shell::Shell;
-
 /// Argument type for command signatures
 #[derive(Clone, Debug)]
 pub struct Argument {

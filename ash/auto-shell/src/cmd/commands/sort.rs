@@ -456,7 +456,6 @@ mod tests {
 
 #[cfg(test)]
 mod integration {
-    use super::*;
     use crate::shell::Shell;
 
     fn strip_ansi(s: &str) -> String {

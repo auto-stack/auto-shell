@@ -73,8 +73,14 @@ fn last_diagnostic(screen: &str) -> &str {
 
 /// A screen line with the console's width wraps flattened to single spaces,
 /// so a message can be matched however the screen happened to fold it.
+/// On Windows ConPTY (196 cols), a long diagnostic can wrap right between `(`
+/// and `` ` `` — strip that synthetic space (`"( `"` -> `"(`"`) so assertions
+/// stay stable across column-width shifts.
 fn flattened(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("( `", "(`")
 }
 
 /// Control: explicit `--script-engine autovm` is retired (PLAN-1274 CLI-05) and

@@ -13,7 +13,7 @@
 //! ```
 //! Default off (it needs a running Ollama daemon and not everyone wants it).
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use auto_ai_client::{AiClient, CompletionRequest};
 

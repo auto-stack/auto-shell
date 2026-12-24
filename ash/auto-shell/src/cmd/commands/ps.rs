@@ -3,7 +3,6 @@
 //! Uses sysinfo crate for cross-platform process listing.
 
 use crate::cmd::{Command, PipelineData, Signature};
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline};
 use auto_val::{Value, Obj};
