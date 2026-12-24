@@ -11,7 +11,7 @@ use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 
 #[derive(Debug, Clone)]
 pub(crate) struct IgnoreRule {
@@ -274,12 +274,12 @@ impl Command for TreeCommand {
             .flag("table", "Emit structured table rows instead of ASCII tree text")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let path_arg = args.positionals.first().map(String::as_str).unwrap_or(".");
         let resolved = shell.resolve_path(path_arg, false)?;
         let depth = args
@@ -312,24 +312,12 @@ impl Command for TreeCommand {
                     Value::Obj(Box::new(obj))
                 })
                 .collect();
-            Ok(PipelineData::from_value(Value::Array(Array { values: rows })))
+            Ok(AtomPipeline::from_atom(Atom::new(
+                Value::Array(Array { values: rows }),
+                AtomType::Table,
+            )))
         } else {
-            Ok(PipelineData::from_text(output.rendered))
-        }
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let data = self.run(args, crate::cmd::pipeline_convert::atom_to_pipeline_data(input), shell)?;
-        match data {
-            PipelineData::Value(val) => {
-                Ok(AtomPipeline::from_atom(Atom::new(val, AtomType::Table)))
-            }
-            PipelineData::Text(t) => Ok(AtomPipeline::text(t)),
+            Ok(AtomPipeline::text(output.rendered))
         }
     }
 }

@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -20,21 +20,19 @@ impl Command for StrReplaceCommand {
             .flag("first", "Replace only the first occurrence")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let pattern = args.first().unwrap_or("");
         let replacement = args.second().unwrap_or("");
         let replace_all = !args.has_flag("first");
 
-        let text = match &input {
-            PipelineData::Text(s) => s.clone(),
-            PipelineData::Value(Value::Str(s)) => s.to_string(),
-            _ => miette::bail!("str-replace: input must be text"),
-        };
+        let text = input
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("str-replace: input must be text"))?;
 
         let result = if replace_all {
             text.replace(pattern, replacement)
@@ -42,19 +40,7 @@ impl Command for StrReplaceCommand {
             replacen(&text, pattern, replacement, 1)
         };
 
-        Ok(PipelineData::from_text(result))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&text), AtomType::Text)))
+        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&result), AtomType::Text)))
     }
 }
 

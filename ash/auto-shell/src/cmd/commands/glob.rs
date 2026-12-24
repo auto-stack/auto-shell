@@ -2,7 +2,7 @@
 //!
 //! Expands shell-style glob patterns (* and ?) against the filesystem.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline};
@@ -23,12 +23,12 @@ impl Command for GlobCommand {
             .flag_with_short("directory", 'd', "Match directories only")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let pattern = args.first()
             .ok_or_else(|| miette::miette!("glob: pattern argument required"))?;
 
@@ -79,22 +79,7 @@ impl Command for GlobCommand {
             }
         }
 
-        Ok(PipelineData::from_value(Value::Array(Array::from(results))))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let value = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::file_list(value)))
+        Ok(AtomPipeline::from_atom(Atom::file_list(Value::Array(Array::from(results)))))
     }
 }
 

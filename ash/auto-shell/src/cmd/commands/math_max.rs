@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -17,35 +17,20 @@ impl Command for MathMaxCommand {
             .optional("field", "Field name for array of objects")
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let field = args.first();
-        match &input {
-            PipelineData::Value(Value::Array(arr)) => {
-                let max = find_max(arr, field)?;
-                Ok(PipelineData::from_value(max))
-            }
-            _ => miette::bail!("math-max: input must be an array"),
-        }
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
         input: AtomPipeline,
-        shell: &mut dyn ShellContext,
+        _shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let val = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::new(val, AtomType::Nothing)))
+        let field = args.first();
+        match input.into_structured_value() {
+            Some(Value::Array(arr)) => {
+                let max = find_max(&arr, field)?;
+                Ok(AtomPipeline::from_atom(Atom::new(max, AtomType::Nothing)))
+            }
+            _ => miette::bail!("math-max: input must be an array"),
+        }
     }
 }
 

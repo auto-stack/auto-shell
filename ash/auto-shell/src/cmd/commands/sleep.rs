@@ -3,7 +3,7 @@
 //! Pauses execution for the specified duration.
 //! Supports suffixes: s (seconds, default), m (minutes), h (hours).
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -19,20 +19,6 @@ impl Command for SleepCommand {
     fn signature(&self) -> Signature {
         Signature::new("sleep", "Sleep for a duration (s=seconds, m=minutes, h=hours)")
             .required("duration", "Duration to sleep (e.g. 5, 2s, 1m, 1h)")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let duration_str = args
-            .first()
-            .ok_or_else(|| miette::miette!("sleep: missing duration"))?;
-        let millis = parse_duration(duration_str)?;
-        std::thread::sleep(std::time::Duration::from_millis(millis));
-        Ok(PipelineData::empty())
     }
 
     fn run_atom(

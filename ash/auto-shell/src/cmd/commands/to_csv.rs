@@ -1,6 +1,6 @@
 //! to_csv command - Convert table data (Array of Obj) to CSV text
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -21,15 +21,15 @@ impl Command for ToCsvCommand {
             .flag("no-header", "Omit header row")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let value = match input {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(_s) => miette::bail!("to_csv: cannot convert text to CSV; expected table data"),
+    ) -> Result<AtomPipeline> {
+        let value = match input.into_structured_value() {
+            Some(v) => v,
+            None => miette::bail!("to_csv: cannot convert text to CSV; expected table data"),
         };
 
         let delimiter = if args.has_flag("delimiter") {
@@ -44,18 +44,7 @@ impl Command for ToCsvCommand {
 
         let include_header = !args.has_flag("no-header");
         let csv = value_to_csv(&value, &delimiter, include_header)?;
-        Ok(PipelineData::from_text(csv))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy_out))
+        Ok(AtomPipeline::text_or_empty(csv))
     }
 }
 

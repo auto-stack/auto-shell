@@ -2,7 +2,7 @@
 //!
 //! Performs an HTTP PUT request using `curl` as a fallback HTTP client.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -22,17 +22,6 @@ impl Command for HttpPutCommand {
             .optional("body", "Request body")
             .flag("header", "Custom header")
             .flag("content-type", "Content-Type header (default: application/json)")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let url = args.first().ok_or_else(|| miette::miette!("http put: missing URL"))?;
-        let output = curl_put(url, args)?;
-        Ok(PipelineData::from_text(output))
     }
 
     fn run_atom(

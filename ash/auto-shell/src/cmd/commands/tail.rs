@@ -1,7 +1,7 @@
 //! tail command - Display last lines or bytes of files (streaming ring buffer / Seek, PLAN-091 T-04)
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::pipeline::{Atom, AtomPipeline};
 use auto_val::{Array, Value};
 use miette::{IntoDiagnostic, Result};
@@ -22,49 +22,6 @@ impl Command for TailCommand {
             .option_with_short("lines", 'n', "Number of lines to show (default: 10)")
             .option_with_short("bytes", 'c', "Number of bytes to show")
             .flag_with_short("follow", 'f', "Follow file changes (stub)")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let _follow = args.has_flag("follow");
-        let num_lines = resolve_count(args, "lines", 10);
-        let num_bytes = args.get_option("bytes").and_then(|s| s.parse::<usize>().ok());
-
-        if let Some(path_str) = find_file_arg(args) {
-            let path = shell.resolve_path(path_str, false)?;
-            let file = File::open(&path)
-                .into_diagnostic()
-                .map_err(|e| miette::miette!("tail: {}: {}", path_str, e))?;
-            let result = if let Some(bytes) = num_bytes {
-                read_last_bytes(file, bytes)?
-            } else {
-                read_last_lines(BufReader::new(file).lines().filter_map(|r| r.ok()), num_lines)
-            };
-            return Ok(PipelineData::from_text(result));
-        }
-
-        let content = match input {
-            PipelineData::Text(s) => s,
-            PipelineData::Value(Value::Str(s)) => s.to_string(),
-            PipelineData::Value(Value::String(s)) => s.to_string(),
-            _ => miette::bail!("tail: no file argument and no pipeline input"),
-        };
-
-        let result = if let Some(bytes) = num_bytes {
-            let total = content.len();
-            if bytes >= total {
-                content
-            } else {
-                String::from_utf8_lossy(&content.as_bytes()[total - bytes..]).into_owned()
-            }
-        } else {
-            read_last_lines(content.lines().map(String::from), num_lines)
-        };
-        Ok(PipelineData::from_text(result))
     }
 
     fn run_atom(

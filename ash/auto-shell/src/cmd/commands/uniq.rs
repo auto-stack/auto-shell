@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -19,44 +19,40 @@ impl Command for UniqCommand {
             .flag_with_short("unique", 'u', "Only print unique lines")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let text = get_text(input)?;
         let show_count = args.has_flag("count");
         let only_dups = args.has_flag("repeated");
         let only_unique = args.has_flag("unique");
 
         let result = uniq_lines(&text, show_count, only_dups, only_unique);
-        Ok(PipelineData::from_text(result))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let text = legacy_out.into_text();
-        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&text), AtomType::Text)))
+        Ok(AtomPipeline::from_atom(Atom::new(Value::str(&result), AtomType::Text)))
     }
 }
 
-/// Extract text from PipelineData
-fn get_text(input: PipelineData) -> Result<String> {
+/// Extract text from AtomPipeline
+fn get_text(input: AtomPipeline) -> Result<String> {
     match input {
-        PipelineData::Text(s) => Ok(s),
-        PipelineData::Value(Value::Str(s)) => Ok(s.to_string()),
-        PipelineData::Value(Value::Array(arr)) => {
-            let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+        AtomPipeline::Atom(a) => match a.value {
+            Value::Str(s) => Ok(s.to_string()),
+            Value::Array(arr) => {
+                let lines: Vec<String> = arr.iter().map(|v| v.as_str().to_string()).collect();
+                Ok(lines.join("\n"))
+            }
+            _ => miette::bail!("uniq: input must be text"),
+        },
+        AtomPipeline::Stream(s) => {
+            let lines: Vec<String> = s.items.iter().map(|a| a.value.as_str().to_string()).collect();
             Ok(lines.join("\n"))
         }
-        _ => miette::bail!("uniq: input must be text"),
+        other => other
+            .try_into_text()
+            .ok_or_else(|| miette::miette!("uniq: input must be text")),
     }
 }
 

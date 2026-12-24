@@ -1,7 +1,7 @@
 //! `each` command — extract a field or interpolate a template for each item (PLAN-091 T-02).
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::pipeline::closure::parse_closure;
 use ash_core::pipeline::operators::get_field;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -21,26 +21,6 @@ impl Command for EachCommand {
             "Extract a field or apply a {field}/{it} template to each element",
         )
         .required("expr", "Field name (.name / name) or template (\"{name}: {size}\")")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let expr = args.first().unwrap_or("");
-        if expr.is_empty() {
-            miette::bail!("each: field or template expression is required");
-        }
-
-        match &input {
-            PipelineData::Value(Value::Array(arr)) => {
-                let result = apply_each_array(arr, expr)?;
-                Ok(PipelineData::from_value(Value::Array(result)))
-            }
-            _ => miette::bail!("each: input must be an array"),
-        }
     }
 
     fn run_atom(

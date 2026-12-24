@@ -1694,4 +1694,19 @@
         );
     }
 
+    #[test]
+    fn plan108_dry_run_last_stage_returns_none() {
+        let mut policy = ash_core::security::SecurityPolicy::default();
+        policy.dry_run = true;
+        let mut shell = Shell::new();
+        shell.set_policy(policy);
+        let out = shell
+            .execute("echo hi | rm nonexistent-plan108-target")
+            .expect("dry-run pipeline should succeed");
+        assert!(
+            out.is_none(),
+            "dry-run last stage must not leak previous stage output, got: {out:?}"
+        );
+    }
+
     

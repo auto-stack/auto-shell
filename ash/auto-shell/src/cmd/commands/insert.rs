@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::closure::{parse_closure, Closure};
@@ -17,48 +17,6 @@ impl Command for InsertCommand {
         Signature::new("insert", "Insert a new field in each record (only if not present)")
             .required("field", "Field name to insert")
             .required("value", "Value to set for the field")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let field = args.first().unwrap_or("");
-        let raw_value = args.second().unwrap_or("");
-
-        if field.is_empty() {
-            miette::bail!("insert: field name is required");
-        }
-
-        let new_value = parse_value(raw_value);
-        let closure = parse_closure(raw_value);
-
-        match &input {
-            PipelineData::Value(Value::Array(arr)) => {
-                let result = if let Some(ref cl) = closure {
-                    insert_array_closure(arr, field, cl)?
-                } else {
-                    insert_array(arr, field, &new_value)
-                };
-                Ok(PipelineData::from_value(Value::Array(result)))
-            }
-            PipelineData::Value(Value::Obj(obj)) => {
-                let mut updated = obj.clone();
-                // Only insert if field doesn't exist
-                if updated.get(field).is_none() {
-                    let val = if let Some(ref cl) = closure {
-                        cl.eval_one(&Value::Obj(obj.clone()))?
-                    } else {
-                        new_value
-                    };
-                    updated.set(field, val);
-                }
-                Ok(PipelineData::from_value(Value::Obj(updated)))
-            }
-            _ => miette::bail!("insert: input must be an object or array of objects"),
-        }
     }
 
     fn run_atom(

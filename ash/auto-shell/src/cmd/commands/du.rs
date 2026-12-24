@@ -3,7 +3,7 @@
 //! Estimates file and directory space usage with optional human-readable
 //! output and depth limiting.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -26,12 +26,12 @@ impl Command for DuCommand {
             .flag_with_short("depth", 'd', "Max display depth")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let path_arg = args.first().unwrap_or(".");
         let summarize = args.has_flag("summarize");
         let human = args.has_flag("human-readable");
@@ -58,33 +58,13 @@ impl Command for DuCommand {
             sb.cmp(&sa)
         });
 
-        // PLAN-082 T-05 (AC-09): total == the root row ("."), which already
-        // contains every subtree. The old sum() over ALL entries re-added the
-        // subdirectory rows on top of the root row (≈2× actual; 2026-09-24
-        // 实测 `.`=16.08GB / total=32.17GB — the contradiction that sent an
-        // AI model into a retry loop, see PLAN-083 §4).
         let mut total_obj = Obj::new();
         total_obj.set("path", Value::str("total"));
         total_obj.set("size", Value::str(&format_size(root_bytes, human)));
         total_obj.set("bytes", Value::Str(root_bytes.to_string().into()));
         entries.push(Value::Obj(Box::new(total_obj)));
 
-        Ok(PipelineData::from_value(Value::Array(Array::from(entries))))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let value = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::Table)))
+        Ok(AtomPipeline::from_atom(Atom::new(Value::Array(Array::from(entries)), AtomType::Table)))
     }
 }
 

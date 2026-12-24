@@ -10,7 +10,7 @@ use miette::{IntoDiagnostic, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchResult {
@@ -92,12 +92,12 @@ impl Command for PatchCommand {
         .flag("dry-run", "Validate and compute diff size without modifying the file")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let Some(file_arg) = args.positionals.first() else {
             miette::bail!("patch: missing required <file>");
         };
@@ -123,25 +123,9 @@ impl Command for PatchCommand {
         obj.set("dry_run", Value::Bool(res.dry_run));
         obj.set("bytes_before", Value::Int(res.bytes_before as i32));
         obj.set("bytes_after", Value::Int(res.bytes_after as i32));
-        Ok(PipelineData::from_value(Value::Obj(Box::new(obj))))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let data = self.run(
-            args,
-            crate::cmd::pipeline_convert::atom_to_pipeline_data(input),
-            shell,
-        )?;
-        match data {
-            PipelineData::Value(val) => {
-                Ok(AtomPipeline::from_atom(Atom::new(val, AtomType::Record)))
-            }
-            _ => Ok(AtomPipeline::empty()),
-        }
+        Ok(AtomPipeline::from_atom(Atom::new(
+            Value::Obj(Box::new(obj)),
+            AtomType::Record,
+        )))
     }
 }

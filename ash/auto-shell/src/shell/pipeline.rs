@@ -220,7 +220,11 @@ impl Shell {
             // PLAN-103: parse per-stage redirections (`< in`, `2> err`, `2>&1`, `> out`)
             // on multi-stage pipelines. Single-stage `shell_query` calls intentionally
             // preserve PLAN-084 R-44/R-54/R-83 raw-line `platform-line` checks.
-            let (clean_stage, stage_redir) = if stages.len() > 1 {
+            // Skip predicate stages (`where`/`filter`) whose `<`, `>`, `<=`, `>=`
+            // tokens are comparison operators rather than shell redirections.
+            let first_word = raw_cmd.split_whitespace().next().unwrap_or("");
+            let is_predicate_stage = matches!(first_word, "where" | "filter");
+            let (clean_stage, stage_redir) = if stages.len() > 1 && !is_predicate_stage {
                 parse_redirect(raw_cmd)
             } else {
                 (raw_cmd.clone(), None)
@@ -560,18 +564,21 @@ impl Shell {
                 Some(AtomPipeline::ExternalStream(stream))
             };
 
-            // Store AtomPipeline for next command
-            input_pipeline = output_pipeline;
-
             // If this is the last command, return the final output (or write to redirect)
             if is_last {
-                finish_last_stage!(input_pipeline);
+                finish_last_stage!(output_pipeline);
             }
+
+            // Store AtomPipeline for next command
+            input_pipeline = output_pipeline;
         }
 
         // Flush any trailing DSL ops (defensive — is_last normally handles it).
-        flush_dsl_ops!();
-        Ok(input_pipeline)
+        if !pending_dsl_ops.is_empty() {
+            flush_dsl_ops!();
+            return Ok(input_pipeline);
+        }
+        Ok(None)
     }
 
     /// Get the current working directory

@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
 use miette::Result;
@@ -14,19 +14,6 @@ impl Command for EchoCommand {
         Signature::new("echo", "Print arguments followed by a newline")
             .flag_with_short("no-newline", 'n', "Do not output the trailing newline")
             .flag_with_short("interpret", 'e', "Interpret backslash escape sequences")
-    }
-
-    fn run(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        Ok(PipelineData::from_text(echo_text(
-            &args.positionals,
-            args.has_flag("no-newline"),
-            args.has_flag("interpret"),
-        )))
     }
 
     fn run_atom(

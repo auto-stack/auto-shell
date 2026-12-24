@@ -2,7 +2,7 @@
 //!
 //! Provides cross-platform directory creation.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
 use auto_val::Value;
@@ -25,12 +25,12 @@ impl Command for MkdirCommand {
             .option_with_short("mode", 'm', "Set file mode (e.g., 755; Unix only, best-effort)")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         if args.positionals.is_empty() {
             miette::bail!("mkdir: missing operand");
         }
@@ -86,18 +86,7 @@ impl Command for MkdirCommand {
             result_obj.set("success", Value::Bool(true));
         }
 
-        Ok(PipelineData::from_value(Value::Obj(Box::new(result_obj))))
-    }
-
-    fn run_atom(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        _input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        // Delegate to run() — mkdir is a side-effect command, result is for info only
-        let legacy = self.run(args, PipelineData::empty(), shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy))
+        Ok(AtomPipeline::from_value(Value::Obj(Box::new(result_obj))))
     }
 }
 

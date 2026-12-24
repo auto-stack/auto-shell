@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use miette::Result;
@@ -13,16 +13,6 @@ impl Command for HelpCommand {
     fn signature(&self) -> Signature {
         Signature::new("help", "Display help information for commands")
             .optional("command", "Specific command to show help for")
-    }
-
-    fn run(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let text = self.build_help_text(args, shell)?;
-        Ok(PipelineData::from_text(text))
     }
 
     fn run_atom(

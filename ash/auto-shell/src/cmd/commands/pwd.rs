@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline};
 use miette::Result;
@@ -12,16 +12,6 @@ impl Command for PwdCommand {
 
     fn signature(&self) -> Signature {
         Signature::new("pwd", "Print working directory")
-    }
-
-    fn run(
-        &self,
-        _args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let path_str = normalize_path(shell.pwd().display().to_string());
-        Ok(PipelineData::from_text(path_str))
     }
 
     fn run_atom(

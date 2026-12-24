@@ -1,4 +1,4 @@
-use crate::cmd::{fs, Command, PipelineData, Signature};
+use crate::cmd::{fs, Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline};
 use miette::Result;
@@ -26,24 +26,6 @@ impl Command for LsCommand {
             // compatibility and is a no-op there; in interactive table mode it
             // likewise doesn't change the structured output.
             .flag_with_short("1", '1', "One entry per line (POSIX compat)")
-    }
-
-    fn run(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let all = args.has_flag("all") || args.has_flag("almost-all");
-        // -a (all) includes . and ..; -A (almost-all) does not. (bash semantics)
-        let include_dots = args.has_flag("all") && !args.has_flag("almost-all");
-        let long = args.has_flag("long");
-        let time = args.has_flag("time");
-        let reverse = args.has_flag("reverse");
-        let recursive = args.has_flag("recursive");
-
-        let value = collect_ls_value(args, &shell.pwd(), all, include_dots, long, time, reverse, recursive)?;
-        Ok(PipelineData::from_value(value))
     }
 
     fn run_atom(

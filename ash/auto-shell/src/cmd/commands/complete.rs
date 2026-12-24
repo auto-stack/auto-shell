@@ -1,7 +1,7 @@
 //! `complete` command — run a command and return `{stdout, stderr, exit_code}` record (PLAN-091 T-02).
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::cmd::external::execute_external_complete_with_env;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Obj, Value};
@@ -21,17 +21,6 @@ impl Command for CompleteCommand {
         )
         .optional("command", "Command and arguments to execute")
         .passthrough_flags()
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-        let atom_out = self.run_atom(args, atom_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out))
     }
 
     fn run_atom(

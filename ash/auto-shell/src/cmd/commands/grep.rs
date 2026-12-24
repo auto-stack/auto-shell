@@ -1,4 +1,4 @@
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Value, Obj, Array};
@@ -32,12 +32,18 @@ impl Command for GrepCommand {
             .flag_with_short("word-regexp", 'w', "Match whole words only")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &crate::cmd::parser::ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
+        // Handle ExternalStream with line-by-line streaming — avoids
+        // buffering the entire output before processing.
+        if matches!(input, AtomPipeline::ExternalStream(_)) && args.positionals.get(1).is_none() {
+            return self.run_atom_streaming(args, input);
+        }
+
         // Extract pattern
         let pattern = args.positionals.get(0)
             .map(|s| s.as_str())
@@ -67,16 +73,19 @@ impl Command for GrepCommand {
 
         // -q: only set exit status; return empty on match, error on no match.
         if quiet {
-            let matched = quiet_has_match(path_arg, &input, &re, recursive, hidden)?;
+            let matched = quiet_has_match(path_arg, input, &re, recursive, hidden)?;
             return if matched {
-                Ok(PipelineData::from_value(Value::Array(Array { values: vec![] })))
+                Ok(AtomPipeline::from_atom(Atom::new(
+                    Value::Array(Array { values: vec![] }),
+                    AtomType::MatchList,
+                )))
             } else {
                 miette::bail!("grep: no matches")
             };
         }
 
         // Handle input based on whether path is provided
-        if let Some(path_str) = path_arg {
+        let value = if let Some(path_str) = path_arg {
             // Plan 009: resolve via shell (honors --sandbox). grep reads, so
             // for_write=false. The path may be a file or directory.
             let path = shell.resolve_path(path_str, false)?;
@@ -88,78 +97,69 @@ impl Command for GrepCommand {
                 } else {
                     search_directory(path, &re, invert_match, count_only, show_line_number, files_with_matches)?
                 };
-                Ok(PipelineData::from_value(Value::Array(Array::from(results))))
+                Value::Array(Array::from(results))
             } else {
                 // Search single file (streaming)
                 let results = search_file_streaming(path, &re, invert_match, count_only, show_line_number)?;
-                Ok(PipelineData::from_value(Value::Array(Array::from(results))))
+                Value::Array(Array::from(results))
             }
         } else {
             // Search from pipeline input
             match input {
-                PipelineData::Value(Value::Str(text)) => {
-                    let results = search_text(text.as_ref(), &re, invert_match, count_only, show_line_number, "<stdin>")?;
-                    Ok(PipelineData::from_value(Value::Array(Array::from(results))))
-                }
-                PipelineData::Text(text) => {
+                AtomPipeline::Text(text) => {
                     let results = search_text(&text, &re, invert_match, count_only, show_line_number, "<stdin>")?;
-                    Ok(PipelineData::from_value(Value::Array(Array::from(results))))
+                    Value::Array(Array::from(results))
                 }
-                PipelineData::Value(Value::Array(arr)) => {
-                    // Check if this is an array of objects (structured data like ls output)
-                    if let Some(first_item) = arr.values.first() {
-                        if matches!(first_item, Value::Obj(_)) {
-                            // Handle array of objects - search in all string fields
-                            let results = search_object_array(&arr, &re, invert_match)?;
-                            Ok(PipelineData::from_value(Value::Array(Array::from(results))))
-                        } else {
-                            // Handle array of strings
-                            let mut results = Vec::new();
-                            for (index, item) in arr.iter().enumerate() {
-                                if let Value::Str(text) = item {
-                                    let item_results = search_text(
-                                        text.as_str(),
-                                        &re,
-                                        invert_match,
-                                        count_only,
-                                        show_line_number,
-                                        &format!("<stream[{}]>", index)
-                                    )?;
-                                    results.extend(item_results);
-                                }
-                            }
-                            Ok(PipelineData::from_value(Value::Array(Array::from(results))))
-                        }
-                    } else {
-                        // Empty array
-                        Ok(PipelineData::from_value(Value::Array(Array { values: vec![] })))
+                AtomPipeline::Empty => {
+                    let results = search_text("", &re, invert_match, count_only, show_line_number, "<stdin>")?;
+                    Value::Array(Array::from(results))
+                }
+                AtomPipeline::Code { .. } => {
+                    let text = input.into_text();
+                    let results = search_text(&text, &re, invert_match, count_only, show_line_number, "<stdin>")?;
+                    Value::Array(Array::from(results))
+                }
+                AtomPipeline::Atom(_) | AtomPipeline::Stream(_) => match input.into_structured_value() {
+                    Some(Value::Str(text)) => {
+                        let results = search_text(text.as_ref(), &re, invert_match, count_only, show_line_number, "<stdin>")?;
+                        Value::Array(Array::from(results))
                     }
-                }
-                _ => {
-                    miette::bail!("grep: input must be text or array of texts/objects");
-                }
+                    Some(Value::Array(arr)) => {
+                        // Check if this is an array of objects (structured data like ls output)
+                        if let Some(first_item) = arr.values.first() {
+                            if matches!(first_item, Value::Obj(_)) {
+                                // Handle array of objects - search in all string fields
+                                let results = search_object_array(&arr, &re, invert_match)?;
+                                Value::Array(Array::from(results))
+                            } else {
+                                // Handle array of strings
+                                let mut results = Vec::new();
+                                for (index, item) in arr.iter().enumerate() {
+                                    if let Value::Str(text) = item {
+                                        let item_results = search_text(
+                                            text.as_str(),
+                                            &re,
+                                            invert_match,
+                                            count_only,
+                                            show_line_number,
+                                            &format!("<stream[{}]>", index)
+                                        )?;
+                                        results.extend(item_results);
+                                    }
+                                }
+                                Value::Array(Array::from(results))
+                            }
+                        } else {
+                            // Empty array
+                            Value::Array(Array { values: vec![] })
+                        }
+                    }
+                    _ => {
+                        miette::bail!("grep: input must be text or array of texts/objects");
+                    }
+                },
+                AtomPipeline::ExternalStream(_) => unreachable!("handled above"),
             }
-        }
-    }
-
-    fn run_atom(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        // Handle ExternalStream with line-by-line streaming — avoids
-        // buffering the entire output before processing.
-        if matches!(input, AtomPipeline::ExternalStream(_)) {
-            return self.run_atom_streaming(args, input);
-        }
-
-        // Fall back to legacy path for other variants
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let value = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
         };
         Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::MatchList)))
     }
@@ -255,7 +255,7 @@ fn build_regex(
 /// producing output rows.
 fn quiet_has_match(
     path_arg: Option<&str>,
-    input: &PipelineData,
+    input: AtomPipeline,
     re: &Regex,
     recursive: bool,
     hidden: bool,
@@ -283,10 +283,9 @@ fn quiet_has_match(
             Ok(false)
         }
     } else {
-        match input {
-            PipelineData::Text(s) => Ok(re.is_match(s)),
-            PipelineData::Value(Value::Str(s)) => Ok(re.is_match(s.as_ref())),
-            PipelineData::Value(Value::Array(a)) => Ok(a.iter().any(|v| match v {
+        match input.into_value() {
+            Some(Value::Str(s)) => Ok(re.is_match(s.as_ref())),
+            Some(Value::Array(a)) => Ok(a.iter().any(|v| match v {
                 Value::Str(s) => re.is_match(s.as_str()),
                 _ => re.is_match(&format!("{v}")),
             })),

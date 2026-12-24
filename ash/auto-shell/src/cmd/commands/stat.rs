@@ -2,7 +2,7 @@
 //!
 //! Shows metadata about a file: size, type, timestamps, permissions.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -23,12 +23,12 @@ impl Command for StatCommand {
             .flag_with_short("format", 'f', "Custom format string (stub)")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let path_arg = args.first()
             .ok_or_else(|| miette::miette!("stat: missing file argument"))?;
 
@@ -96,22 +96,7 @@ impl Command for StatCommand {
         obj.set("permissions", Value::str(&permissions));
         obj.set("readonly", Value::Bool(readonly));
 
-        Ok(PipelineData::from_value(Value::Obj(Box::new(obj))))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let value = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::Record)))
+        Ok(AtomPipeline::from_atom(Atom::new(Value::Obj(Box::new(obj)), AtomType::Record)))
     }
 }
 

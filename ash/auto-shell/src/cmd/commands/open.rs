@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 use miette::Result;
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::pipeline_convert::{atom_to_pipeline_data, pipeline_data_to_atom};
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
+use ash_core::pipeline::AtomPipeline;
 
 pub struct OpenCommand;
 
@@ -31,12 +31,12 @@ impl Command for OpenCommand {
             )
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         // Rule 5: open is a launcher, not a pipeline filter; ignore input.
         let path = args
             .first()
@@ -51,18 +51,7 @@ impl Command for OpenCommand {
             .map_err(|e| miette::miette!("open: {}: {}", path, e))?;
 
         // Rule 6: success produces no pipeline output.
-        Ok(PipelineData::empty())
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: ash_core::pipeline::AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<ash_core::pipeline::AtomPipeline> {
-        let legacy_in = atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(pipeline_data_to_atom(legacy_out))
+        Ok(AtomPipeline::Empty)
     }
 }
 

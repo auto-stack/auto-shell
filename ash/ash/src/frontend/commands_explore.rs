@@ -14,7 +14,7 @@ use std::io::{IsTerminal, Write};
 use ash_core::pipeline::atom::AtomType;
 use ash_core::pipeline::AtomPipeline;
 use auto_shell::cmd::parser::ParsedArgs;
-use auto_shell::cmd::{Command, PipelineData, ShellContext, Signature};
+use auto_shell::cmd::{Command, ShellContext, Signature};
 use auto_val::{Array as ValueArray, Obj, Value};
 use crossterm::cursor;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -1069,10 +1069,7 @@ fn infer_atom_type(val: &Value) -> AtomType {
 }
 
 fn atom_pipeline_to_value(input: AtomPipeline) -> Value {
-    match auto_shell::cmd::pipeline_convert::atom_to_pipeline_data(input) {
-        PipelineData::Value(v) => v,
-        PipelineData::Text(s) => Value::str(&s),
-    }
+    input.into_value().unwrap_or_else(|| Value::str(""))
 }
 
 fn load_value_from_file(path: &std::path::Path) -> Result<Value> {

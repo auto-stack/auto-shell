@@ -2,7 +2,7 @@
 //!
 //! Generate backend code and build for configured backends
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use miette::Result;
@@ -20,22 +20,6 @@ impl Command for BuildCommand {
             .optional("target", "Target backend (vue, jet, tauri, etc.)")
             .flag("release", "Build in release mode")
             .flag("watch", "Watch for changes and rebuild")
-    }
-
-    fn run(
-        &self,
-        args: &crate::cmd::parser::ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let target = args.positionals.get(0).map(|s| s.as_str());
-        let _release = args.has_flag("release");
-        let _watch = args.has_flag("watch");
-
-        match target {
-            Some(t) => Ok(PipelineData::from_text(format!("Building target: {}", t))),
-            None => Ok(PipelineData::from_text("Building all backends".to_string())),
-        }
     }
 
     fn run_atom(

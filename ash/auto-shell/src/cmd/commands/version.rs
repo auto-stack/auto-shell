@@ -2,7 +2,7 @@
 //!
 //! Returns a Record with version, name, and description fields.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -22,16 +22,6 @@ impl Command for VersionCommand {
 
     fn signature(&self) -> Signature {
         Signature::new("version", "Show shell version information")
-    }
-
-    fn run(
-        &self,
-        _args: &ParsedArgs,
-        _input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let obj = build_version_record();
-        Ok(PipelineData::from_value(Value::Obj(Box::new(obj))))
     }
 
     fn run_atom(

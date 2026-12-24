@@ -3,7 +3,7 @@
 //! Takes pipeline input and writes it to both the output and a specified file,
 //! optionally appending instead of overwriting.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -24,13 +24,14 @@ impl Command for TeeCommand {
             .flag_with_short("append", 'a', "Append to the file instead of overwriting")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let file_arg = args.first()
+    ) -> Result<AtomPipeline> {
+        let file_arg = args
+            .first()
             .ok_or_else(|| miette::miette!("tee: missing file argument"))?;
 
         let append = args.has_flag("append");
@@ -41,17 +42,15 @@ impl Command for TeeCommand {
             shell.pwd().join(file_arg)
         };
 
-        // Extract text content from pipeline input
+        // Write to file without consuming the pipeline pass-through value.
         let content = match &input {
-            PipelineData::Text(s) => s.clone(),
-            PipelineData::Value(Value::Str(s)) => s.as_str().to_string(),
-            PipelineData::Value(v) => {
-                // Format non-string values as text
-                format_value_text(v)
-            }
+            AtomPipeline::Atom(a) => match &a.value {
+                Value::Str(s) => s.as_str().to_string(),
+                v => format_value_text(v),
+            },
+            _ => input.as_text(),
         };
 
-        // Write to file
         if let Some(parent) = path.parent() {
             if !parent.exists() {
                 std::fs::create_dir_all(parent).into_diagnostic()?;
@@ -70,21 +69,6 @@ impl Command for TeeCommand {
             std::fs::write(&path, &content).into_diagnostic()?;
         }
 
-        // Pass through the content as output
-        Ok(input)
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        // Get text for writing to file without consuming the pipeline
-        let text = input.as_text();
-        let legacy_in = crate::cmd::pipeline_data::PipelineData::from_text(text);
-        let _legacy_out = self.run(args, legacy_in, shell)?;
-        // Return the original atom pipeline (pass-through)
         Ok(input)
     }
 }

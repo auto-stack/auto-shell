@@ -2,7 +2,7 @@
 //!
 //! Detects file type by extension and content inspection (text vs binary).
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -22,12 +22,12 @@ impl Command for FileCommand {
             .required("path", "File(s) to inspect")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         if args.positionals.is_empty() {
             miette::bail!("file: missing file argument");
         }
@@ -58,22 +58,7 @@ impl Command for FileCommand {
             results.push(Value::Obj(Box::new(obj)));
         }
 
-        Ok(PipelineData::from_value(Value::Array(Array::from(results))))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        let value = match legacy_out {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::Table)))
+        Ok(AtomPipeline::from_atom(Atom::new(Value::Array(Array::from(results)), AtomType::Table)))
     }
 }
 

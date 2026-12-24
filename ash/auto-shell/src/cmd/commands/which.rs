@@ -3,7 +3,7 @@
 //! Searches the system PATH directories for an executable matching the
 //! given command name. Returns the first match as a Path.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -21,36 +21,6 @@ impl Command for WhichCommand {
         Signature::new("which", "Locate a command in PATH")
             .required("command", "Command name to search for")
             .flag("all", "Show all matches, not just the first")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        _input: PipelineData,
-        shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let name = args
-            .first()
-            .ok_or_else(|| miette::miette!("which: missing command name"))?;
-
-        let matches = find_in_path_with_env(
-            name,
-            shell.get_env_var("PATH").as_deref(),
-            shell.get_env_var("PATHEXT").as_deref(),
-        );
-
-        if matches.is_empty() {
-            miette::bail!("which: '{}' not found in PATH", name);
-        }
-
-        if args.has_flag("all") {
-            let values: Vec<Value> = matches.iter().map(|p| Value::str(p)).collect();
-            Ok(PipelineData::from_value(Value::Array(
-                auto_val::Array::from(values),
-            )))
-        } else {
-            Ok(PipelineData::from_text(matches[0].clone()))
-        }
     }
 
     fn run_atom(

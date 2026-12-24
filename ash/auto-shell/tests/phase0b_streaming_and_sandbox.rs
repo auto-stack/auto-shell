@@ -1,5 +1,5 @@
 //! Phase 0B integration tests:
-//! 1. `Command` trait `run_atom`-only implementation compatibility (default `run` shim).
+//! 1. `Command` trait native `run_atom`-only contract.
 //! 2. `cut`, `diff`, `fmt`, `paste`, `sort`, `split` relative path resolution via `Shell::cd()`.
 //! 3. Sandbox enforcement (`SecurityPolicy::sandbox`) blocking reads outside allowed root.
 //! 4. Streaming `paste` lockstep behavior and normal functional checks.

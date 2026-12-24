@@ -3,7 +3,7 @@
 //! Resolves symlinks, `..`, `.` and relative paths to produce the canonical
 //! absolute path. Mirrors `realpath(1)` from coreutils.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -22,12 +22,12 @@ impl Command for RealpathCommand {
             .required("path", "Path(s) to resolve")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         if args.positionals.is_empty() {
             miette::bail!("realpath: missing operand");
         }
@@ -35,31 +35,15 @@ impl Command for RealpathCommand {
         let mut results: Vec<String> = Vec::new();
         for arg in &args.positionals {
             let resolved = shell.resolve_path(arg, false)?;
-            // resolve_path already canonicalizes; but if the path doesn't exist
-            // yet it uses canonicalize_or_parent. For realpath we want the full
-            // canonical path — if resolve_path succeeded, it's already canonical.
             results.push(resolved.to_string_lossy().into_owned());
         }
 
-        if results.len() == 1 {
-            Ok(PipelineData::from_text(results.into_iter().next().unwrap()))
+        let value = if results.len() == 1 {
+            Value::str(&results.into_iter().next().unwrap())
         } else {
-            Ok(PipelineData::from_value(Value::Array(
+            Value::Array(
                 results.into_iter().map(Value::str).collect::<Vec<_>>().into(),
-            )))
-        }
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        _input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy = self.run(args, PipelineData::empty(), shell)?;
-        let value = match legacy {
-            PipelineData::Text(s) => Value::str(&s),
-            PipelineData::Value(v) => v,
+            )
         };
         Ok(AtomPipeline::from_atom(Atom::new(value, AtomType::Text)))
     }
@@ -78,17 +62,12 @@ mod tests {
 
     #[test]
     fn test_realpath_resolves_absolute() {
-        // An absolute path to an existing file resolves to itself (canonicalized).
         let mut shell = Shell::new();
         let args = ParsedArgs {
             positionals: vec![".".to_string()],
             ..Default::default()
         };
-        let result = cmd_run(&RealpathCommand, &args, &mut shell);
+        let result = RealpathCommand.run_atom(&args, AtomPipeline::Empty, &mut shell);
         assert!(result.is_ok());
-    }
-
-    fn cmd_run(cmd: &RealpathCommand, args: &ParsedArgs, shell: &mut dyn ShellContext) -> Result<PipelineData> {
-        cmd.run(args, PipelineData::empty(), shell)
     }
 }

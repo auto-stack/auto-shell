@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::spill::is_binary_bytes;
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 
 use super::tree::IgnoreRules;
 
@@ -244,12 +244,12 @@ impl Command for SearchCommand {
         .flag("no-ignore", "Do not filter files using .gitignore")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let Some(pattern) = args.positionals.first() else {
             miette::bail!("search: missing required <pattern>");
         };
@@ -287,26 +287,9 @@ impl Command for SearchCommand {
                 Value::Obj(Box::new(obj))
             })
             .collect();
-        Ok(PipelineData::from_value(Value::Array(Array { values: rows })))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let data = self.run(
-            args,
-            crate::cmd::pipeline_convert::atom_to_pipeline_data(input),
-            shell,
-        )?;
-        match data {
-            PipelineData::Value(val) => Ok(AtomPipeline::from_atom(Atom::new(
-                val,
-                AtomType::MatchList,
-            ))),
-            _ => Ok(AtomPipeline::empty()),
-        }
+        Ok(AtomPipeline::from_atom(Atom::new(
+            Value::Array(Array { values: rows }),
+            AtomType::MatchList,
+        )))
     }
 }

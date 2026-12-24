@@ -2,7 +2,7 @@
 //!
 //! Implements a simple YAML serializer for basic structures.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -19,21 +19,6 @@ impl Command for ToYamlCommand {
 
     fn signature(&self) -> Signature {
         Signature::new("to_yaml", "Convert structured Value to YAML string")
-    }
-
-    fn run(
-        &self,
-        _args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let value = match input {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(_s) => miette::bail!("to_yaml: cannot convert text to YAML; expected structured data"),
-        };
-
-        let yaml = value_to_yaml(&value, 0);
-        Ok(PipelineData::from_text(yaml))
     }
 
     fn run_atom(

@@ -3,7 +3,7 @@
 //! Expects an Obj with {tag, attrs: {}, children: [], text: "..."} structure.
 //! Flags: --root (root element name, default "root"), --indent (indent spaces, default 2)
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -24,15 +24,15 @@ impl Command for ToXmlCommand {
             .flag_with_short("indent", 'i', "Indentation spaces (default: 2)")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        input: PipelineData,
+        input: AtomPipeline,
         _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let value = match input {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(_s) => miette::bail!("to_xml: cannot convert text to XML; expected structured data"),
+    ) -> Result<AtomPipeline> {
+        let value = match input.into_structured_value() {
+            Some(v) => v,
+            None => miette::bail!("to_xml: cannot convert text to XML; expected structured data"),
         };
 
         let indent: usize = if args.has_flag("indent") {
@@ -54,18 +54,7 @@ impl Command for ToXmlCommand {
         };
 
         let xml = value_to_xml(&value, &root_name, indent, 0);
-        Ok(PipelineData::from_text(xml))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy_out))
+        Ok(AtomPipeline::text_or_empty(xml))
     }
 }
 

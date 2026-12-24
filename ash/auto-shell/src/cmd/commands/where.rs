@@ -9,7 +9,7 @@
 //! - Compound `and` / `or` conditions
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::parser::pipe_stages::parse_value_literal;
 use ash_core::pipeline::closure::{is_truthy, parse_closure, Closure};
 use ash_core::pipeline::operators::{compare, get_field, CmpOp};
@@ -33,34 +33,6 @@ impl Command for WhereCommand {
             )
             .required("value", "Value, unit literal, regex, or [list] to compare against")
             .passthrough_flags()
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        if args.positionals.len() == 1 {
-            if let Some(cl) = parse_closure(&args.positionals[0]) {
-                let atom_in = crate::cmd::pipeline_convert::pipeline_data_to_atom(input);
-                let atom_out = run_closure_filter(atom_in, &cl)?;
-                return Ok(crate::cmd::pipeline_convert::atom_to_pipeline_data(atom_out));
-            }
-        }
-        let pred = parse_where_predicate(&args.positionals)?;
-        match input {
-            PipelineData::Value(Value::Array(arr)) => {
-                let filtered = filter_array(&arr, &pred);
-                Ok(PipelineData::from_value(Value::Array(filtered)))
-            }
-            PipelineData::Value(_) => {
-                miette::bail!("where: input must be an array of objects");
-            }
-            PipelineData::Text(_) => {
-                miette::bail!("where: cannot filter text input");
-            }
-        }
     }
 
     fn run_atom(

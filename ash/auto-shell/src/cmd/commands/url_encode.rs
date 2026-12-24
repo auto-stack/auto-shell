@@ -3,7 +3,7 @@
 //! Encodes or decodes text using percent-encoding for common characters.
 //! Use `--decode` flag to decode instead of encode.
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
@@ -23,29 +23,13 @@ impl Command for UrlEncodeCommand {
             .flag("decode", "Decode instead of encode")
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let text = get_text(args, &input)?;
-        let result = if args.has_flag("decode") {
-            percent_decode(&text)
-        } else {
-            percent_encode(&text)
-        };
-        Ok(PipelineData::from_text(result))
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
         input: AtomPipeline,
         _shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let text = get_text(args, &legacy_in)?;
+        let text = get_text(args, input)?;
         let result = if args.has_flag("decode") {
             percent_decode(&text)
         } else {
@@ -58,13 +42,12 @@ impl Command for UrlEncodeCommand {
     }
 }
 
-fn get_text(args: &ParsedArgs, input: &PipelineData) -> Result<String> {
+fn get_text(args: &ParsedArgs, input: AtomPipeline) -> Result<String> {
     if let Some(text) = args.first() {
         return Ok(text.to_string());
     }
-    match input {
-        PipelineData::Text(s) if !s.is_empty() => Ok(s.clone()),
-        PipelineData::Value(Value::Str(s)) => Ok(s.as_str().to_string()),
+    match input.try_into_text() {
+        Some(s) if !s.is_empty() => Ok(s),
         _ => miette::bail!("url-encode: no text provided"),
     }
 }

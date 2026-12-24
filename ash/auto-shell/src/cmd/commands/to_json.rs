@@ -1,6 +1,6 @@
 //! to_json command - Convert structured Value to JSON text
 
-use crate::cmd::{Command, PipelineData, Signature};
+use crate::cmd::{Command, Signature};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
@@ -20,31 +20,16 @@ impl Command for ToJsonCommand {
             .flag("compact", "Single line output (default)")
     }
 
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let value = match input {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-
-        let pretty = args.has_flag("pretty");
-        let json = value_to_json(&value, if pretty { 2 } else { 0 }, 0);
-        Ok(PipelineData::from_text(json))
-    }
-
     fn run_atom(
         &self,
         args: &ParsedArgs,
         input: AtomPipeline,
-        shell: &mut dyn ShellContext,
+        _shell: &mut dyn ShellContext,
     ) -> Result<AtomPipeline> {
-        let legacy_in = crate::cmd::pipeline_convert::atom_to_pipeline_data(input);
-        let legacy_out = self.run(args, legacy_in, shell)?;
-        Ok(crate::cmd::pipeline_convert::pipeline_data_to_atom(legacy_out))
+        let value = input.into_value().unwrap_or_else(|| Value::str(""));
+        let pretty = args.has_flag("pretty");
+        let json = value_to_json(&value, if pretty { 2 } else { 0 }, 0);
+        Ok(AtomPipeline::text_or_empty(json))
     }
 }
 

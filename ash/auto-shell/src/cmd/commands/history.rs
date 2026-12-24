@@ -5,7 +5,7 @@
 //! `session_id`, `timestamp` — ready for `history | filter .exit_code != 0`.
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
 use miette::Result;
@@ -26,14 +26,17 @@ impl Command for HistoryCommand {
             .optional("query", "Substring filter on command text")
     }
 
-    fn run(
+    fn run_atom(
         &self,
         args: &ParsedArgs,
-        _input: PipelineData,
+        _input: AtomPipeline,
         shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
+    ) -> Result<AtomPipeline> {
         let Some(store) = shell.history_store() else {
-            return Ok(PipelineData::from_value(Value::Array(Array::new())));
+            return Ok(AtomPipeline::from_atom(Atom::new(
+                Value::Array(Array::new()),
+                AtomType::Table,
+            )));
         };
 
         let limit = args
@@ -108,22 +111,10 @@ impl Command for HistoryCommand {
             }
         }
 
-        Ok(PipelineData::from_value(Value::Array(rows)))
-    }
-
-    fn run_atom(
-        &self,
-        args: &ParsedArgs,
-        input: AtomPipeline,
-        shell: &mut dyn ShellContext,
-    ) -> Result<AtomPipeline> {
-        let data = self.run(args, PipelineData::from_value(Value::Nil), shell)?;
-        let _ = input;
-        let val = match data {
-            PipelineData::Value(v) => v,
-            PipelineData::Text(s) => Value::str(&s),
-        };
-        Ok(AtomPipeline::from_atom(Atom::new(val, AtomType::Table)))
+        Ok(AtomPipeline::from_atom(Atom::new(
+            Value::Array(rows),
+            AtomType::Table,
+        )))
     }
 }
 

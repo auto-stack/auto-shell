@@ -1,6 +1,6 @@
 //! AtomPipeline — the typed pipeline data enum
 //!
-//! Replaces `PipelineData(Value|Text)` with a richer enum that carries
+//! Typed pipeline enum carrying semantic metadata (`AtomType`).
 //! semantic type information. Every variant preserves the ability to
 //! convert back to plain text for display or legacy compatibility.
 
@@ -290,6 +290,59 @@ impl AtomPipeline {
         super::batom::encode_pipeline(self)
     }
 
+    /// Build a typed AtomPipeline from a Value using `infer_atom_type`.
+    pub fn from_value(value: Value) -> Self {
+        let atom_type = super::convert::infer_atom_type(&value);
+        AtomPipeline::from_atom(Atom::new(value, atom_type))
+    }
+
+    /// Create a Text pipeline, or Empty when the string is empty.
+    pub fn text_or_empty(s: impl Into<String>) -> Self {
+        let s = s.into();
+        if s.is_empty() {
+            AtomPipeline::Empty
+        } else {
+            AtomPipeline::Text(s)
+        }
+    }
+
+    /// Extract a structured Value from an Atom or Stream without stringifying Text/Code.
+    pub fn into_structured_value(self) -> Option<Value> {
+        match self {
+            AtomPipeline::Atom(a) => Some(a.value),
+            AtomPipeline::Stream(s) => {
+                let values: Vec<Value> = s.items.into_iter().map(|a| a.value).collect();
+                Some(Value::Array(auto_val::Array::from(values)))
+            }
+            AtomPipeline::Text(_)
+            | AtomPipeline::ExternalStream(_)
+            | AtomPipeline::Code { .. }
+            | AtomPipeline::Empty => None,
+        }
+    }
+
+    /// Extract text from Text, ExternalStream, Code, Empty, or `Value::Str` Atom.
+    /// Returns `None` for non-string structured Atoms and Streams.
+    pub fn try_into_text(self) -> Option<String> {
+        match self {
+            AtomPipeline::Text(s) => Some(s),
+            AtomPipeline::ExternalStream(es) => Some(es.read_all().unwrap_or_default()),
+            AtomPipeline::Code { spans, .. } => Some(
+                spans
+                    .iter()
+                    .map(|line| line.iter().map(|s| s.text.as_str()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            AtomPipeline::Empty => Some(String::new()),
+            AtomPipeline::Atom(a) => match a.value {
+                Value::Str(s) => Some(s.to_string()),
+                _ => None,
+            },
+            AtomPipeline::Stream(_) => None,
+        }
+    }
+
     /// Deserialize a Batom binary blob into an AtomPipeline.
     pub fn from_batom(data: &[u8]) -> Result<Self, super::batom::BatomError> {
         super::batom::decode_pipeline(data)
@@ -417,5 +470,58 @@ mod tests {
             Value::Array(a) => assert_eq!(a.len(), 0),
             other => panic!("expected empty Value::Array, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_from_value_infers_type() {
+        let p = AtomPipeline::from_value(Value::Int(42));
+        assert!(p.is_atom());
+        assert_eq!(p.atom_type(), AtomType::Nothing);
+
+        let mut obj = auto_val::Obj::new();
+        obj.set("name", Value::str("a.txt"));
+        obj.set("type", Value::str("file"));
+        let arr = auto_val::Array::from(vec![Value::Obj(Box::new(obj))]);
+        let p = AtomPipeline::from_value(Value::Array(arr));
+        assert_eq!(p.atom_type(), AtomType::FileList);
+    }
+
+    #[test]
+    fn test_text_or_empty() {
+        assert!(AtomPipeline::text_or_empty("").is_empty());
+        let p = AtomPipeline::text_or_empty("hi");
+        assert!(p.is_text());
+        assert_eq!(p.into_text(), "hi");
+    }
+
+    #[test]
+    fn test_into_structured_value() {
+        assert!(matches!(
+            AtomPipeline::atom(Value::Int(7), AtomType::Nothing).into_structured_value(),
+            Some(Value::Int(7))
+        ));
+        let stream = AtomStream::new(vec![Atom::new(Value::Int(1), AtomType::Nothing)]);
+        assert!(matches!(
+            AtomPipeline::from_stream(stream).into_structured_value(),
+            Some(Value::Array(arr)) if arr.len() == 1
+        ));
+        assert!(AtomPipeline::text("hi").into_structured_value().is_none());
+        assert!(AtomPipeline::empty().into_structured_value().is_none());
+    }
+
+    #[test]
+    fn test_try_into_text() {
+        assert_eq!(AtomPipeline::text("abc").try_into_text(), Some("abc".to_string()));
+        assert_eq!(AtomPipeline::empty().try_into_text(), Some(String::new()));
+        assert_eq!(
+            AtomPipeline::atom(Value::str("s"), AtomType::Text).try_into_text(),
+            Some("s".to_string())
+        );
+        assert_eq!(
+            AtomPipeline::atom(Value::Int(1), AtomType::Nothing).try_into_text(),
+            None
+        );
+        let stream = AtomStream::new(vec![Atom::new(Value::str("x"), AtomType::Text)]);
+        assert_eq!(AtomPipeline::from_stream(stream).try_into_text(), None);
     }
 }

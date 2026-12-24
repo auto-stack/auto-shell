@@ -1,7 +1,7 @@
 //! `detect columns` / `detect-columns` command — parse whitespace/column-aligned text into a Table (PLAN-091 T-02).
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
 use miette::Result;
@@ -44,17 +44,6 @@ impl Command for DetectCommand {
         sig.option_with_short("skip", 's', "Number of leading lines to skip")
             .flag_with_short("no-headers", 'n', "Treat first row as data and name columns column0, column1, ...")
             .flag_with_short("guess", 'g', "Guess column boundaries heuristically")
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let text = input.into_text();
-        let table = run_detect(self.direct_columns, args, &text)?;
-        Ok(PipelineData::from_value(Value::Array(table)))
     }
 
     fn run_atom(

@@ -1,7 +1,7 @@
 //! `parse` command — parse structured fields from text lines using template or regex (PLAN-091 T-02).
 
 use crate::cmd::parser::ParsedArgs;
-use crate::cmd::{Command, PipelineData, ShellContext, Signature};
+use crate::cmd::{Command, ShellContext, Signature};
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
 use miette::Result;
@@ -25,22 +25,6 @@ impl Command for ParseCommand {
                 'r',
                 "Treat pattern as a regular expression instead of a {field} template",
             )
-    }
-
-    fn run(
-        &self,
-        args: &ParsedArgs,
-        input: PipelineData,
-        _shell: &mut dyn ShellContext,
-    ) -> Result<PipelineData> {
-        let pattern = args
-            .first()
-            .ok_or_else(|| miette::miette!("parse: pattern argument is required"))?;
-        let is_regex = args.has_flag("regex");
-        let regex = compile_parse_regex(pattern, is_regex)?;
-        let lines = pipeline_data_to_lines(input);
-        let rows = parse_lines(&lines, &regex);
-        Ok(PipelineData::from_value(Value::Array(Array::from_vec(rows))))
     }
 
     fn run_atom(
@@ -86,16 +70,6 @@ fn plain_str(v: &Value) -> String {
         Value::Str(s) => s.to_string(),
         Value::String(s) => s.to_string(),
         other => other.to_string(),
-    }
-}
-
-fn pipeline_data_to_lines(input: PipelineData) -> Vec<String> {
-    match input {
-        PipelineData::Text(s) => s.lines().map(String::from).collect(),
-        PipelineData::Value(Value::Str(s)) => s.lines().map(String::from).collect(),
-        PipelineData::Value(Value::String(s)) => s.as_str().lines().map(String::from).collect(),
-        PipelineData::Value(Value::Array(arr)) => arr.iter().map(plain_str).collect(),
-        PipelineData::Value(v) => vec![plain_str(&v)],
     }
 }
 
