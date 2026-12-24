@@ -63,11 +63,12 @@ ash agent run "ls -la" --json     # 执行，拿结构化信封
 把 ASH 当**日常 shell**。80+ 内置命令（ls/grep/find/sort/...），POSIX 兼容 flag，AutoLang 脚本比 bash 强大：
 
 ```bash
-# F1/F2/F3/F4 切换输入模式
+# F1/F2/F3 切换交互模式
 # F1 = Shell 模式（默认，跟 bash 一样）
 # F2 = AutoScript 模式（写 AutoLang）
-# F3 = AI 一次翻译（自然语言 → 命令）
-# F4 = AI 对话（多轮 chat）
+# F3 = AI 对话
+# F4 = 已退役
+# F2 编辑器中：Enter 换行；Ctrl+Enter 或 F5 运行多行脚本
 ```
 
 → 快速上手见 [docs/quickstart.md](docs/quickstart.md) · 从 bash 迁移见 [docs/bash-to-ash.md](docs/bash-to-ash.md)
@@ -91,7 +92,7 @@ ash-core = { path = "../auto-shell/ash-core" }   # 纯逻辑
 
 ```bash
 git clone https://github.com/zhaopuming/auto-shell.git
-cd auto-shell/ash
+cd auto-shell
 cargo build --release
 # 二进制：target/release/ash（Windows: target/release/ash.exe）
 ```
@@ -222,7 +223,7 @@ ash agent run "<cmd>"        # 执行 + 结构化信封
 ```
 auto-shell/
 ├── ash-core/          纯逻辑引擎（零终端依赖）：parser、pipeline、security、completions
-├── ash/               CLI workspace（Plan 071 融合后两成员）
+├── ash/               CLI crate 目录（auto-shell 纯逻辑库 + ash 终端前端，统一归入根 Cargo.toml workspace）
 │   ├── auto-shell/    纯 Shell 逻辑 crate：Shell 引擎、命令注册表、AI
 │   └── ash/           ash 二进制 + 终端前端模块（frontend/：线性输出 + 尾部动态）
 ├── ash-gui/           GUI（ash-gui-auto .at 项目 + ash-server 后端，Plan 061 外部后端架构；
@@ -239,13 +240,13 @@ auto-shell/
 
 ```bash
 # 测试
-cd ash && cargo test -p ash-core && cargo test -p auto-shell
+cargo test --workspace
 
 # 构建
 cargo build --release
 
 # 运行
-cargo run -- -c "ls | sort .size | head"
+cargo run -p ash -- -c "ls | sort .size | head"
 ```
 
 ### 设计与计划文档

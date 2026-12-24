@@ -6,7 +6,7 @@
 //! script editing — opens this rounded-border input box via a ratatui
 //! [`Viewport::Inline`] on demand.
 //!
-//! - Enter inserts a newline; **Ctrl+Enter runs**; Esc exits the modal —
+//! - Enter inserts a newline; **Ctrl+Enter or F5 runs**; Esc exits the modal —
 //!   with a non-empty buffer the content is dim-committed by the caller so
 //!   nothing is lost (empty-buffer Esc is a plain exit).
 //! - Single-shot: every outcome (Run/Cancelled/Exit) closes the modal; the
@@ -36,7 +36,7 @@ use std::io;
 const VIEWPORT_HEIGHT: u16 = 12;
 
 /// Key hints shown in the box's bottom border title.
-const HINTS: &str = "Enter 换行 · Ctrl+Enter 运行 · Esc 取消退出";
+const HINTS: &str = "Enter 换行 · Ctrl+Enter/F5 运行 · Esc 取消退出";
 
 /// Whether the OS hardware cursor should track the textarea cursor (IME
 /// anchoring). Off by default — the textarea renders its own block cursor,
@@ -49,7 +49,7 @@ fn hardware_cursor() -> bool {
 /// What the caller should do after the modal closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorOutcome {
-    /// Ctrl+Enter — run the buffer content.
+    /// Ctrl+Enter or F5 — run the buffer content.
     Run(String),
     /// Esc with a non-empty buffer — dim-commit the content (caller);
     /// nothing is lost and stays copyable.
@@ -68,7 +68,7 @@ pub enum EditorOutcome {
 /// Pure key routing for the modal loop (unit-testable without a terminal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyAction {
-    /// Ctrl+Enter — submit the buffer.
+    /// Ctrl+Enter or F5 — submit the buffer.
     Submit,
     /// Esc / Ctrl+C — cancel if non-empty, exit if empty.
     Escape,
@@ -99,7 +99,12 @@ fn route_key(code: KeyCode, modifiers: KeyModifiers) -> KeyAction {
     if let Some(prefix) = mode_prefix {
         return KeyAction::ExitThen(prefix);
     }
-    if code == KeyCode::Enter && modifiers.contains(KeyModifiers::CONTROL) {
+    // Ctrl+Enter is not represented consistently by terminal protocols
+    // (many terminals send the same CR as plain Enter). Keep it for terminals
+    // that report the modifier, and provide F5 as a reliably encodable alias.
+    if (code == KeyCode::Enter && modifiers.contains(KeyModifiers::CONTROL))
+        || (code == KeyCode::F(5) && modifiers.is_empty())
+    {
         KeyAction::Submit
     } else if code == KeyCode::Enter && modifiers.is_empty() {
         KeyAction::Newline
@@ -237,6 +242,14 @@ mod tests {
     fn ctrl_enter_submits() {
         assert_eq!(
             route_key(KeyCode::Enter, KeyModifiers::CONTROL),
+            KeyAction::Submit
+        );
+    }
+
+    #[test]
+    fn f5_submits() {
+        assert_eq!(
+            route_key(KeyCode::F(5), KeyModifiers::NONE),
             KeyAction::Submit
         );
     }
