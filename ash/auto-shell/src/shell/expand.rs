@@ -103,7 +103,7 @@ impl Shell {
                 result.push(c);
                 continue;
             }
-            if c == '$' {
+            if c == '$' && !in_sq {
                 if let Some(&'{') = chars.peek() {
                     chars.next(); // consume '{'
                     in_braced_var = true;
@@ -262,10 +262,33 @@ impl Shell {
         let mut result = String::new();
         let mut chars = input.char_indices().peekable();
         let mut temp_files: Vec<std::path::PathBuf> = Vec::new();
+        let mut in_sq = false;
+        let mut in_dq = false;
+        let mut esc = false;
 
         while let Some((i, c)) = chars.next() {
-            // Detect <( pattern
-            if c == '<' && chars.peek().map(|(_, c)| *c) == Some('(') {
+            if esc {
+                esc = false;
+                result.push(c);
+                continue;
+            }
+            if c == '\\' && in_dq {
+                esc = true;
+                result.push(c);
+                continue;
+            }
+            if c == '\'' && !in_dq {
+                in_sq = !in_sq;
+                result.push(c);
+                continue;
+            }
+            if c == '"' && !in_sq {
+                in_dq = !in_dq;
+                result.push(c);
+                continue;
+            }
+            // Detect <( pattern outside quotes
+            if !in_sq && !in_dq && c == '<' && chars.peek().map(|(_, c)| *c) == Some('(') {
                 // Skip the '('
                 chars.next();
                 // Find matching closing )
@@ -351,6 +374,7 @@ impl Shell {
                     ChainOp::OutErrPipe => result.push_str(" o+e| "),
                     ChainOp::And => result.push_str(" && "),
                     ChainOp::Or => result.push_str(" || "),
+                    ChainOp::Seq => result.push_str("; "),
                 }
             }
         }
@@ -482,6 +506,25 @@ impl Shell {
     /// The first element (command name) is never expanded.
     /// If a pattern has no matches, the original pattern is kept (like bash).
     /// Results are sorted alphabetically (like bash).
+    /// Expand glob patterns (`*`, `?`, `**/`) in parsed tokens, skipping command
+    /// name (index 0) and any quoted tokens (`"*.rs"`, `'*.txt'`).
+    pub(super) fn expand_globs_tokens(
+        &self,
+        tokens: &[ash_core::parser::quote::ParsedToken],
+    ) -> Vec<String> {
+        let mut expanded = Vec::with_capacity(tokens.len());
+
+        for (i, token) in tokens.iter().enumerate() {
+            if i == 0 || token.quoted {
+                expanded.push(token.value.clone());
+                continue;
+            }
+            self.push_glob_expanded(&token.value, &mut expanded);
+        }
+
+        expanded
+    }
+
     pub(super) fn expand_globs(&self, parts: &[String]) -> Vec<String> {
         let mut expanded = Vec::with_capacity(parts.len());
 
@@ -491,60 +534,63 @@ impl Shell {
                 expanded.push(part.clone());
                 continue;
             }
-
-            // Only expand if the argument contains glob metacharacters
-            if !part.contains('*') && !part.contains('?') {
-                expanded.push(part.clone());
-                continue;
-            }
-
-            // Build absolute pattern for glob crate
-            let pattern = if part.starts_with('/') || part.starts_with('\\') {
-                part.clone()
-            } else {
-                format!("{}/{}", self.current_dir.display(), part)
-            };
-
-            // On Windows, normalize path separators for glob
-            #[cfg(windows)]
-            let pattern = pattern.replace('\\', "/");
-
-            match glob::glob(&pattern) {
-                Ok(paths) => {
-                    let mut matches: Vec<String> = paths
-                        .filter_map(|p| p.ok())
-                        .map(|p| {
-                            // Convert back to relative path if it was originally relative
-                            let abs = p.to_string_lossy().to_string();
-                            #[cfg(windows)]
-                            let abs = abs.replace('\\', "/");
-                            if !part.starts_with('/') && !part.starts_with('\\') {
-                                let prefix = format!("{}/", self.current_dir.display());
-                                #[cfg(windows)]
-                                let prefix = prefix.replace('\\', "/");
-                                if let Some(rel) = abs.strip_prefix(&prefix) {
-                                    return rel.to_string();
-                                }
-                            }
-                            abs
-                        })
-                        .collect();
-                    if matches.is_empty() {
-                        // No matches — keep original pattern (bash behaviour)
-                        expanded.push(part.clone());
-                    } else {
-                        matches.sort();
-                        expanded.extend(matches);
-                    }
-                }
-                Err(_) => {
-                    // Invalid pattern — keep original
-                    expanded.push(part.clone());
-                }
-            }
+            self.push_glob_expanded(part, &mut expanded);
         }
 
         expanded
+    }
+
+    fn push_glob_expanded(&self, part: &str, expanded: &mut Vec<String>) {
+        // Only expand if the argument contains glob metacharacters
+        if !part.contains('*') && !part.contains('?') {
+            expanded.push(part.to_string());
+            return;
+        }
+
+        // Build absolute pattern for glob crate
+        let pattern = if part.starts_with('/') || part.starts_with('\\') {
+            part.to_string()
+        } else {
+            format!("{}/{}", self.current_dir.display(), part)
+        };
+
+        // On Windows, normalize path separators for glob
+        #[cfg(windows)]
+        let pattern = pattern.replace('\\', "/");
+
+        match glob::glob(&pattern) {
+            Ok(paths) => {
+                let mut matches: Vec<String> = paths
+                    .filter_map(|p| p.ok())
+                    .map(|p| {
+                        // Convert back to relative path if it was originally relative
+                        let abs = p.to_string_lossy().to_string();
+                        #[cfg(windows)]
+                        let abs = abs.replace('\\', "/");
+                        if !part.starts_with('/') && !part.starts_with('\\') {
+                            let prefix = format!("{}/", self.current_dir.display());
+                            #[cfg(windows)]
+                            let prefix = prefix.replace('\\', "/");
+                            if let Some(rel) = abs.strip_prefix(&prefix) {
+                                return rel.to_string();
+                            }
+                        }
+                        abs
+                    })
+                    .collect();
+                if matches.is_empty() {
+                    // No matches — keep original pattern (bash behaviour)
+                    expanded.push(part.to_string());
+                } else {
+                    matches.sort();
+                    expanded.extend(matches);
+                }
+            }
+            Err(_) => {
+                // Invalid pattern — keep original
+                expanded.push(part.to_string());
+            }
+        }
     }
 
 }

@@ -6,6 +6,7 @@ version = 4
 name = "a2r-std"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "futures",
  "getrandom 0.2.17",
  "redis",
@@ -163,6 +164,8 @@ name = "ace-core"
 version = "0.1.0"
 dependencies = [
  "ace-foreign-contract",
+ "ace-frontend-autoparser",
+ "ace-source-ast",
  "ace-syntax-grammar",
  "ace-syntax-runtime",
  "anyhow",
@@ -179,6 +182,15 @@ dependencies = [
  "blake3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ace-frontend-autoparser"
+version = "0.1.0"
+dependencies = [
+ "ace-source-ast",
+ "ace-syntax-grammar",
+ "ace-syntax-runtime",
 ]
 
 [[package]]
@@ -245,6 +257,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "ace-source-ast"
+version = "0.1.0"
 
 [[package]]
 name = "ace-source-cte"
@@ -560,6 +576,7 @@ dependencies = [
  "reedline",
  "serde_json",
  "tokio",
+ "toml",
  "unicode-width 0.2.3",
  "windows-sys 0.59.0",
 ]

@@ -201,6 +201,7 @@ impl Shell {
                 out.push_str(&format!("  shell.kitty_keyboard = {}\n", config.kitty_keyboard));
                 out.push_str(&format!("  shell.shell_integration = {}\n", config.shell_integration));
                 out.push_str(&format!("  shell.inline_abbr = {}\n", config.inline_abbr));
+                out.push_str(&format!("  shell.live_tail = {}\n", config.live_tail));
                 out.push_str(&format!("  completion.case_sensitive = {}\n", config.completion_case_sensitive));
                 out.push_str(&format!("  completion.external_completer = \"{}\"\n", config.external_completer));
                 if !config.aliases.is_empty() {
@@ -228,6 +229,7 @@ impl Shell {
                     "shell.kitty_keyboard" => config.kitty_keyboard.to_string(),
                     "shell.shell_integration" => config.shell_integration.to_string(),
                     "shell.inline_abbr" => config.inline_abbr.to_string(),
+                    "shell.live_tail" => config.live_tail.to_string(),
                     "completion.case_sensitive" => config.completion_case_sensitive.to_string(),
                     "completion.external_completer" => config.external_completer.clone(),
                     _ => return Err(miette::miette!("config: unknown key '{}'", parts[2])),

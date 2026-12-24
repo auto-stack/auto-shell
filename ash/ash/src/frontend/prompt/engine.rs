@@ -49,6 +49,9 @@ pub struct AshPrompt {
     osc133: bool,
     /// PLAN-095: active `(running, stopped)` background/suspended job counts.
     active_jobs: (usize, usize),
+    /// PLAN-103: last command exit status and duration wired from REPL.
+    last_status: Option<i32>,
+    cmd_duration_ms: Option<u64>,
 }
 
 impl AshPrompt {
@@ -64,6 +67,8 @@ impl AshPrompt {
             mode_tag: "auto".to_string(),
             osc133: false,
             active_jobs: (0, 0),
+            last_status: None,
+            cmd_duration_ms: None,
             config,
         };
 
@@ -97,6 +102,16 @@ impl AshPrompt {
     /// PLAN-095: update active `(running, stopped)` job counts for right-prompt badge.
     pub fn set_job_counts(&mut self, running: usize, stopped: usize) {
         self.active_jobs = (running, stopped);
+    }
+
+    /// PLAN-103: update last command exit code shown by StatusModule/CharacterModule.
+    pub fn set_last_status(&mut self, status: Option<i32>) {
+        self.last_status = status;
+    }
+
+    /// PLAN-103: update last command duration (ms) shown by CmdDurationModule.
+    pub fn set_cmd_duration_ms(&mut self, duration_ms: Option<u64>) {
+        self.cmd_duration_ms = duration_ms;
     }
 
     /// PLAN-095: format active job badge (`None` when both counts are 0).
@@ -234,7 +249,15 @@ impl AshPrompt {
     /// Build context and render all prompt parts at once.
     /// No I/O — only reads from the global git cache.
     pub fn render_all(&self) -> (String, String, String) {
-        let ctx = AshContext::from_current();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+        let ctx = AshContext::new(
+            cwd,
+            home,
+            self.cmd_duration_ms,
+            self.last_status,
+            self.config.clone(),
+        );
         let left = self.render_left(&ctx);
         let right = self.render_right(&ctx);
         let indicator = self.render_indicator(&ctx);
@@ -255,10 +278,26 @@ impl reedline::Prompt for AshPrompt {
 
     fn render_prompt_indicator(
         &self,
-        _mode: reedline::PromptEditMode,
+        mode: reedline::PromptEditMode,
     ) -> Cow<'_, str> {
         let (_, _, indicator) = self.render_all();
-        Cow::Owned(indicator)
+        let prefix = match mode {
+            reedline::PromptEditMode::Vi(reedline::PromptViMode::Normal) => {
+                nu_ansi_term::Style::new()
+                    .fg(nu_ansi_term::Color::Yellow)
+                    .bold()
+                    .paint("[N] ")
+                    .to_string()
+            }
+            reedline::PromptEditMode::Vi(reedline::PromptViMode::Insert) => {
+                nu_ansi_term::Style::new()
+                    .fg(nu_ansi_term::Color::Green)
+                    .paint("[I] ")
+                    .to_string()
+            }
+            _ => String::new(),
+        };
+        Cow::Owned(format!("{prefix}{indicator}"))
     }
 
     fn render_prompt_multiline_indicator(&self) -> Cow<'_, str> {
@@ -356,5 +395,22 @@ mod tests {
         assert!(prompt.render_prompt_right().contains("AI"));
         prompt.set_character_symbol(">");
         assert!(prompt.render_prompt_right().contains("auto"));
+    }
+
+    #[test]
+    fn test_prompt_renders_status_duration_and_vi_indicator() {
+        use reedline::{Prompt, PromptEditMode, PromptViMode};
+
+        let mut prompt = AshPrompt::new(AshConfig::default());
+        prompt.set_last_status(Some(42));
+        prompt.set_cmd_duration_ms(Some(3500));
+        let left = prompt.render_prompt_left();
+        assert!(left.contains("42"), "expected status 42 in left prompt: {left:?}");
+        assert!(left.contains("3.5s"), "expected duration 3.5s in left prompt: {left:?}");
+
+        let vi_norm = prompt.render_prompt_indicator(PromptEditMode::Vi(PromptViMode::Normal));
+        assert!(vi_norm.contains("[N]"), "expected [N] in Vi normal indicator: {vi_norm:?}");
+        let vi_ins = prompt.render_prompt_indicator(PromptEditMode::Vi(PromptViMode::Insert));
+        assert!(vi_ins.contains("[I]"), "expected [I] in Vi insert indicator: {vi_ins:?}");
     }
 }

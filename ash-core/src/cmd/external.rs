@@ -566,6 +566,39 @@ pub fn spawn_external_stream_with_mode_env(
     direct
 }
 
+/// Spawn an external command with optional stderr redirected to `stderr_file`
+/// while capturing stdout (for pipeline stages like `cmd 2>/dev/null | grep foo`).
+pub fn spawn_external_stream_with_stderr_file(
+    input: &str,
+    current_dir: &Path,
+    stdin_data: Option<&str>,
+    stderr_file: std::fs::File,
+    env: &ProcessEnv,
+) -> Result<ExternalStream> {
+    let parts = parse_command(input);
+    if parts.is_empty() {
+        return Err(miette!("empty command"));
+    }
+    let cmd_name = &parts[0];
+    let args = &parts[1..];
+
+    let mut cmd = Command::new(cmd_name);
+    cmd.args(args)
+        .current_dir(current_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_file));
+    env.apply_to(&mut cmd);
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    restore_sigint_in_child(&mut cmd);
+    let child = cmd.spawn().map_err(not_started)?;
+    Ok(match stdin_data {
+        Some(data) => ExternalStream::new_with_stdin(child, data.to_string()),
+        None => ExternalStream::new(child),
+    })
+}
+
 fn spawn_with_mode_direct(
     cmd_name: &str,
     args: &[String],

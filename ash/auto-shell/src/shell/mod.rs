@@ -772,6 +772,41 @@ impl Shell {
         std::sync::Arc::clone(&self.abbreviations)
     }
 
+    /// PLAN-103: return all variable names visible to this session
+    /// (local vars + effective env vars + universal vars).
+    pub fn all_variable_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for (k, _) in self.vars.list_locals() {
+            names.insert(k);
+        }
+        for k in self.vars.effective_env().into_keys() {
+            names.insert(k);
+        }
+        for (k, _) in self.universal_vars.list() {
+            names.insert(k);
+        }
+        names.into_iter().collect()
+    }
+
+    /// PLAN-103: return `(name, expansion)` pairs for all abbreviations.
+    pub fn abbr_entries(&self) -> Vec<(String, String)> {
+        self.abbreviations
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .list()
+            .into_iter()
+            .map(|e| (e.name.clone(), e.expansion.clone()))
+            .collect()
+    }
+
+    /// PLAN-103: return known Auto function names from the active AV session.
+    pub fn auto_function_names(&self) -> Vec<String> {
+        match self.script_engine {
+            ScriptEngine::AutoVm => Vec::new(),
+            ScriptEngine::Av => self.av_session.function_names(),
+        }
+    }
+
     /// PLAN-089: read an environment variable from the shell's view (including process env).
     pub fn get_env_var(&self, key: &str) -> Option<String> {
         self.vars.get_env(key)
@@ -787,12 +822,12 @@ impl Shell {
             .map(|p| p.name)
             .collect();
         for name in [
-            "cd", "pwd", "echo", "help", "clear", "exit", "quit", "q",
+            "cd", "pwd", "echo", "help", "clear", "exit", "quit",
             "alias", "unalias", "abbr", "source", ".", "set", "export",
             "unset", "use", "jobs", "fg", "bg", "suspend", "history",
             "up", "u", "b", "pushd", "popd", "dirs", "hook", "config",
             "bind", "completions", "def", "env", "path", "with", "type",
-            "which", "l",
+            "which", "l", "command",
         ] {
             names.insert(name.to_string());
         }
@@ -1116,11 +1151,13 @@ impl Shell {
         // Parse command chain (|, &&, ||) and group pipe segments
         let segments = parse_chain(&expanded);
 
-        // Check if there are any && or || operators
-        let has_logic_ops = segments.iter().any(|s| matches!(s.op, Some(ChainOp::And | ChainOp::Or)));
+        // Check if there are any &&, ||, or ; operators
+        let has_logic_ops = segments
+            .iter()
+            .any(|s| matches!(s.op, Some(ChainOp::And | ChainOp::Or | ChainOp::Seq)));
 
         if has_logic_ops {
-            // Execute as a chain with short-circuit evaluation
+            // Execute as a chain with short-circuit evaluation / sequential `;`
             let groups = ash_core::parser::pipeline::group_pipe_stages(segments);
             return self.execute_chain_stages(&groups);
         }
@@ -1140,7 +1177,8 @@ impl Shell {
     /// Execute a single non-piped, non-chained command (variable/env builtins,
     /// module import, navigation, or general command dispatch).
     pub(super) fn execute_simple_command(&mut self, expanded: &str) -> Result<Option<String>> {
-        let parts: Vec<&str> = expanded.split_whitespace().collect();
+        let parsed = ash_core::parser::quote::parse_args(expanded);
+        let parts: Vec<&str> = parsed.iter().map(String::as_str).collect();
         if let Some(&first) = parts.first() {
             match first {
                 "set" | "export" | "unset" => return self.execute_var_command(&parts),
@@ -1163,34 +1201,42 @@ impl Shell {
 
     /// Execute a single command (built-in, Auto function, or external)
     ///
-    /// Handles I/O redirection (`>`, `>>`, `<`, `2>`) by stripping redirect
+    /// Handles I/O redirection (`>`, `>>`, `<`, `2>`, `2>&1`) by stripping redirect
     /// operators from the command, executing the core command, then applying
     /// file I/O as needed.
     fn execute_single_command(&mut self, input: &str) -> Result<Option<String>> {
         use crate::cmd::{auto, builtin, external};
-        use crate::parser::quote::parse_args;
+        use crate::parser::quote::parse_args_with_meta;
 
         // Plan 302 Step 1.1: Parse and strip redirections
         let (clean_input, redirect) = parse_redirect(input);
 
-        let mut parts = parse_args(&clean_input);
-        if parts.is_empty() {
+        let tokens = parse_args_with_meta(&clean_input);
+        if tokens.is_empty() {
             return Ok(None);
         }
 
-        // Plan 302 Step 2.1: Expand globs in arguments (skip command name)
-        if parts.len() > 1 {
-            parts = self.expand_globs(&parts);
-        }
+        // Plan 302 Step 2.1: Expand globs in unquoted arguments (skip command name)
+        let mut parts = if tokens.len() > 1 {
+            self.expand_globs_tokens(&tokens)
+        } else {
+            tokens.into_iter().map(|t| t.value).collect()
+        };
 
-        let cmd_name = &parts[0];
-        let args = &parts[1..];
+        // PLAN-103: Builtin escape prefix (`command <cmd>` or `^<cmd>`).
+        let (force_external, cmd_name, args, external_input_owned) =
+            extract_force_external(&parts, &clean_input, input);
+        let cmd_name = cmd_name.as_str();
+        let args_slice: Vec<String> = args;
+        let args = args_slice.as_slice();
+        let external_line = external_input_owned.as_str();
+        let _ = &mut parts;
 
         // Plan 008 (MS2-A): centralized security policy check.
         // Decide *before* dispatch whether this command will be an external
         // process (not in registry / builtins / Auto functions), since
         // --no-exec / --no-network depend on that classification.
-        let is_external = self.classify_is_external(cmd_name);
+        let is_external = force_external || self.classify_is_external(cmd_name);
 
         // PLAN-084 R-78/R-79: an external command's text is parsed again by the
         // platform (quotes stripped, `^` and `%` handled), so what remains
@@ -1256,8 +1302,74 @@ impl Shell {
 
         // If there are redirects AND it's an external command, use redirect-aware execution
         if let Some(ref redir) = redirect {
-            // For registry/builtin/auto commands: execute normally, then write output to file
-            self.set_pipeline_last(false); // redirect target is a file, not terminal
+            if !force_external {
+                // For registry/builtin/auto commands: execute normally, then write output to file
+                self.set_pipeline_last(false); // redirect target is a file, not terminal
+                if let Some(cmd) = self.registry.get(cmd_name) {
+                    let signature = cmd.signature();
+                    match crate::cmd::parser::parse_args(&signature, args) {
+                        Ok(parsed_args) => {
+                            // Auto --help generation
+                            if parsed_args.help_requested {
+                                return Ok(Some(signature.format_help()));
+                            }
+                            let atom_out = cmd.run_atom(&parsed_args, AtomPipeline::empty(), self)?;
+                            let output = self.format_output(atom_out);
+                            // If stdout is redirected (> file), the output goes to the
+                            // file and nothing returns to the caller. But a stderr-only
+                            // redirect (2>/dev/null) must NOT swallow stdout — the
+                            // command's normal output should still be returned.
+                            if redir.stdout.is_some() {
+                                self.apply_output_redirect(&output, redir)?;
+                                return Ok(None); // output went to file
+                            }
+                            return Ok(Some(output));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+
+                if let Some(output) = builtin::execute_builtin(&clean_input, &self.current_dir)? {
+                    if redir.stdout.is_some() {
+                        self.apply_output_redirect(&output, redir)?;
+                        return Ok(None);
+                    }
+                    return Ok(Some(output));
+                }
+
+                if self.has_auto_function(cmd_name) {
+                    let result = auto::execute_auto_function(self, cmd_name, args, None)?;
+                    if let Some(ref output) = result {
+                        if redir.stdout.is_some() {
+                            self.apply_output_redirect(output, redir)?;
+                            return Ok(None);
+                        }
+                    }
+                    return Ok(result);
+                }
+            }
+
+            // External command with redirects
+            let ext_clean = if force_external {
+                strip_force_external_prefix(&clean_input)
+            } else {
+                clean_input.as_str()
+            };
+            return self.execute_external_with_redirect(ext_clean, redir);
+        }
+
+        // No redirects — normal execution path
+        if !force_external {
+            // Check user-defined structured `def` commands first
+            if let Some(def) = self.custom_defs.get(cmd_name).cloned() {
+                self.set_pipeline_last(true);
+                let owned_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+                let atom_out = self.execute_custom_def(&def, &owned_args, AtomPipeline::empty())?;
+                return Ok(Some(self.format_output(atom_out)));
+            }
+
+            // Check registry first
+            self.set_pipeline_last(true); // single command = pipeline final
             if let Some(cmd) = self.registry.get(cmd_name) {
                 let signature = cmd.signature();
                 match crate::cmd::parser::parse_args(&signature, args) {
@@ -1267,100 +1379,43 @@ impl Shell {
                             return Ok(Some(signature.format_help()));
                         }
                         let atom_out = cmd.run_atom(&parsed_args, AtomPipeline::empty(), self)?;
-                        let output = self.format_output(atom_out);
-                        // If stdout is redirected (> file), the output goes to the
-                        // file and nothing returns to the caller. But a stderr-only
-                        // redirect (2>/dev/null) must NOT swallow stdout — the
-                        // command's normal output should still be returned.
-                        if redir.stdout.is_some() {
-                            self.apply_output_redirect(&output, redir)?;
-                            return Ok(None); // output went to file
-                        }
-                        return Ok(Some(output));
+                        return Ok(Some(self.format_output(atom_out)));
                     }
                     Err(e) => return Err(e),
                 }
             }
 
-            if let Some(output) = builtin::execute_builtin(&clean_input, &self.current_dir)? {
-                if redir.stdout.is_some() {
-                    self.apply_output_redirect(&output, redir)?;
-                    return Ok(None);
-                }
+            // Check for built-in commands first
+            if let Some(output) = builtin::execute_builtin(input, &self.current_dir)? {
                 return Ok(Some(output));
             }
 
-            if self.has_auto_function(cmd_name) {
-                let result = auto::execute_auto_function(self, cmd_name, args, None)?;
-                if let Some(ref output) = result {
-                    if redir.stdout.is_some() {
-                        self.apply_output_redirect(output, redir)?;
-                        return Ok(None);
-                    }
-                }
-                return Ok(result);
-            }
-
-            // External command with redirects
-            return self.execute_external_with_redirect(&clean_input, redir);
-        }
-
-        // No redirects — normal execution path
-        // Check user-defined structured `def` commands first
-        if let Some(def) = self.custom_defs.get(cmd_name).cloned() {
-            self.set_pipeline_last(true);
-            let owned_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            let atom_out = self.execute_custom_def(&def, &owned_args, AtomPipeline::empty())?;
-            return Ok(Some(self.format_output(atom_out)));
-        }
-
-        // Check registry first
-        self.set_pipeline_last(true); // single command = pipeline final
-        if let Some(cmd) = self.registry.get(cmd_name) {
-            let signature = cmd.signature();
-            match crate::cmd::parser::parse_args(&signature, args) {
-                Ok(parsed_args) => {
-                    // Auto --help generation
-                    if parsed_args.help_requested {
-                        return Ok(Some(signature.format_help()));
-                    }
-                    let atom_out = cmd.run_atom(&parsed_args, AtomPipeline::empty(), self)?;
-                    return Ok(Some(self.format_output(atom_out)));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        // Check for built-in commands first
-        if let Some(output) = builtin::execute_builtin(input, &self.current_dir)? {
-            return Ok(Some(output));
-        }
-
-        // Check if it's an Auto function
-        if self.has_auto_function(cmd_name) {
-            return auto::execute_auto_function(self, cmd_name, args, None);
-        }
-
-        // Plan 304: Auto-load from ~/.config/ash/functions/<name>.at (Fish-style)
-        if let Some(loaded) = self.try_autoload(cmd_name)? {
-            // Function was loaded, now execute it
+            // Check if it's an Auto function
             if self.has_auto_function(cmd_name) {
                 return auto::execute_auto_function(self, cmd_name, args, None);
             }
-            // The file was sourced but didn't define a matching function
-            if let Some(output) = loaded {
-                return Ok(Some(output));
-            }
-        }
 
-        // Plan 036: If the command looks like a script path (./script.ash,
-        // ../script.ash, /abs/script.ash, or bare script.ash/.at/.as/.au),
-        // auto-source it before falling through to external execution.
-        // This gives bash-like `./script` behaviour for ash scripts.
-        if self.try_source_script_path(cmd_name, args) {
-            // Script was found and sourced; any remaining args after the
-            // script path become $1, $2, ... for the sourced script.
-            return Ok(Some(String::new()));
+            // Plan 304: Auto-load from ~/.config/ash/functions/<name>.at (Fish-style)
+            if let Some(loaded) = self.try_autoload(cmd_name)? {
+                // Function was loaded, now execute it
+                if self.has_auto_function(cmd_name) {
+                    return auto::execute_auto_function(self, cmd_name, args, None);
+                }
+                // The file was sourced but didn't define a matching function
+                if let Some(output) = loaded {
+                    return Ok(Some(output));
+                }
+            }
+
+            // Plan 036: If the command looks like a script path (./script.ash,
+            // ../script.ash, /abs/script.ash, or bare script.ash/.at/.as/.au),
+            // auto-source it before falling through to external execution.
+            // This gives bash-like `./script` behaviour for ash scripts.
+            if self.try_source_script_path(cmd_name, args) {
+                // Script was found and sourced; any remaining args after the
+                // script path become $1, $2, ... for the sourced script.
+                return Ok(Some(String::new()));
+            }
         }
 
         // Otherwise, execute as external command. Plan 074 E2: with a tail
@@ -1371,7 +1426,7 @@ impl Shell {
         let result = if let Some(tx) = self.live_tail_tx.clone() {
             if self.interactive_job_control {
                 match external::execute_external_tailed_suspendable_with_env(
-                    input,
+                    external_line,
                     &self.current_dir,
                     &tx,
                     &proc_env,
@@ -1380,19 +1435,19 @@ impl Shell {
                 ) {
                     external::TailedOutcome::Completed(res) => res,
                     external::TailedOutcome::Suspended(child) => {
-                        let id = self.jobs.add_stopped(input.to_string(), child);
-                        eprintln!("\n[{}]  Stopped  {}", id, input);
+                        let id = self.jobs.add_stopped(external_line.to_string(), child);
+                        eprintln!("\n[{}]  Stopped  {}", id, external_line);
                         self.last_exit_code = 148;
                         return Ok(None);
                     }
                 }
             } else {
-                external::execute_external_tailed_with_env(input, &self.current_dir, &tx, &proc_env)
+                external::execute_external_tailed_with_env(external_line, &self.current_dir, &tx, &proc_env)
             }
         } else if self.interactive_job_control && !self.av_capture {
             let _guard = crate::signal::CtrlCGuard::new();
             match external::execute_external_foreground_with_env(
-                input,
+                external_line,
                 &self.current_dir,
                 &proc_env,
                 true,
@@ -1403,8 +1458,8 @@ impl Shell {
                     Err(miette::miette!("Command failed with exit code: {}", code))
                 }
                 Ok(external::ForegroundOutcome::Suspended(child)) => {
-                    let id = self.jobs.add_stopped(input.to_string(), child);
-                    eprintln!("\n[{}]  Stopped  {}", id, input);
+                    let id = self.jobs.add_stopped(external_line.to_string(), child);
+                    eprintln!("\n[{}]  Stopped  {}", id, external_line);
                     self.last_exit_code = 148;
                     return Ok(None);
                 }
@@ -1416,7 +1471,7 @@ impl Shell {
             // that ended it cancels the run, and a non-zero exit is its
             // result — so its effects never happen twice. Every other caller
             // keeps the fallback as it was.
-            external::execute_external_if_with_env(input, &self.current_dir, false, &proc_env, &|direct| {
+            external::execute_external_if_with_env(external_line, &self.current_dir, false, &proc_env, &|direct| {
                 !(self.av_capture
                     && (crate::signal::run_cancelled()
                         || crate::shell::reported_exit_code(&direct.to_string()).is_some()))
@@ -1436,7 +1491,7 @@ impl Shell {
     }
 
     /// Write command output to a redirect target file.
-    fn apply_output_redirect(&self, output: &str, redirect: &Redirect) -> Result<()> {
+    pub(super) fn apply_output_redirect(&self, output: &str, redirect: &Redirect) -> Result<()> {
         use std::fs::File;
         use std::io::Write;
 
@@ -1498,6 +1553,7 @@ impl Shell {
         }
 
         // stdout redirect: > file or >> file
+        let mut stdout_file: Option<File> = None;
         if let Some(ref path) = redirect.stdout {
             // PLAN-084 R-39: resolved before it is opened (see the stdin arm).
             let resolved = self.resolve_path(path, true)?;
@@ -1510,6 +1566,7 @@ impl Shell {
             } else {
                 File::create(&resolved).into_diagnostic()?
             };
+            stdout_file = Some(file.try_clone().into_diagnostic()?);
             cmd.stdout(Stdio::from(file));
         } else {
             cmd.stdout(Stdio::inherit());
@@ -1534,8 +1591,11 @@ impl Shell {
                 cmd.stderr(Stdio::from(file));
             }
             Some(StderrRedirect::ToStdout) => {
-                // If stdout is also redirected, stderr goes to the same file
-                cmd.stderr(Stdio::inherit());
+                if let Some(ref f) = stdout_file {
+                    cmd.stderr(Stdio::from(f.try_clone().into_diagnostic()?));
+                } else {
+                    cmd.stderr(Stdio::inherit());
+                }
             }
             None => {
                 cmd.stderr(Stdio::inherit());
@@ -3220,6 +3280,47 @@ fn lookup_user_home(username: &str) -> Option<String> {
     }
 }
 
+
+/// PLAN-103: Detect `command <cmd>` or `^<cmd>` builtin-escape prefixes.
+///
+/// Returns `(force_external, cmd_name, args, external_line)`.
+pub(super) fn extract_force_external(
+    parts: &[String],
+    _clean_input: &str,
+    raw_input: &str,
+) -> (bool, String, Vec<String>, String) {
+    if parts.first().map(String::as_str) == Some("command") && parts.len() >= 2 {
+        let stripped = strip_force_external_prefix(raw_input).to_string();
+        (true, parts[1].clone(), parts[2..].to_vec(), stripped)
+    } else if let Some(first) = parts.first() {
+        if let Some(rest) = first.strip_prefix('^') {
+            if !rest.is_empty() {
+                let stripped = strip_force_external_prefix(raw_input).to_string();
+                return (true, rest.to_string(), parts[1..].to_vec(), stripped);
+            }
+        }
+        (false, first.clone(), parts[1..].to_vec(), raw_input.to_string())
+    } else {
+        (false, String::new(), Vec::new(), raw_input.to_string())
+    }
+}
+
+/// Strip a leading `command ` or `^` prefix from a command line while keeping
+/// the remainder (arguments, quotes, redirects) intact.
+pub(super) fn strip_force_external_prefix(input: &str) -> &str {
+    let trimmed = input.trim_start();
+    if let Some(after) = trimmed.strip_prefix("command") {
+        if after.starts_with(|c: char| c.is_whitespace()) {
+            return after.trim_start();
+        }
+    }
+    if let Some(after) = trimmed.strip_prefix('^') {
+        if !after.is_empty() && !after.starts_with(|c: char| c.is_whitespace()) {
+            return after;
+        }
+    }
+    trimmed
+}
 
 mod builtins;
 mod expand;

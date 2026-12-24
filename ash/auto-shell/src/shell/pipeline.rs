@@ -14,11 +14,14 @@ impl Shell {
             let skip = match prev_op {
                 Some(ChainOp::And) if !last_success => true,
                 Some(ChainOp::Or) if last_success => true,
-                _ => false,
+                Some(ChainOp::Seq) | _ => false,
             };
             if skip {
                 prev_op = next_op.clone();
                 continue;
+            }
+            if prev_op == Some(ChainOp::Seq) {
+                last_err = None;
             }
 
             self.last_exit_code = 0;
@@ -210,9 +213,23 @@ impl Shell {
         }
 
         for (i, stage) in stages.iter().enumerate() {
-            let cmd = &stage.command;
-            let out_stream = stage.out_stream;
+            let raw_cmd = &stage.command;
+            let mut out_stream = stage.out_stream;
             let is_last = i == stages.len() - 1;
+
+            // PLAN-103: parse per-stage redirections (`< in`, `2> err`, `2>&1`, `> out`)
+            // on multi-stage pipelines. Single-stage `shell_query` calls intentionally
+            // preserve PLAN-084 R-44/R-54/R-83 raw-line `platform-line` checks.
+            let (clean_stage, stage_redir) = if stages.len() > 1 {
+                parse_redirect(raw_cmd)
+            } else {
+                (raw_cmd.clone(), None)
+            };
+            let cmd = if stage_redir.is_some() {
+                clean_stage.as_str()
+            } else {
+                raw_cmd.as_str()
+            };
 
             // Parse command into parts
             let parts = parse_args(cmd);
@@ -227,6 +244,16 @@ impl Shell {
                 pending_dsl_ops.push(op);
                 if is_last {
                     flush_dsl_ops!();
+                    if let Some(ref redir) = stage_redir {
+                        if redir.stdout.is_some() {
+                            if let Some(out) = input_pipeline.take() {
+                                let formatted = self.format_output(out);
+                                self.apply_output_redirect(&formatted, redir)?;
+                            }
+                            self.resolve_pipestatus();
+                            return Ok(None);
+                        }
+                    }
                     self.resolve_pipestatus();
                     return Ok(input_pipeline);
                 }
@@ -237,20 +264,66 @@ impl Shell {
             // pipeline before dispatching this command.
             flush_dsl_ops!();
 
-            let cmd_name = &parts[0];
-            let args = &parts[1..];
+            // PLAN-103: validate all stage-level redirect targets upfront
+            // (preserving PLAN-084 R-44 fail-closed path policy on non-last stages too),
+            // and handle stdin `< file` when no upstream pipe exists.
+            let mut stage_stderr_file: Option<std::fs::File> = None;
+            if let Some(ref redir) = stage_redir {
+                if let Some(ref out_path) = redir.stdout {
+                    let _ = self.resolve_path(out_path, true)?;
+                }
+                if let Some(ref in_path) = redir.stdin {
+                    if input_pipeline.is_none() {
+                        let resolved = self.resolve_path(in_path, false)?;
+                        let content = std::fs::read_to_string(&resolved).into_diagnostic()?;
+                        input_pipeline = Some(AtomPipeline::text(content));
+                    }
+                }
+                match &redir.stderr {
+                    Some(StderrRedirect::ToStdout) if !is_last => {
+                        out_stream = PipeKind::StdoutAndStderr;
+                    }
+                    Some(StderrRedirect::File(path)) => {
+                        let resolved = self.resolve_path(path, true)?;
+                        stage_stderr_file = Some(std::fs::File::create(&resolved).into_diagnostic()?);
+                    }
+                    Some(StderrRedirect::Append(path)) => {
+                        let resolved = self.resolve_path(path, true)?;
+                        stage_stderr_file = Some(
+                            std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&resolved)
+                                .into_diagnostic()?,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+
+            let (force_external, cmd_name_owned, args_owned, ext_cmd_owned) =
+                extract_force_external(&parts, cmd, cmd);
+            let cmd_name = cmd_name_owned.as_str();
+            let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+            let args_vec: Vec<String> = args_owned.clone();
+            let ext_cmd = ext_cmd_owned.as_str();
 
             // PLAN-084 R-44: a redirect left on a pipeline stage is opened by
             // the platform shell, not by ash (the stage keeps its text), so
             // the shell's path policy is applied to its targets here. A
             // refusal comes back as an error and `is_path_refusal` ends the
             // candidate's script with it.
-            self.check_redirect_targets(cmd)?;
+            // Also keep the PLAN-084 R-44 check on the raw stage text when
+            // non-last stdout redirects were not taken over by ash.
+            if !is_last && stage_redir.as_ref().and_then(|r| r.stdout.as_ref()).is_some() {
+                self.check_redirect_targets(raw_cmd)?;
+            } else {
+                self.check_redirect_targets(cmd)?;
+            }
 
             // Plan 008 (MS2-A): security policy check for each pipeline stage.
             // Pipe-stages (filter/sort/...) are internal data ops — skip them.
-            let args_vec: Vec<String> = args.to_vec();
-            let is_external = self.classify_is_external(cmd_name);
+            let is_external = force_external || self.classify_is_external(cmd_name);
             match self.policy.check(cmd_name, &args_vec, is_external) {
                 Ok(ash_core::security::Decision::Allow) => {}
                 Ok(ash_core::security::Decision::DryRun) => {
@@ -268,69 +341,86 @@ impl Shell {
                 }
             }
 
-            // ── Phase 0.5: User-defined structured `def` command ──
-            if let Some(def) = self.custom_defs.get(cmd_name).cloned() {
-                let input = input_pipeline.take().unwrap_or_else(AtomPipeline::empty);
-                self.set_pipeline_last(is_last);
-                let owned_args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-                let out = self.execute_custom_def(&def, &owned_args, input)?;
-                self.pending_pipe_statuses.push((None, 0));
-                input_pipeline = Some(match out_stream {
-                    PipeKind::Stderr => AtomPipeline::Empty,
-                    PipeKind::Stdout | PipeKind::StdoutAndStderr => out,
-                });
-                if is_last {
+            // Helper macro for finishing the last stage when stdout is redirected.
+            macro_rules! finish_last_stage {
+                ($pipe:expr) => {{
+                    if let Some(ref redir) = stage_redir {
+                        if redir.stdout.is_some() {
+                            if let Some(out) = $pipe {
+                                let formatted = self.format_output(out);
+                                self.apply_output_redirect(&formatted, redir)?;
+                            }
+                            self.resolve_pipestatus();
+                            return Ok(None);
+                        }
+                    }
                     self.resolve_pipestatus();
-                    return Ok(input_pipeline);
-                }
-                continue;
+                    return Ok($pipe);
+                }};
             }
 
-            // ── Phase 1: Registered command (uses AtomPipeline via run_atom) ──
-            if let Some(registered_cmd) = self.registry.get(cmd_name) {
-                let signature = registered_cmd.signature();
-                let input = input_pipeline.take().unwrap_or_else(AtomPipeline::empty);
+            // ── Phase 0.5: User-defined structured `def` command ──
+            if !force_external {
+                if let Some(def) = self.custom_defs.get(cmd_name).cloned() {
+                    let input = input_pipeline.take().unwrap_or_else(AtomPipeline::empty);
+                    self.set_pipeline_last(is_last);
+                    let out = self.execute_custom_def(&def, &args_vec, input)?;
+                    self.pending_pipe_statuses.push((None, 0));
+                    input_pipeline = Some(match out_stream {
+                        PipeKind::Stderr => AtomPipeline::Empty,
+                        PipeKind::Stdout | PipeKind::StdoutAndStderr => out,
+                    });
+                    if is_last {
+                        finish_last_stage!(input_pipeline);
+                    }
+                    continue;
+                }
 
-                // Tell the command whether it's the last in the pipeline so
-                // it can decide between streaming to stdout vs returning data.
-                self.set_pipeline_last(is_last);
+                // ── Phase 1: Registered command (uses AtomPipeline via run_atom) ──
+                if let Some(registered_cmd) = self.registry.get(cmd_name) {
+                    let signature = registered_cmd.signature();
+                    let input = input_pipeline.take().unwrap_or_else(AtomPipeline::empty);
 
-                match crate::cmd::parser::parse_args(&signature, args) {
-                    Ok(parsed_args) => {
-                        // Auto --help generation (prints help, doesn't pipeline)
-                        if parsed_args.help_requested {
-                            return Ok(Some(AtomPipeline::text(signature.format_help())));
-                        }
-                        match registered_cmd.run_atom(&parsed_args, input, self) {
-                            Ok(output) => {
-                                self.pending_pipe_statuses.push((None, 0));
-                                input_pipeline = Some(match out_stream {
-                                    PipeKind::Stderr => AtomPipeline::Empty,
-                                    PipeKind::Stdout | PipeKind::StdoutAndStderr => output,
-                                });
+                    // Tell the command whether it's the last in the pipeline so
+                    // it can decide between streaming to stdout vs returning data.
+                    self.set_pipeline_last(is_last && stage_redir.as_ref().and_then(|r| r.stdout.as_ref()).is_none());
+
+                    match crate::cmd::parser::parse_args(&signature, &args_vec) {
+                        Ok(parsed_args) => {
+                            // Auto --help generation (prints help, doesn't pipeline)
+                            if parsed_args.help_requested {
+                                return Ok(Some(AtomPipeline::text(signature.format_help())));
                             }
-                            Err(e) => {
-                                if matches!(out_stream, PipeKind::Stderr | PipeKind::StdoutAndStderr)
-                                    && !is_last
-                                {
-                                    self.last_exit_code = 1;
-                                    self.pending_pipe_statuses.push((None, 1));
-                                    input_pipeline = Some(AtomPipeline::text(format!("{e}")));
-                                } else {
-                                    self.pending_pipe_statuses.push((None, 1));
-                                    self.resolve_pipestatus();
-                                    return Err(e);
+                            match registered_cmd.run_atom(&parsed_args, input, self) {
+                                Ok(output) => {
+                                    self.pending_pipe_statuses.push((None, 0));
+                                    input_pipeline = Some(match out_stream {
+                                        PipeKind::Stderr => AtomPipeline::Empty,
+                                        PipeKind::Stdout | PipeKind::StdoutAndStderr => output,
+                                    });
+                                }
+                                Err(e) => {
+                                    if matches!(out_stream, PipeKind::Stderr | PipeKind::StdoutAndStderr)
+                                        && !is_last
+                                    {
+                                        self.last_exit_code = 1;
+                                        self.pending_pipe_statuses.push((None, 1));
+                                        input_pipeline = Some(AtomPipeline::text(format!("{e}")));
+                                    } else {
+                                        self.pending_pipe_statuses.push((None, 1));
+                                        self.resolve_pipestatus();
+                                        return Err(e);
+                                    }
                                 }
                             }
                         }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
+                    if is_last {
+                        finish_last_stage!(input_pipeline);
+                    }
+                    continue;
                 }
-                if is_last {
-                    self.resolve_pipestatus();
-                    return Ok(input_pipeline);
-                }
-                continue;
             }
 
             // ── Phase 2: OS pipe chaining (external → external) ──
@@ -347,8 +437,8 @@ impl Shell {
 
             if prev_is_stream
                 && out_stream == PipeKind::Stdout
-                && !builtin::is_legacy_builtin(cmd_name)
-                && !self.has_auto_function(cmd_name)
+                && stage_stderr_file.is_none()
+                && (force_external || (!builtin::is_legacy_builtin(cmd_name) && !self.has_auto_function(cmd_name)))
             {
                 let stream = input_pipeline
                     .take()
@@ -356,7 +446,7 @@ impl Shell {
                     .expect("just checked is_external_stream");
                 let raw_stdout = stream.into_raw_stdout();
                 let new_stream = external::spawn_external_chained_with_env(
-                    cmd,
+                    ext_cmd,
                     &self.current_dir,
                     raw_stdout,
                     &proc_env,
@@ -365,7 +455,7 @@ impl Shell {
                     .push((Some(new_stream.exit_status_handle()), 0));
                 input_pipeline = Some(AtomPipeline::ExternalStream(new_stream));
                 if is_last {
-                    return Ok(input_pipeline);
+                    finish_last_stage!(input_pipeline);
                 }
                 continue;
             }
@@ -381,67 +471,142 @@ impl Shell {
 
             let output_pipeline = if let Some(input) = &input_str {
                 // With pipeline input
-                if let Some(output) =
-                    builtin::execute_builtin_with_input(cmd, &self.current_dir, Some(input))?
-                {
-                    Some(AtomPipeline::text(output))
-                } else if self.has_auto_function(cmd_name) {
-                    let output =
-                        auto::execute_auto_function(self, cmd_name, args, Some(input))?;
-                    output.map(|s| AtomPipeline::text(s))
+                if !force_external {
+                    if let Some(output) =
+                        builtin::execute_builtin_with_input(cmd, &self.current_dir, Some(input))?
+                    {
+                        Some(AtomPipeline::text(output))
+                    } else if self.has_auto_function(cmd_name) {
+                        let output =
+                            auto::execute_auto_function(self, cmd_name, &args_vec, Some(input))?;
+                        output.map(|s| AtomPipeline::text(s))
+                    } else {
+                        let stream = if let Some(err_file) = stage_stderr_file.take() {
+                            external::spawn_external_stream_with_stderr_file(
+                                ext_cmd,
+                                &self.current_dir,
+                                Some(input),
+                                err_file,
+                                &proc_env,
+                            )?
+                        } else {
+                            let capture = match out_stream {
+                                PipeKind::Stdout => StreamCapture::Stdout,
+                                PipeKind::Stderr => StreamCapture::Stderr,
+                                PipeKind::StdoutAndStderr => StreamCapture::Both,
+                            };
+                            external::spawn_external_stream_with_mode_env(
+                                ext_cmd,
+                                &self.current_dir,
+                                Some(input),
+                                capture,
+                                &proc_env,
+                            )?
+                        };
+                        self.pending_pipe_statuses
+                            .push((Some(stream.exit_status_handle()), 0));
+                        Some(AtomPipeline::ExternalStream(stream))
+                    }
                 } else {
-                    // Spawn external command, piping upstream output to stdin
-                    let capture = match out_stream {
-                        PipeKind::Stdout => StreamCapture::Stdout,
-                        PipeKind::Stderr => StreamCapture::Stderr,
-                        PipeKind::StdoutAndStderr => StreamCapture::Both,
+                    let stream = if let Some(err_file) = stage_stderr_file.take() {
+                        external::spawn_external_stream_with_stderr_file(
+                            ext_cmd,
+                            &self.current_dir,
+                            Some(input),
+                            err_file,
+                            &proc_env,
+                        )?
+                    } else {
+                        let capture = match out_stream {
+                            PipeKind::Stdout => StreamCapture::Stdout,
+                            PipeKind::Stderr => StreamCapture::Stderr,
+                            PipeKind::StdoutAndStderr => StreamCapture::Both,
+                        };
+                        external::spawn_external_stream_with_mode_env(
+                            ext_cmd,
+                            &self.current_dir,
+                            Some(input),
+                            capture,
+                            &proc_env,
+                        )?
                     };
-                    let stream = external::spawn_external_stream_with_mode_env(
-                        cmd,
-                        &self.current_dir,
-                        Some(input),
-                        capture,
-                        &proc_env,
-                    )?;
                     self.pending_pipe_statuses
                         .push((Some(stream.exit_status_handle()), 0));
                     Some(AtomPipeline::ExternalStream(stream))
                 }
             } else {
                 // No pipeline input
-                if let Some(output) = builtin::execute_builtin(cmd, &self.current_dir)? {
-                    self.pending_pipe_statuses.push((None, 0));
-                    Some(AtomPipeline::text(output))
-                } else if self.has_auto_function(cmd_name) {
-                    self.pending_pipe_statuses.push((None, 0));
-                    let output = auto::execute_auto_function(self, cmd_name, args, None)?;
-                    output.map(|s| AtomPipeline::text(s))
+                if !force_external {
+                    if let Some(output) = builtin::execute_builtin(cmd, &self.current_dir)? {
+                        self.pending_pipe_statuses.push((None, 0));
+                        Some(AtomPipeline::text(output))
+                    } else if self.has_auto_function(cmd_name) {
+                        self.pending_pipe_statuses.push((None, 0));
+                        let output = auto::execute_auto_function(self, cmd_name, &args_vec, None)?;
+                        output.map(|s| AtomPipeline::text(s))
+                    } else {
+                        let stream = if let Some(err_file) = stage_stderr_file.take() {
+                            external::spawn_external_stream_with_stderr_file(
+                                ext_cmd,
+                                &self.current_dir,
+                                None,
+                                err_file,
+                                &proc_env,
+                            )?
+                        } else {
+                            let capture = match out_stream {
+                                PipeKind::Stdout => StreamCapture::Stdout,
+                                PipeKind::Stderr => StreamCapture::Stderr,
+                                PipeKind::StdoutAndStderr => StreamCapture::Both,
+                            };
+                            external::spawn_external_stream_with_mode_env(
+                                ext_cmd,
+                                &self.current_dir,
+                                None,
+                                capture,
+                                &proc_env,
+                            )?
+                        };
+                        self.pending_pipe_statuses
+                            .push((Some(stream.exit_status_handle()), 0));
+                        Some(AtomPipeline::ExternalStream(stream))
+                    }
                 } else {
-                    // Spawn external command with streaming output
-                    let capture = match out_stream {
-                        PipeKind::Stdout => StreamCapture::Stdout,
-                        PipeKind::Stderr => StreamCapture::Stderr,
-                        PipeKind::StdoutAndStderr => StreamCapture::Both,
+                    let stream = if let Some(err_file) = stage_stderr_file.take() {
+                        external::spawn_external_stream_with_stderr_file(
+                            ext_cmd,
+                            &self.current_dir,
+                            None,
+                            err_file,
+                            &proc_env,
+                        )?
+                    } else {
+                        let capture = match out_stream {
+                            PipeKind::Stdout => StreamCapture::Stdout,
+                            PipeKind::Stderr => StreamCapture::Stderr,
+                            PipeKind::StdoutAndStderr => StreamCapture::Both,
+                        };
+                        external::spawn_external_stream_with_mode_env(
+                            ext_cmd,
+                            &self.current_dir,
+                            None,
+                            capture,
+                            &proc_env,
+                        )?
                     };
-                    let stream = external::spawn_external_stream_with_mode_env(
-                        cmd,
-                        &self.current_dir,
-                        None,
-                        capture,
-                        &proc_env,
-                    )?;
                     self.pending_pipe_statuses
                         .push((Some(stream.exit_status_handle()), 0));
                     Some(AtomPipeline::ExternalStream(stream))
                 }
             };
+            let _ = args;
 
             // Store AtomPipeline for next command
             input_pipeline = output_pipeline;
 
-            // If this is the last command, return the final output as text
+            // If this is the last command, return the final output (or write to redirect)
             if is_last {
-                return Ok(input_pipeline);
+                finish_last_stage!(input_pipeline);
             }
         }
 

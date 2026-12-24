@@ -4,8 +4,9 @@
 > **约定**:立项时先读本文件取下一个可用编号,写计划文件的同时把本文件 +1
 > 并在同一次提交里入库;归档(移入 archive/)不改号。
 
-- 下一个可用编号:**103**
+- 下一个可用编号:**104**
 - 近期在册:
+  - 103 主力 CLI Shell 核心语义、TTY 透传与交互断线修复（设计 043 Stage 1）— [进行中](103-daily-driver-phase1-core-ux-and-semantics.md)
   - 102 ARM64 上的 ash Linux C 字符指针 — [已归档](archive/102-arm64-landlock-c-char.md)
   - 101 Linux 交叉编译与 Aunix 虚拟机全功能分阶段验证及缺陷修复 — [已归档](archive/101-linux-cross-compile-and-aunix-vm-verification.md)
   - 100 Phase 4B / 方向二：OS 级内核沙箱加固（R5：Windows Job 限额 / Linux Landlock+rlimit / macOS Seatbelt）与跨平台 Agent 原子工具箱（`show --lines` / `tree` / `search` / `patch`） — [已归档](archive/100-os-sandbox-r5-and-agent-atomic-toolbox.md)

@@ -15,7 +15,13 @@ use crate::completions::{Completion, CompletionKind};
 /// environment variables plus a fixed fallback set, filtered to the typed
 /// prefix and deduplicated.
 pub fn complete_auto(input: &str) -> Vec<Completion> {
-    // Only complete if input starts with $
+    complete_auto_with_vars(input, &[])
+}
+
+/// Complete shell variables (`$name`, `${name}`), merging session-local
+/// `extra_vars` (from `ShellVars` and universal vars) with OS `std::env::vars()`.
+pub fn complete_auto_with_vars(input: &str, extra_vars: &[String]) -> Vec<Completion> {
+    // Only complete if input contains $
     if !input.contains('$') {
         return Vec::new();
     }
@@ -32,9 +38,13 @@ pub fn complete_auto(input: &str) -> Vec<Completion> {
         var_part
     };
 
-    // Gather candidate variable names: real env vars + a fallback list of
-    // common ones (so PATH/HOME still appear even if somehow unset).
+    // Gather candidate variable names: real env vars + session vars + fallback list.
     let mut names: Vec<String> = std::env::vars().map(|(k, _)| k).collect();
+    for var in extra_vars {
+        if !var.is_empty() {
+            names.push(var.clone());
+        }
+    }
     for &fallback in COMMON_VARS {
         names.push(fallback.to_string());
     }
@@ -141,5 +151,17 @@ mod tests {
         let completions = complete_auto("$PATH");
         let count = completions.iter().filter(|c| c.display == "PATH").count();
         assert_eq!(count, 1, "PATH should appear exactly once: {:?}", completions);
+    }
+
+    #[test]
+    fn extra_session_vars_are_completed_and_deduplicated() {
+        let extras = vec!["ASH_103_SESSION_VAR".to_string(), "PATH".to_string()];
+        let completions = complete_auto_with_vars("$ASH_103_", &extras);
+        assert!(completions.iter().any(|c| c.display == "ASH_103_SESSION_VAR"));
+        let path_count = complete_auto_with_vars("$PATH", &extras)
+            .iter()
+            .filter(|c| c.display == "PATH")
+            .count();
+        assert_eq!(path_count, 1);
     }
 }

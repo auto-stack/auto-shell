@@ -758,6 +758,14 @@ impl AvSession {
         })
     }
 
+    pub(crate) fn function_names(&self) -> Vec<String> {
+        self.blocks
+            .keys()
+            .filter(|name| self.has_function(name))
+            .cloned()
+            .collect()
+    }
+
     /// The names carried: block declarations first, then bindings.
     pub fn carried(&self) -> Vec<String> {
         let mut names: Vec<String> = self.blocks.keys().cloned().collect();

@@ -223,6 +223,7 @@ impl AbbrTable {
                     ChainOp::OutErrPipe => result.push_str(" o+e| "),
                     ChainOp::And => result.push_str(" && "),
                     ChainOp::Or => result.push_str(" || "),
+                    ChainOp::Seq => result.push_str("; "),
                 }
             }
         }

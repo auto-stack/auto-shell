@@ -44,7 +44,10 @@ pub struct Repl {
     osc133_enabled: bool,
     /// PLAN-090: structured SQLite history store (file-backed or in-memory for --private).
     history_store: HistoryStore,
-
+    /// PLAN-103: shared cwd kept in sync with `Shell::pwd()` for `AshHinter`.
+    live_cwd: Arc<RwLock<PathBuf>>,
+    /// PLAN-103: opt-in live tail preview viewport for single external commands.
+    live_tail: bool,
 }
 
 impl Repl {
@@ -203,6 +206,8 @@ impl Repl {
             shell.get_env_var("PATH"),
         )));
         let live_buffer = Arc::new(Mutex::new(LiveBuffer::default()));
+        let live_cwd = Arc::new(RwLock::new(shell.pwd()));
+        let live_tail = shell_config.live_tail;
 
         let edit_mode: Box<dyn reedline::EditMode> = Box::new(AbbrEditMode::new(
             edit_mode,
@@ -227,7 +232,8 @@ impl Repl {
             Some(Box::new(
                 AshHinter::default()
                     .with_style(hint_style)
-                    .with_min_chars(shell_config.autosuggestion_min_chars),
+                    .with_min_chars(shell_config.autosuggestion_min_chars)
+                    .with_live_cwd(Arc::clone(&live_cwd)),
             ))
         } else {
             None
@@ -263,7 +269,7 @@ impl Repl {
             line_editor = line_editor.with_hinter(h);
         }
 
-        Ok(Self {
+        let repl = Self {
             shell,
             line_editor,
             prompt,
@@ -274,7 +280,13 @@ impl Repl {
             highlight_ctx,
             osc133_enabled,
             history_store,
-        })
+            live_cwd,
+            live_tail,
+        };
+        // Populate completion state (aliases, abbrs, Auto fns, PATH, session vars)
+        // immediately after loading ~/.ashrc and plugins.
+        repl.sync_completion_state();
+        Ok(repl)
     }
 
     /// PLAN-084 T-03: select the script engine for the interactive session
@@ -352,8 +364,12 @@ impl Repl {
         // large) history file.
         let recent = self.history_store.recent_commands(50);
 
+        let cwd = self.shell.pwd();
+        if let Ok(mut lc) = self.live_cwd.write() {
+            *lc = cwd.clone();
+        }
         if let Ok(mut state) = self.completion_state.lock() {
-            state.current_dir = self.shell.pwd().to_path_buf();
+            state.current_dir = cwd.clone();
             // Plan 032 M0.3: mirror the shell accessors (029 §2.3) into the
             // completion context. `last_command_line()` is None before the
             // first command; map it so the Option round-trips faithfully.
@@ -362,9 +378,13 @@ impl Repl {
             state.history = recent;
             state.aliases = self.shell.aliases().clone();
             state.custom_signatures = self.shell.custom_def_signatures();
+            state.path_env = self.shell.get_env_var("PATH");
+            state.env_vars = self.shell.all_variable_names();
+            state.abbrs = self.shell.abbr_entries();
+            state.auto_functions = self.shell.auto_function_names();
         }
         if let Ok(mut ctx) = self.highlight_ctx.write() {
-            ctx.cwd = self.shell.pwd();
+            ctx.cwd = cwd;
             let mut cmds: std::collections::HashSet<String> =
                 self.shell.aliases().keys().cloned().collect();
             for name in self.shell.custom_def_names() {
@@ -919,6 +939,8 @@ impl Repl {
             ScriptEngine::AutoVm => self.execute_default_submission(content),
         };
         let elapsed = start.elapsed();
+        self.prompt.set_last_status(Some(exit_code));
+        self.prompt.set_cmd_duration_ms(Some(elapsed.as_millis() as u64));
         let term_width = crossterm::terminal::size().map(|(w, _)| w).unwrap_or(0);
         if let Some(status) =
             crate::block_header::render_failure_status(exit_code, elapsed, term_width)
@@ -1041,13 +1063,18 @@ impl Repl {
         (snippet, exit_code)
     }
 
-    /// Plan 074 E2 / 077 E3: eligibility for the live tail preview.
-    /// [`TailKind::External`] — a plain single external command (no shell
-    /// structures), not on the interactive list (vim/less/top need a real
-    /// tty). [`TailKind::Structured`] — an instrumented registry command
-    /// (find). `ASH_NO_TAIL=1` is the shared escape hatch.
+    /// Plan 074 E2 / 077 E3 / PLAN-103: eligibility for the live tail preview.
+    /// Opt-in via `shell.live_tail = true` or `ASH_LIVE_TAIL=1` so ordinary
+    /// external commands inherit the real TTY by default (preserving ANSI colors,
+    /// pagers, progress bars, interactive prompts, and Ctrl+Z job control).
+    /// `ASH_NO_TAIL=1` always forces off.
     fn should_tail(&self, command: &str) -> Option<crate::frontend::tail_cmd::TailKind> {
         if std::env::var("ASH_NO_TAIL").map(|v| v == "1").unwrap_or(false) {
+            return None;
+        }
+        let enabled = self.live_tail
+            || std::env::var("ASH_LIVE_TAIL").map(|v| v == "1").unwrap_or(false);
+        if !enabled {
             return None;
         }
         if !crate::frontend::tail_cmd::tail_eligible_line(command) {
@@ -1363,11 +1390,10 @@ impl Repl {
                         continue;
                     }
 
-                    // Plan 304: Ctrl+E — open line in editor
-                    // If line starts with "\x05" (Ctrl+E character), edit in $EDITOR
-                    if line.starts_with('\x05') {
-                        line = line[1..].trim().to_string();
-                        line = match self.edit_in_editor(&line) {
+                    // Plan 304 / PLAN-103: Alt+E — edit current line in $EDITOR
+                    // (marker \x05 is appended after any typed text, matching Ctrl+O).
+                    if let Some(prefill) = line.strip_suffix('\x05') {
+                        line = match self.edit_in_editor(prefill.trim_start_matches('\x05').trim()) {
                             Ok(edited) => edited,
                             Err(e) => {
                                 eprintln!("editor: {}", e);
@@ -1438,8 +1464,8 @@ impl Repl {
                         }
                     }
 
-                    // Handle exit command
-                    if line == "exit" || line == "quit" || line == "q" {
+                    // Handle exit command (`exit`, `exit N`, `quit`; bare `q` removed to avoid accidental exit)
+                    if let Some(exit_code) = parse_repl_exit(&line) {
                         for note in self.shell.reap_job_notifications() {
                             eprintln!("{note}");
                         }
@@ -1452,6 +1478,9 @@ impl Repl {
                             continue;
                         }
                         println!("Goodbye!");
+                        if exit_code != 0 {
+                            std::process::exit(exit_code);
+                        }
                         break;
                     }
                     warned_active_jobs = false;
@@ -1475,6 +1504,8 @@ impl Repl {
                                 1
                             }
                         };
+                        self.prompt.set_last_status(Some(exit_code));
+                        self.prompt.set_cmd_duration_ms(Some(elapsed.as_millis() as u64));
                         let _ = self.line_editor.update_last_command_context(&|mut item| {
                             item.cwd = Some(cmd_cwd.clone());
                             item.exit_status = Some(exit_code as i64);
@@ -1514,6 +1545,8 @@ impl Repl {
                     let cmd_start = std::time::Instant::now();
                     let (output_snippet, exit_code) = self.execute_with_header(&line);
                     let elapsed = cmd_start.elapsed();
+                    self.prompt.set_last_status(Some(exit_code));
+                    self.prompt.set_cmd_duration_ms(Some(elapsed.as_millis() as u64));
                     let _ = self.line_editor.update_last_command_context(&|mut item| {
                         item.cwd = Some(cmd_cwd.clone());
                         item.exit_status = Some(exit_code as i64);
@@ -1678,9 +1711,8 @@ use auto_shell::ai::brief::{brief_args, brief_tool_result, brief_truncate};
 
 /// Common ash keybindings added to every edit-mode keybinding set (Tab
 /// completion, Ctrl+F hint accept, Ctrl+R history menu, F1-F3 mode switches,
-/// Esc unlock, Alt+1/2/3/4 aliases). Module-scope so both the initial editor
-/// build and runtime multiline rebuilds share one source of truth.
-fn add_common_keybindings(keybindings: &mut reedline::Keybindings) {
+/// Esc unlock in Emacs / Alt+0 unlock everywhere, Alt+E external editor, Alt+1/2/3).
+fn add_common_keybindings(keybindings: &mut reedline::Keybindings, is_vi: bool) {
     keybindings.add_binding(
         KeyModifiers::NONE,
         KeyCode::Tab,
@@ -1722,27 +1754,30 @@ fn add_common_keybindings(keybindings: &mut reedline::Keybindings) {
         KeyCode::Char('s'),
         ReedlineEvent::SearchHistory,
     );
-            // Plan 304: Ctrl+E — edit in $EDITOR (sends \x05 prefix)
-            keybindings.add_binding(
-                KeyModifiers::CONTROL,
-                KeyCode::Char('e'),
-                ReedlineEvent::Edit(vec![EditCommand::InsertString("\x05".to_string())]),
-            );
-            // Plan 070: Ctrl+O — open the embedded script editor with the
-            // current line prefilled (sends \x0f AFTER any typed text; the
-            // run() branch uses strip_suffix). Overrides reedline's own
-            // OpenEditor default — the embedded modal replaces it.
-            keybindings.add_binding(
-                KeyModifiers::CONTROL,
-                KeyCode::Char('o'),
-                ReedlineEvent::Multiple(vec![
-                    ReedlineEvent::Edit(vec![EditCommand::InsertString("\x0f".to_string())]),
-                    ReedlineEvent::Submit,
-                ]),
-            );
-            // Plan 070: Ctrl+Enter submits — same key as the editor modal's
-            // run action, one muscle memory across inline and modal.
-            keybindings.add_binding(KeyModifiers::CONTROL, KeyCode::Enter, ReedlineEvent::Submit);
+    // PLAN-103: Alt+E opens current line in $EDITOR (preserving Emacs Ctrl+E for end-of-line).
+    keybindings.add_binding(
+        KeyModifiers::ALT,
+        KeyCode::Char('e'),
+        ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Edit(vec![EditCommand::InsertString("\x05".to_string())]),
+            ReedlineEvent::Submit,
+        ]),
+    );
+    // Plan 070: Ctrl+O — open the embedded script editor with the
+    // current line prefilled (sends \x0f AFTER any typed text; the
+    // run() branch uses strip_suffix). Overrides reedline's own
+    // OpenEditor default — the embedded modal replaces it.
+    keybindings.add_binding(
+        KeyModifiers::CONTROL,
+        KeyCode::Char('o'),
+        ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Edit(vec![EditCommand::InsertString("\x0f".to_string())]),
+            ReedlineEvent::Submit,
+        ]),
+    );
+    // Plan 070: Ctrl+Enter submits — same key as the editor modal's
+    // run action, one muscle memory across inline and modal.
+    keybindings.add_binding(KeyModifiers::CONTROL, KeyCode::Enter, ReedlineEvent::Submit);
     // Plan 322: F1/F2/F3 mode switching. Insert a prefix char + submit
     // immediately (no Enter needed). The run loop detects the prefix.
     keybindings.add_binding(
@@ -1770,10 +1805,22 @@ fn add_common_keybindings(keybindings: &mut reedline::Keybindings) {
         ]),
     );
     // (F4 retired 2026-08-26: F3 is the only AI entry — user decision.)
-    // Esc — unlock mode (insert \x14 + submit).
+    // Esc — unlock mode in Emacs only; in Vi mode Esc MUST remain bound to
+    // switching from Insert to Normal mode.
+    if !is_vi {
+        keybindings.add_binding(
+            KeyModifiers::NONE,
+            KeyCode::Esc,
+            ReedlineEvent::Multiple(vec![
+                ReedlineEvent::Edit(vec![EditCommand::InsertString("\x14".to_string())]),
+                ReedlineEvent::Submit,
+            ]),
+        );
+    }
+    // Alt+0 — universal mode-unlock shortcut working in both Emacs and Vi modes.
     keybindings.add_binding(
-        KeyModifiers::NONE,
-        KeyCode::Esc,
+        KeyModifiers::ALT,
+        KeyCode::Char('0'),
         ReedlineEvent::Multiple(vec![
             ReedlineEvent::Edit(vec![EditCommand::InsertString("\x14".to_string())]),
             ReedlineEvent::Submit,
@@ -1792,7 +1839,123 @@ fn add_common_keybindings(keybindings: &mut reedline::Keybindings) {
     }
 }
 
-/// Build the line editor's edit mode (Emacs or Vi + ash keybindings).
+/// PLAN-103: parse interactive REPL exit commands (`exit`, `exit N`, `quit`).
+/// Bare `q` is intentionally NOT matched to prevent accidental shell exits.
+fn parse_repl_exit(line: &str) -> Option<i32> {
+    let trimmed = line.trim();
+    if trimmed == "exit" || trimmed == "quit" {
+        return Some(0);
+    }
+    if let Some(rest) = trimmed.strip_prefix("exit ") {
+        let code_str = rest.trim();
+        if code_str.is_empty() {
+            return Some(0);
+        }
+        return code_str.parse::<i32>().ok();
+    }
+    None
+}
+
+/// PLAN-103: parse a key spec like `ctrl+r`, `alt+left`, `f5`, `tab`.
+fn parse_binding_key(spec: &str) -> Option<(KeyModifiers, KeyCode)> {
+    let lower = spec.trim().to_ascii_lowercase();
+    let mut mods = KeyModifiers::NONE;
+    let parts: Vec<&str> = lower.split('+').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    for &m in &parts[..parts.len() - 1] {
+        match m {
+            "ctrl" | "control" => mods |= KeyModifiers::CONTROL,
+            "alt" | "meta" => mods |= KeyModifiers::ALT,
+            "shift" => mods |= KeyModifiers::SHIFT,
+            _ => return None,
+        }
+    }
+    let key = parts[parts.len() - 1];
+    let code = match key {
+        "enter" | "return" => KeyCode::Enter,
+        "tab" => KeyCode::Tab,
+        "esc" | "escape" => KeyCode::Esc,
+        "backspace" | "bs" => KeyCode::Backspace,
+        "left" => KeyCode::Left,
+        "right" => KeyCode::Right,
+        "up" => KeyCode::Up,
+        "down" => KeyCode::Down,
+        "home" => KeyCode::Home,
+        "end" => KeyCode::End,
+        "space" => KeyCode::Char(' '),
+        k if k.starts_with('f') && k.len() >= 2 => {
+            let n = k[1..].parse::<u8>().ok()?;
+            if (1..=12).contains(&n) {
+                KeyCode::F(n)
+            } else {
+                return None;
+            }
+        }
+        k if k.chars().count() == 1 => KeyCode::Char(k.chars().next()?),
+        _ => return None,
+    };
+    Some((mods, code))
+}
+
+/// PLAN-103: map action names from `bindings.toml` to reedline events.
+fn parse_binding_action(action: &str) -> Option<ReedlineEvent> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "history-search" => Some(ReedlineEvent::Menu("history_menu".to_string())),
+        "complete" => Some(ReedlineEvent::HistoryHintComplete),
+        "edit-line" => Some(ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Edit(vec![EditCommand::InsertString("\x05".to_string())]),
+            ReedlineEvent::Submit,
+        ])),
+        "open-editor" => Some(ReedlineEvent::Multiple(vec![
+            ReedlineEvent::Edit(vec![EditCommand::InsertString("\x0f".to_string())]),
+            ReedlineEvent::Submit,
+        ])),
+        "repaint" => Some(ReedlineEvent::Repaint),
+        "clear-screen" => Some(ReedlineEvent::ClearScreen),
+        "submit" => Some(ReedlineEvent::Submit),
+        _ => None,
+    }
+}
+
+/// Apply key->action bindings from TOML content (used by startup loader and tests).
+fn apply_bindings_toml(keybindings: &mut reedline::Keybindings, content: &str) {
+    let Ok(val) = toml::from_str::<toml::Value>(content) else {
+        eprintln!("ash: warning: invalid TOML in bindings.toml");
+        return;
+    };
+    let Some(table) = val.as_table() else {
+        return;
+    };
+    for (k, v) in table {
+        let Some(action_name) = v.as_str() else {
+            continue;
+        };
+        let Some((mods, code)) = parse_binding_key(k) else {
+            eprintln!("ash: warning: unknown key '{k}' in bindings.toml");
+            continue;
+        };
+        let Some(event) = parse_binding_action(action_name) else {
+            eprintln!("ash: warning: unknown action '{action_name}' in bindings.toml");
+            continue;
+        };
+        keybindings.add_binding(mods, code, event);
+    }
+}
+
+/// Load `~/.config/ash/bindings.toml` written by the `bind` builtin.
+fn load_custom_keybindings(keybindings: &mut reedline::Keybindings) {
+    let Some(cfg_dir) = dirs::config_dir() else {
+        return;
+    };
+    let bindings_path = cfg_dir.join("ash").join("bindings.toml");
+    if let Ok(content) = std::fs::read_to_string(&bindings_path) {
+        apply_bindings_toml(keybindings, &content);
+    }
+}
+
+/// Build the line editor's edit mode (Emacs or Vi + ash keybindings + bindings.toml).
 ///
 /// Multi-line editing is NOT done here — Plan 070 moved it to the editor
 /// modal (`editor_overlay`), which runs between `read_line` calls with its
@@ -1803,20 +1966,25 @@ fn build_edit_mode(use_vi: bool) -> Box<dyn reedline::EditMode> {
     if use_vi {
         let mut insert_kb = default_vi_insert_keybindings();
         let normal_kb = default_vi_normal_keybindings();
-        add_common_keybindings(&mut insert_kb);
+        add_common_keybindings(&mut insert_kb, true);
+        load_custom_keybindings(&mut insert_kb);
         Box::new(Vi::new(insert_kb, normal_kb))
     } else {
         let mut keybindings = default_emacs_keybindings();
-        add_common_keybindings(&mut keybindings);
+        add_common_keybindings(&mut keybindings, false);
+        load_custom_keybindings(&mut keybindings);
         Box::new(Emacs::new(keybindings))
     }
 }
 
 #[cfg(test)]
 mod build_edit_mode_tests {
-    use super::build_edit_mode;
+    use super::{apply_bindings_toml, build_edit_mode, parse_repl_exit};
     use crossterm::event::{Event, KeyEvent, KeyEventKind, KeyEventState};
-    use reedline::{EditCommand, EditMode, KeyCode, KeyModifiers, ReedlineEvent, ReedlineRawEvent};
+    use reedline::{
+        default_emacs_keybindings, EditCommand, KeyCode, KeyModifiers,
+        PromptEditMode, PromptViMode, ReedlineEvent, ReedlineRawEvent,
+    };
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> ReedlineRawEvent {
         ReedlineRawEvent::try_from(Event::Key(KeyEvent {
@@ -1866,6 +2034,70 @@ mod build_edit_mode_tests {
             }
             other => panic!("expected Multiple, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn emacs_ctrl_e_moves_to_line_end_and_alt_e_opens_editor() {
+        let mut em = build_edit_mode(false);
+        let ev_ctrl_e = em.parse_event(key(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        let moves_to_end = |ev: &ReedlineEvent| match ev {
+            ReedlineEvent::Edit(cmds) => cmds.contains(&EditCommand::MoveToLineEnd { select: false }),
+            ReedlineEvent::UntilFound(events) => events.iter().any(|sub| {
+                matches!(sub, ReedlineEvent::Edit(cmds) if cmds.contains(&EditCommand::MoveToLineEnd { select: false }))
+            }),
+            _ => false,
+        };
+        assert!(
+            moves_to_end(&ev_ctrl_e),
+            "expected MoveToLineEnd for Ctrl+E, got {ev_ctrl_e:?}"
+        );
+
+        let ev_alt_e = em.parse_event(key(KeyCode::Char('e'), KeyModifiers::ALT));
+        match ev_alt_e {
+            ReedlineEvent::Multiple(events) => {
+                assert!(events.iter().any(|e| matches!(
+                    e,
+                    ReedlineEvent::Edit(cmds) if matches!(
+                        cmds.as_slice(),
+                        [EditCommand::InsertString(s)] if s == "\x05"
+                    )
+                )));
+            }
+            other => panic!("expected Multiple for Alt+E, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vi_esc_switches_to_normal_mode() {
+        let mut em = build_edit_mode(true);
+        assert!(matches!(em.edit_mode(), PromptEditMode::Vi(PromptViMode::Insert)));
+        let _ = em.parse_event(key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(em.edit_mode(), PromptEditMode::Vi(PromptViMode::Normal)));
+    }
+
+    #[test]
+    fn bindings_toml_applies_custom_keys() {
+        let mut kb = default_emacs_keybindings();
+        apply_bindings_toml(&mut kb, "f8 = \"clear-screen\"\n\"ctrl+g\" = \"repaint\"\n");
+        assert!(matches!(
+            kb.find_binding(KeyModifiers::NONE, KeyCode::F(8)),
+            Some(ReedlineEvent::ClearScreen)
+        ));
+        assert!(matches!(
+            kb.find_binding(KeyModifiers::CONTROL, KeyCode::Char('g')),
+            Some(ReedlineEvent::Repaint)
+        ));
+    }
+
+    #[test]
+    fn parse_repl_exit_semantics() {
+        assert_eq!(parse_repl_exit("exit"), Some(0));
+        assert_eq!(parse_repl_exit("quit"), Some(0));
+        assert_eq!(parse_repl_exit("exit 2"), Some(2));
+        assert_eq!(parse_repl_exit("exit  -1"), Some(-1));
+        assert_eq!(parse_repl_exit("q"), None);
+        assert_eq!(parse_repl_exit("exit foo"), None);
+        assert_eq!(parse_repl_exit("echo exit"), None);
     }
 }
 
