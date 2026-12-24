@@ -91,6 +91,10 @@ pub struct AshShellConfig {
     pub shell_integration: bool,
     /// PLAN-089: expand abbreviations inline on Space
     pub inline_abbr: bool,
+    /// PLAN-103: opt-in live tail preview viewport for single external commands.
+    /// Defaults to `false` so external commands inherit the real TTY (colors,
+    /// progress bars, interactive prompts, and Ctrl+Z job control).
+    pub live_tail: bool,
     /// Pre-configured aliases
     pub aliases: HashMap<String, String>,
     /// Case-sensitive tab completion
@@ -153,6 +157,7 @@ impl Default for AshShellConfig {
             kitty_keyboard: true,
             shell_integration: true,
             inline_abbr: true,
+            live_tail: false,
             aliases: HashMap::new(),
             completion_case_sensitive: false,
             external_completer: "auto".to_string(),
@@ -216,6 +221,9 @@ impl AshShellConfig {
         }
         if let Some(v) = get_bool(cfg, "shell", "inline_abbr") {
             config.inline_abbr = v;
+        }
+        if let Some(v) = get_bool(cfg, "shell", "live_tail") {
+            config.live_tail = v;
         }
         if let Some(aliases) = cfg.get("aliases") {
             for (k, v) in aliases {
@@ -302,6 +310,9 @@ impl AshShellConfig {
             }
             if let Some(v) = shell.get("inline_abbr").and_then(|v| v.as_bool()) {
                 config.inline_abbr = v;
+            }
+            if let Some(v) = shell.get("live_tail").and_then(|v| v.as_bool()) {
+                config.live_tail = v;
             }
         }
 

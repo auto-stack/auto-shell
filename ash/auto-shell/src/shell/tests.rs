@@ -1074,4 +1074,172 @@
         shell.reset_script_state();
         assert!(!shell.script_had_error());
     }
+
+    // ---- PLAN-103: daily-driver Stage 1 semantics ----
+
+    #[test]
+    fn plan103_single_quotes_prevent_var_expansion() {
+        let mut shell = Shell::new();
+        shell.set_env_var("ASH_SQ_TEST", "expanded_value");
+        assert_eq!(shell.expand_variables("echo '$ASH_SQ_TEST'"), "echo '$ASH_SQ_TEST'");
+        assert_eq!(shell.expand_variables("echo \"$ASH_SQ_TEST\""), "echo \"expanded_value\"");
+        assert_eq!(shell.expand_variables("awk '{print $1}'"), "awk '{print $1}'");
+    }
+
+    #[test]
+    fn plan103_quoted_globs_are_not_expanded() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p103-glob");
+        std::fs::write(dir.join("a.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join("b.rs"), "fn f() {}").unwrap();
+        shell.current_dir = dir.clone();
+
+        let tokens = ash_core::parser::quote::parse_args_with_meta(r#"echo "*.rs" *.rs"#);
+        let expanded = shell.expand_globs_tokens(&tokens);
+        assert_eq!(expanded, vec!["echo", "*.rs", "a.rs", "b.rs"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan103_seq_and_quoted_export() {
+        let mut shell = Shell::new();
+        shell.execute(r#"export ASH_QVAR="hello world"; echo ok"#).unwrap();
+        assert_eq!(shell.get_env_var("ASH_QVAR").as_deref(), Some("hello world"));
+
+        // Failing first segment followed by `;` still runs second segment and clears error.
+        let out = shell.execute_for_agent("no_such_cmd_103; echo recovered", false, true);
+        assert!(out.is_ok(), "seq should recover after prior failure: {out:?}");
+        assert_eq!(shell.last_exit_code(), 0);
+    }
+
+    #[test]
+    fn plan103_builtin_escape_respects_security_policy() {
+        let mut shell = Shell::new();
+        shell.set_policy(ash_core::security::SecurityPolicy {
+            no_exec: true,
+            ..Default::default()
+        });
+        let err = shell.execute_for_agent("command echo blocked", false, true);
+        assert!(err.is_err(), "`command` must still obey --no-exec");
+        let err2 = shell.execute_for_agent("^echo blocked", false, true);
+        assert!(err2.is_err(), "`^` must still obey --no-exec");
+    }
+
+    #[test]
+    fn plan103_redirect_2_to_1_merges_stderr() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p103-redir");
+        shell.current_dir = dir.clone();
+        let out_file = dir.join("merged.txt");
+        let cmd = if cfg!(windows) {
+            format!(
+                "command cmd /C \"echo outmsg & echo errmsg 1>&2\" > \"{}\" 2>&1",
+                out_file.display()
+            )
+        } else {
+            format!(
+                "command sh -c 'echo outmsg; echo errmsg >&2' > \"{}\" 2>&1",
+                out_file.display()
+            )
+        };
+        let _ = shell.execute(&cmd);
+        let content = std::fs::read_to_string(&out_file).unwrap_or_default();
+        assert!(content.contains("outmsg"), "missing stdout in {content:?}");
+        assert!(content.contains("errmsg"), "missing stderr in {content:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan103_pipeline_stage_redirects() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p103-pipe-redir");
+        shell.current_dir = dir.clone();
+        let in_file = dir.join("in.txt");
+        let out_file = dir.join("out.txt");
+        std::fs::write(&in_file, "cherry\napple\nbanana\n").unwrap();
+
+        let cmd = format!(
+            "cat < \"{}\" | sort > \"{}\"",
+            in_file.display(),
+            out_file.display()
+        );
+        shell.execute(&cmd).unwrap();
+        let content = std::fs::read_to_string(&out_file).unwrap();
+        assert!(content.contains("apple"), "got {content:?}");
+        let lines: Vec<&str> = content.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines, vec!["apple", "banana", "cherry"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan103_live_tail_defaults_false_and_config_roundtrips() {
+        let cfg = crate::config::AshShellConfig::default();
+        assert!(!cfg.live_tail);
+        let parsed = crate::config::AshShellConfig::parse_toml("[shell]\nlive_tail = true\n");
+        assert!(parsed.live_tail);
+    }
+
+    #[test]
+    fn plan103_quoted_escape_not_treated_as_force_external() {
+        let (force, name, _, _) = extract_force_external(
+            &["command".into(), "echo".into(), "hi".into()],
+            true,
+            r#""command" echo hi"#,
+        );
+        assert!(!force, "quoted \"command\" must not trigger escape");
+        assert_eq!(name, "command");
+
+        let (force2, name2, _, _) = extract_force_external(
+            &["^echo".into(), "hi".into()],
+            true,
+            r#""^echo" hi"#,
+        );
+        assert!(!force2, "quoted \"^echo\" must not trigger escape");
+        assert_eq!(name2, "^echo");
+    }
+
+    #[test]
+    fn plan103_pipeline_redirect_no_side_effect_on_denial() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p103-deny-redir");
+        shell.current_dir = dir.clone();
+        shell.set_policy(ash_core::security::SecurityPolicy {
+            no_exec: true,
+            ..Default::default()
+        });
+        let err_file = dir.join("should_not_exist.log");
+        let cmd = format!("echo hi | blocked_ext_103 2> \"{}\"", err_file.display());
+        let _ = shell.execute_for_agent(&cmd, false, true);
+        assert!(
+            !err_file.exists(),
+            "denied pipeline stage must not create/truncate stderr redirect file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan103_pipeline_last_stage_2_to_1_merges_stderr() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p103-last-2to1");
+        shell.current_dir = dir.clone();
+        let out_file = dir.join("last_merged.txt");
+        let cmd = if cfg!(windows) {
+            format!(
+                "echo start | command cmd /C \"echo outlast & echo errlast 1>&2\" > \"{}\" 2>&1",
+                out_file.display()
+            )
+        } else {
+            format!(
+                "echo start | command sh -c 'echo outlast; echo errlast >&2' > \"{}\" 2>&1",
+                out_file.display()
+            )
+        };
+        shell.execute(&cmd).unwrap();
+        let content = std::fs::read_to_string(&out_file).unwrap_or_default();
+        assert!(content.contains("outlast"), "missing stdout: {content:?}");
+        assert!(content.contains("errlast"), "missing stderr: {content:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     

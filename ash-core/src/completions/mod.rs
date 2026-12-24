@@ -137,6 +137,15 @@ pub fn get_completions_with_context(
     input: &str,
     signatures: &[CompSig],
 ) -> Vec<Completion> {
+    get_completions_with_context_and_vars(input, signatures, &[])
+}
+
+/// Get completions using registry signatures and session variable names (`ShellVars` + universal vars).
+pub fn get_completions_with_context_and_vars(
+    input: &str,
+    signatures: &[CompSig],
+    extra_vars: &[String],
+) -> Vec<Completion> {
     // Check if input ends with whitespace (user wants file completion after command)
     let ends_with_space = input.ends_with(|c: char| c.is_whitespace());
 
@@ -168,7 +177,7 @@ pub fn get_completions_with_context(
 
     // Variable completion: input contains $
     if trimmed.contains('$') {
-        let var_completions = auto::complete_auto(trimmed);
+        let var_completions = auto::complete_auto_with_vars(trimmed, extra_vars);
         if !var_completions.is_empty() {
             return var_completions;
         }

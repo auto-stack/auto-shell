@@ -19,13 +19,128 @@
 //! `ShellCompleter` becomes a thin reedline adapter over this; the GUI adds a
 //! `complete(line, cursor)` Tauri command that calls this directly.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use ash_core::completions::{context_rank, help_parser, CompletionContext, CompletionProvider};
 
 use super::ai_layer::{self, CtxSnapshot};
 use super::{Completion, CompletionKind, CompletionSignature};
+
+const HELP_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const PATH_CACHE_TTL: Duration = Duration::from_secs(10);
+
+/// Commands known to ignore `--help`, read stdin indefinitely, or have side effects.
+const HELP_PROBE_DENYLIST: &[&str] = &[
+    "yes", "cat", "nc", "ncat", "netcat", "telnet", "ssh", "sudo", "dd", "ed", "passwd", "su",
+];
+
+#[derive(Default)]
+struct PathExecCache {
+    cached_path: Option<String>,
+    refreshed_at: Option<Instant>,
+    commands: Vec<String>,
+}
+
+impl PathExecCache {
+    fn commands(&mut self, path_env: Option<&str>) -> &[String] {
+        let should_refresh = match (self.refreshed_at, &self.cached_path, path_env) {
+            (None, _, _) => true,
+            (Some(ts), _, _) if ts.elapsed() >= PATH_CACHE_TTL => true,
+            (_, prev, curr) if prev.as_deref() != curr => true,
+            _ => false,
+        };
+        if should_refresh {
+            self.refresh(path_env);
+        }
+        &self.commands
+    }
+
+    fn refresh(&mut self, path_env: Option<&str>) {
+        let mut seen = HashSet::new();
+        let mut cmds = Vec::new();
+        self.cached_path = path_env.map(str::to_string);
+        self.refreshed_at = Some(Instant::now());
+
+        let Some(path_str) = path_env else {
+            self.commands = cmds;
+            return;
+        };
+
+        #[cfg(windows)]
+        let pathext: Vec<String> = std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD;.PS1".to_string())
+            .split(';')
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+
+        for dir in std::env::split_paths(path_str) {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+
+                #[cfg(windows)]
+                {
+                    let lower = name_str.to_ascii_lowercase();
+                    for ext in &pathext {
+                        if let Some(stem) = lower.strip_suffix(ext) {
+                            if !stem.is_empty() && seen.insert(stem.to_string()) {
+                                cmds.push(stem.to_string());
+                            }
+                        }
+                    }
+                }
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.permissions().mode() & 0o111 != 0 {
+                            let s = name_str.into_owned();
+                            if seen.insert(s.clone()) {
+                                cmds.push(s);
+                            }
+                        }
+                    }
+                }
+
+                #[cfg(not(any(windows, unix)))]
+                {
+                    let s = name_str.into_owned();
+                    if seen.insert(s.clone()) {
+                        cmds.push(s);
+                    }
+                }
+            }
+        }
+        cmds.sort();
+        self.commands = cmds;
+    }
+}
+
+fn path_exec_cache() -> &'static Mutex<PathExecCache> {
+    static CACHE: OnceLock<Mutex<PathExecCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PathExecCache::default()))
+}
+
+fn probed_help_set() -> &'static Mutex<HashSet<String>> {
+    static PROBED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    PROBED.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 /// Owned context snapshot the engine needs to produce context-aware completions.
 ///
@@ -44,6 +159,14 @@ pub struct CompletionCtx {
     pub history: Vec<String>,
     /// User aliases (so alias names complete at the command-name position).
     pub aliases: HashMap<String, String>,
+    /// Session `PATH` environment variable for external command completion.
+    pub path_env: Option<String>,
+    /// Session variable names (local + effective env + universal vars).
+    pub env_vars: Vec<String>,
+    /// User abbreviations `(name, expansion)`.
+    pub abbrs: Vec<(String, String)>,
+    /// Known Auto function names from the active session.
+    pub auto_functions: Vec<String>,
 }
 
 impl CompletionCtx {
@@ -145,9 +268,19 @@ pub fn complete(
         }
     }
 
-    // Default: static completion (registry signatures + file/path completion).
+    // Default: static completion (registry signatures + file/path/session-var completion).
     let mut completions =
-        super::get_completions_with_context(before_cursor, signatures);
+        ash_core::completions::get_completions_with_context_and_vars(
+            before_cursor,
+            signatures,
+            &ctx.env_vars,
+        );
+
+    // PLAN-103: at command-name position (start of line, or right after |, &&, ||, ;, command),
+    // merge aliases, abbreviations, Auto functions, and cached PATH executables.
+    if let Some(cmd_prefix) = command_name_completion_prefix(before_cursor) {
+        merge_extra_command_completions(cmd_prefix, ctx, &mut completions);
+    }
 
     // PLAN-090 T-02: query external completer (Carapace / Fish) for external
     // command arguments when static/file completions are empty or file-only.
@@ -214,6 +347,115 @@ pub fn complete(
 }
 
 // ── Helpers (moved verbatim from ShellCompleter; no reedline dependency) ─────
+
+/// If `before_cursor` is at a command-name position (start of line, after `|`,
+/// `&&`, `||`, `;`, or right after `command `), return the prefix being typed.
+fn command_name_completion_prefix(before_cursor: &str) -> Option<&str> {
+    let mut tail = before_cursor;
+    for sep in ["&&", "||", "|", ";"] {
+        if let Some(idx) = tail.rfind(sep) {
+            let after = &tail[idx + sep.len()..];
+            if after.len() < tail.len() {
+                tail = after;
+            }
+        }
+    }
+    if tail.contains('$') {
+        return None;
+    }
+    let trimmed_start = tail.trim_start();
+    // Handle `command <prefix>` escape builtin: next token is a command name.
+    if let Some(after_cmd) = trimmed_start.strip_prefix("command") {
+        if after_cmd.starts_with(char::is_whitespace) {
+            let arg_tail = after_cmd.trim_start();
+            if !arg_tail.contains(char::is_whitespace) {
+                return Some(arg_tail.strip_prefix('^').unwrap_or(arg_tail));
+            }
+            return None;
+        }
+    }
+    // Single word (or empty after separator) and not ending with whitespace.
+    if trimmed_start.is_empty() {
+        return Some("");
+    }
+    if !trimmed_start.contains(char::is_whitespace) && !tail.ends_with(char::is_whitespace) {
+        return Some(trimmed_start.strip_prefix('^').unwrap_or(trimmed_start));
+    }
+    None
+}
+
+fn prefix_matches(candidate: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    if cfg!(windows) {
+        candidate
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase())
+    } else {
+        candidate.starts_with(prefix)
+    }
+}
+
+fn merge_extra_command_completions(
+    prefix: &str,
+    ctx: &CompletionCtx,
+    completions: &mut Vec<Completion>,
+) {
+    let mut seen: HashSet<String> = completions.iter().map(|c| c.replacement.clone()).collect();
+
+    // 1. Aliases (priority after builtins).
+    let mut alias_names: Vec<(&String, &String)> = ctx.aliases.iter().collect();
+    alias_names.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, target) in alias_names {
+        if prefix_matches(name, prefix) && seen.insert(name.clone()) {
+            completions.push(Completion::with_description(
+                name.clone(),
+                name.clone(),
+                format!("alias: {target}"),
+                CompletionKind::Command,
+            ));
+        }
+    }
+
+    // 2. Abbreviations.
+    for (name, expansion) in &ctx.abbrs {
+        if prefix_matches(name, prefix) && seen.insert(name.clone()) {
+            completions.push(Completion::with_description(
+                name.clone(),
+                name.clone(),
+                format!("abbr: {expansion}"),
+                CompletionKind::Command,
+            ));
+        }
+    }
+
+    // 3. Auto functions from the active session.
+    for name in &ctx.auto_functions {
+        if prefix_matches(name, prefix) && seen.insert(name.clone()) {
+            completions.push(Completion::with_description(
+                name.clone(),
+                name.clone(),
+                "fn",
+                CompletionKind::Command,
+            ));
+        }
+    }
+
+    // 4. Cached PATH executables.
+    let path_str = ctx.path_env.clone().or_else(|| std::env::var("PATH").ok());
+    if let Ok(mut cache) = path_exec_cache().lock() {
+        for cmd in cache.commands(path_str.as_deref()) {
+            if prefix_matches(cmd, prefix) && seen.insert(cmd.clone()) {
+                completions.push(Completion::with_kind(
+                    cmd.clone(),
+                    cmd.clone(),
+                    CompletionKind::External,
+                ));
+            }
+        }
+    }
+}
 
 /// True when the cursor is completing the first token (a command name): there
 /// is no interior whitespace before the cursor. Gates context-aware ranking.
@@ -286,14 +528,26 @@ fn ensure_spec(
     if is_likely_script_path(cmd) {
         return;
     }
+    // Skip commands known to ignore --help, block on stdin, or contain unsafe chars.
+    if is_denied_help_probe(cmd)
+        || cmd.chars().any(|c| c.is_whitespace() || matches!(c, '|' | '&' | ';' | '>' | '<' | '`' | '$'))
+    {
+        return;
+    }
     // 1. Cache tier.
     if let Some(spec) = super::spec_tiers::load_cache(cmd) {
         provider.register(spec);
         return;
     }
-    // 2. Probe: run `cmd --help`, capture stdout regardless of exit code.
+    // Avoid re-probing slow or help-less binaries repeatedly during this session.
+    if let Ok(mut probed) = probed_help_set().lock() {
+        if !probed.insert(cmd.to_string()) {
+            return;
+        }
+    }
+    // 2. Probe directly (no platform shell) with stdin closed and a 300ms timeout.
     let cwd = &ctx.current_dir;
-    let help = capture_help(&format!("{cmd} --help"), cwd);
+    let help = capture_help(cmd, cwd);
     if !help.trim().is_empty() {
         let spec = help_parser::parse_help(cmd, &help);
         let _ = super::spec_tiers::write_cache(cmd, &spec);
@@ -311,7 +565,7 @@ fn is_shell_hardcoded_builtin(name: &str) -> bool {
         "cd" | "alias" | "unalias" | "source" | "." | "pushd" | "popd" | "dirs"
             | "jobs" | "fg" | "bg" | "suspend" | "def" | "hook" | "abbr" | "config"
             | "bind" | "up" | "u" | "b" | "set" | "export" | "unset" | "env"
-            | "env.path" | "path" | "completions" | "use" | "exit" | "quit" | "q"
+            | "env.path" | "path" | "completions" | "command" | "use" | "exit" | "quit"
     )
 }
 
@@ -325,23 +579,84 @@ fn is_likely_script_path(cmd: &str) -> bool {
     [".ash", ".at", ".as", ".au", ".sh", ".bash"].iter().any(|ext| lower.ends_with(ext))
 }
 
-/// Run `cmd` via the platform shell, returning stdout regardless of exit code
-/// (for probing `--help`, which often prints usage then exits non-zero).
+fn is_denied_help_probe(cmd: &str) -> bool {
+    let base = Path::new(cmd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(cmd)
+        .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".com"))
+        .unwrap_or(&base);
+    HELP_PROBE_DENYLIST.contains(&stem)
+}
+
+/// Directly spawn `<cmd> --help` (no shell wrapper) with stdin closed and a
+/// strict 300ms timeout, returning combined stdout (or stderr if stdout empty).
 fn capture_help(cmd: &str, cwd: &Path) -> String {
-    let result = if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .args(["/C", cmd])
-            .current_dir(cwd)
-            .output()
-    } else {
-        std::process::Command::new("sh")
-            .args(["-c", cmd])
-            .current_dir(cwd)
-            .output()
+    let mut command = Command::new(cmd);
+    command
+        .arg("--help")
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let Ok(mut child) = command.spawn() else {
+        return String::new();
     };
-    match result {
-        Ok(o) => String::from_utf8_lossy(&o.stdout).to_string(),
-        Err(_) => String::new(),
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut rd) = stdout {
+            let _ = rd.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut rd) = stderr {
+            let _ = rd.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + HELP_PROBE_TIMEOUT;
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    // On timeout, return immediately so a detached grandchild holding stdout/stderr
+    // open cannot block completion past the 300ms deadline.
+    if !exited {
+        return String::new();
+    }
+    let out_bytes = out_reader.join().unwrap_or_default();
+    let err_bytes = err_reader.join().unwrap_or_default();
+    let out = String::from_utf8_lossy(&out_bytes).into_owned();
+    if !out.trim().is_empty() {
+        out
+    } else {
+        String::from_utf8_lossy(&err_bytes).into_owned()
     }
 }
 
@@ -379,7 +694,32 @@ mod plan062_tests {
             last_exit_code: None,
             history: vec![],
             aliases: std::collections::HashMap::new(),
+            path_env: None,
+            env_vars: vec![],
+            abbrs: vec![],
+            auto_functions: vec![],
         }
+    }
+
+    #[test]
+    fn command_position_completes_aliases_abbrs_and_auto_fns() {
+        let mut c = ctx();
+        c.aliases.insert("gs_alias".into(), "git status".into());
+        c.abbrs.push(("gc_abbr".into(), "git commit".into()));
+        c.auto_functions.push("greet_fn".into());
+
+        let mut provider = CompletionProvider::new();
+        let items = complete("g", 1, &[], &mut provider, &c);
+        let names: Vec<&str> = items.iter().map(|i| i.replacement.as_str()).collect();
+        assert!(names.contains(&"gs_alias"), "missing alias: {names:?}");
+        assert!(names.contains(&"gc_abbr"), "missing abbr: {names:?}");
+        assert!(names.contains(&"greet_fn"), "missing fn: {names:?}");
+
+        // After `;` or `command ` is also a command-name position.
+        assert_eq!(command_name_completion_prefix("echo hi; g"), Some("g"));
+        assert_eq!(command_name_completion_prefix("command l"), Some("l"));
+        assert_eq!(command_name_completion_prefix("^l"), Some("l"));
+        assert_eq!(command_name_completion_prefix("echo foo"), None);
     }
 
     /// Plan 062 T15:光标落在多字节字符中间(中文输入 + 字符计数光标)不得

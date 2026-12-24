@@ -2,12 +2,21 @@
 //!
 //! Properly handles quoted strings with escape sequences.
 
-/// Parse input into arguments, respecting quotes
+/// A parsed command argument token with quote metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToken {
+    pub value: String,
+    /// True if any part of this token was quoted (`'...'` or `"..."`).
+    pub quoted: bool,
+}
+
+/// Parse input into arguments, respecting quotes.
 ///
 /// Supports:
-/// - Double quotes: "hello world"
-/// - Single quotes: 'it''s'
-/// - Escape sequences: \", \', \, \n, \t, etc.
+/// - Double quotes: `"hello world"`
+/// - Single quotes: `'it\'s'`
+/// - Attached quotes: `--msg="hello world"`, `FOO='a b'`, `a"b c"d`
+/// - Escape sequences inside double quotes: `\"`, `\\`, `\n`, `\t`, `\r`
 /// - Mixed quotes and unquoted text
 ///
 /// # Examples
@@ -16,15 +25,24 @@
 /// assert_eq!(parse_args("echo hello world"), vec!["echo", "hello", "world"]);
 /// assert_eq!(parse_args("echo \"hello world\""), vec!["echo", "hello world"]);
 /// assert_eq!(parse_args("echo 'it\\'s'"), vec!["echo", "it's"]);
+/// assert_eq!(parse_args("git commit -m\"fix bug\""), vec!["git", "commit", "-mfix bug"]);
 /// ```
 pub fn parse_args(input: &str) -> Vec<String> {
+    parse_args_with_meta(input)
+        .into_iter()
+        .map(|t| t.value)
+        .collect()
+}
+
+/// Parse input into tokens while recording whether each token contained quotes.
+pub fn parse_args_with_meta(input: &str) -> Vec<ParsedToken> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut chars = input.chars().peekable();
     let mut in_single_quote = false;
     let mut in_double_quote = false;
     let mut escape_next = false;
-    let mut quoted = false; // Track if current arg was quoted
+    let mut quoted = false; // Track if any part of current arg was quoted
 
     while let Some(c) = chars.next() {
         if escape_next {
@@ -69,24 +87,12 @@ pub fn parse_args(input: &str) -> Vec<String> {
         } else {
             match c {
                 '\'' => {
-                    // Check if quote is adjacent to previous text
-                    if !current.is_empty() {
-                        // Quote is part of the text, not starting a quoted section
-                        current.push(c);
-                    } else {
-                        in_single_quote = true;
-                        quoted = true;
-                    }
+                    in_single_quote = true;
+                    quoted = true;
                 }
                 '"' => {
-                    // Check if quote is adjacent to previous text
-                    if !current.is_empty() {
-                        // Quote is part of the text, not starting a quoted section
-                        current.push(c);
-                    } else {
-                        in_double_quote = true;
-                        quoted = true;
-                    }
+                    in_double_quote = true;
+                    quoted = true;
                 }
                 '{' if current.is_empty() => {
                     // Brace block / closure literal `{ ... }`: keep as a single token.
@@ -124,7 +130,10 @@ pub fn parse_args(input: &str) -> Vec<String> {
                 ' ' | '\t' | '\n' => {
                     // Whitespace ends the current argument
                     if !current.is_empty() || quoted {
-                        args.push(current.clone());
+                        args.push(ParsedToken {
+                            value: current.clone(),
+                            quoted,
+                        });
                         current.clear();
                         quoted = false;
                     }
@@ -136,7 +145,10 @@ pub fn parse_args(input: &str) -> Vec<String> {
 
     // Handle final argument
     if !current.is_empty() || quoted {
-        args.push(current);
+        args.push(ParsedToken {
+            value: current,
+            quoted,
+        });
     }
 
     // Handle empty input
@@ -340,8 +352,32 @@ mod tests {
 
     #[test]
     fn test_quote_after_text() {
-        assert_eq!(parse_args("echo\"test\""), vec!["echo\"test\""]);
-        assert_eq!(parse_args("echo'test'"), vec!["echo'test'"]);
+        assert_eq!(parse_args("echo\"test\""), vec!["echotest"]);
+        assert_eq!(parse_args("echo'test'"), vec!["echotest"]);
+    }
+
+    #[test]
+    fn test_attached_quotes_and_meta() {
+        assert_eq!(
+            parse_args(r#"git commit -m"fix bug""#),
+            vec!["git", "commit", "-mfix bug"]
+        );
+        assert_eq!(
+            parse_args(r#"git log --format="%h %s""#),
+            vec!["git", "log", "--format=%h %s"]
+        );
+        assert_eq!(
+            parse_args("export FOO='a b'"),
+            vec!["export", "FOO=a b"]
+        );
+        assert_eq!(parse_args("a'b c'd"), vec!["ab cd"]);
+
+        let tokens = parse_args_with_meta(r#"grep "*.rs" *.toml --flag="a b""#);
+        assert_eq!(tokens.len(), 4);
+        assert!(!tokens[0].quoted);
+        assert_eq!(tokens[1], ParsedToken { value: "*.rs".into(), quoted: true });
+        assert_eq!(tokens[2], ParsedToken { value: "*.toml".into(), quoted: false });
+        assert_eq!(tokens[3], ParsedToken { value: "--flag=a b".into(), quoted: true });
     }
 
     // ---- bare-text backslash is literal (Plan 002) ----

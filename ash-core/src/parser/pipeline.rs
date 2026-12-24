@@ -17,6 +17,8 @@ pub enum ChainOp {
     And,
     /// `||` — execute right only if left failed (exit code != 0)
     Or,
+    /// `;` — execute right unconditionally after left (PLAN-103)
+    Seq,
 }
 
 /// Which output stream a pipeline stage forwards to the next stage.
@@ -128,6 +130,9 @@ pub fn parse_chain(input: &str) -> Vec<ChainSegment> {
                     // is handled elsewhere in shell.rs)
                     current.push(c);
                 }
+            }
+            ';' if at_top_level => {
+                push_segment(&mut segments, &mut current, ChainOp::Seq);
             }
             _ => {
                 current.push(c);
@@ -251,7 +256,7 @@ pub fn group_pipe_stages(segments: Vec<ChainSegment>) -> Vec<(Vec<PipeStage>, Op
         });
         match seg.op {
             Some(ChainOp::Pipe | ChainOp::ErrPipe | ChainOp::OutErrPipe) => {}
-            Some(op @ ChainOp::And) | Some(op @ ChainOp::Or) => {
+            Some(op @ ChainOp::And) | Some(op @ ChainOp::Or) | Some(op @ ChainOp::Seq) => {
                 groups.push((std::mem::take(&mut current_stages), Some(op)));
             }
             None => {
@@ -579,6 +584,26 @@ mod tests {
         let (pairs, rest) = parse_env_prefixes("FOO=bar");
         assert_eq!(pairs, vec![("FOO".to_string(), "bar".to_string())]);
         assert_eq!(rest, "");
+    }
+
+    #[test]
+    fn test_chain_seq() {
+        let segs = parse_chain("a; b");
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0], ChainSegment { command: "a".into(), op: Some(ChainOp::Seq) });
+        assert_eq!(segs[1], ChainSegment { command: "b".into(), op: None });
+
+        let segs = parse_chain("echo \"a; b\"; echo c");
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].command, "echo \"a; b\"");
+        assert_eq!(segs[0].op, Some(ChainOp::Seq));
+        assert_eq!(segs[1].command, "echo c");
+
+        let groups = group_pipe_segments(parse_chain("a | b; c | d && e"));
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0], (vec!["a".into(), "b".into()], Some(ChainOp::Seq)));
+        assert_eq!(groups[1], (vec!["c".into(), "d".into()], Some(ChainOp::And)));
+        assert_eq!(groups[2], (vec!["e".into()], None));
     }
 }
 

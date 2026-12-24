@@ -949,6 +949,10 @@ fn completion_ctx_shared(
         last_exit_code: Some(session.last_exit.load(Ordering::SeqCst)),
         history,
         aliases: shell.aliases().clone(),
+        path_env: shell.get_env_var("PATH"),
+        env_vars: shell.all_variable_names(),
+        abbrs: shell.abbr_entries(),
+        auto_functions: shell.auto_function_names(),
     }
 }
 

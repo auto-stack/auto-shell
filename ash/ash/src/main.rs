@@ -358,6 +358,11 @@ fn main() -> Result<()> {
         private_mode,
     )?;
     repl.run()?;
+    let exit_code = repl.exit_code();
+    drop(repl);
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
 
     Ok(())
 }

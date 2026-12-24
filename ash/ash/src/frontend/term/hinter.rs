@@ -20,6 +20,9 @@
 //! (>200 ms) and would lag the cursor. AI completion is Tab-triggered only
 //! (Plan 032 M2). The fuzzy fallback is pure-local and effectively free.
 
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
 use nu_ansi_term::Style;
 use reedline::{
     Hinter, History, ReedlineError, ReedlineErrorVariants::HistoryFeatureUnsupported, SearchQuery,
@@ -28,11 +31,14 @@ use reedline::{
 /// Ash's history-driven hinter with a fuzzy fallback.
 ///
 /// Construct via [`AshHinter::default`] then chain `.with_style()` /
-/// `.with_min_chars()` exactly like the old `CwdAwareHinter`.
+/// `.with_min_chars()` / `.with_live_cwd()` exactly like the old `CwdAwareHinter`.
 pub struct AshHinter {
     style: Style,
     current_hint: String,
     min_chars: usize,
+    /// PLAN-103: shared cwd updated by REPL after every `cd` so cwd-aware
+    /// history suggestions do not stay stuck at the shell's launch directory.
+    live_cwd: Option<Arc<RwLock<PathBuf>>>,
 }
 
 impl Hinter for AshHinter {
@@ -44,14 +50,21 @@ impl Hinter for AshHinter {
         use_ansi_coloring: bool,
         cwd: &str,
     ) -> String {
+        let live_cwd_str = self.live_cwd.as_ref().and_then(|c| {
+            c.read()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned())
+        });
+        let effective_cwd = live_cwd_str.as_deref().unwrap_or(cwd);
+
         self.current_hint = if line.chars().count() >= self.min_chars {
             // 1. Prefix match (CwdAwareHinter-compatible behavior).
-            let prefix_hint = prefix_hint(line, history, cwd);
+            let prefix_hint = prefix_hint(line, history, effective_cwd);
             if !prefix_hint.is_empty() {
                 prefix_hint
             } else {
                 // 2. Fuzzy fallback — only when no prefix match exists.
-                fuzzy_hint(line, history, cwd)
+                fuzzy_hint(line, history, effective_cwd)
             }
         } else {
             String::new()
@@ -88,6 +101,7 @@ impl Default for AshHinter {
             style: Style::new().fg(nu_ansi_term::Color::LightGray),
             current_hint: String::new(),
             min_chars: 1,
+            live_cwd: None,
         }
     }
 }
@@ -104,6 +118,13 @@ impl AshHinter {
     #[must_use]
     pub fn with_min_chars(mut self, min_chars: usize) -> Self {
         self.min_chars = min_chars;
+        self
+    }
+
+    /// Attach a shared live cwd updated on every `cd`.
+    #[must_use]
+    pub fn with_live_cwd(mut self, live_cwd: Arc<RwLock<PathBuf>>) -> Self {
+        self.live_cwd = Some(live_cwd);
         self
     }
 }

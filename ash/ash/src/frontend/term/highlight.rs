@@ -503,8 +503,16 @@ impl Highlighter for AshHighlighter {
             let word = &line[start..i];
 
             if first_word || after_pipe_or_op {
+                let is_command_prefix = word == "command";
                 let style = if let Some(ref ctx_lock) = self.ctx {
-                    if AUTO_KEYWORDS.contains(&word) {
+                    if let Some(escaped) = word.strip_prefix('^').filter(|s| !s.is_empty()) {
+                        let mut ctx = ctx_lock.write().unwrap_or_else(|p| p.into_inner());
+                        if ctx.is_valid_external(escaped) {
+                            cmd_external_style
+                        } else {
+                            cmd_invalid_style
+                        }
+                    } else if AUTO_KEYWORDS.contains(&word) {
                         op_style
                     } else {
                         let mut ctx = ctx_lock.write().unwrap_or_else(|p| p.into_inner());
@@ -525,7 +533,8 @@ impl Highlighter for AshHighlighter {
                 };
                 styled.push((style, word.to_string()));
                 first_word = false;
-                after_pipe_or_op = false;
+                // Keep command-position highlighting for the argument after `command`.
+                after_pipe_or_op = is_command_prefix;
             } else if word.starts_with('-') {
                 styled.push((flag_style, word.to_string()));
             } else if let Some(ref ctx_lock) = self.ctx {

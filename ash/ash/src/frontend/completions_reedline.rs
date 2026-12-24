@@ -32,6 +32,11 @@ pub struct CompletionState {
     pub aliases: HashMap<String, String>,
     /// PLAN-094: user-defined structured `def` command signatures.
     pub custom_signatures: Vec<CompletionSignature>,
+    /// PLAN-103: session `PATH`, variable names, abbreviations, and Auto functions.
+    pub path_env: Option<String>,
+    pub env_vars: Vec<String>,
+    pub abbrs: Vec<(String, String)>,
+    pub auto_functions: Vec<String>,
 }
 
 impl CompletionState {
@@ -43,6 +48,10 @@ impl CompletionState {
             history: Vec::new(),
             aliases: HashMap::new(),
             custom_signatures: Vec::new(),
+            path_env: None,
+            env_vars: Vec::new(),
+            abbrs: Vec::new(),
+            auto_functions: Vec::new(),
         }
     }
 }
@@ -57,6 +66,10 @@ struct StateSnapshot {
     history: Vec<String>,
     aliases: HashMap<String, String>,
     custom_signatures: Vec<CompletionSignature>,
+    path_env: Option<String>,
+    env_vars: Vec<String>,
+    abbrs: Vec<(String, String)>,
+    auto_functions: Vec<String>,
 }
 
 impl StateSnapshot {
@@ -75,6 +88,10 @@ impl StateSnapshot {
             history: s.history.clone(),
             aliases: s.aliases.clone(),
             custom_signatures: s.custom_signatures.clone(),
+            path_env: s.path_env.clone(),
+            env_vars: s.env_vars.clone(),
+            abbrs: s.abbrs.clone(),
+            auto_functions: s.auto_functions.clone(),
         }
     }
 }
@@ -88,6 +105,10 @@ impl Default for StateSnapshot {
             history: Vec::new(),
             aliases: HashMap::new(),
             custom_signatures: Vec::new(),
+            path_env: None,
+            env_vars: Vec::new(),
+            abbrs: Vec::new(),
+            auto_functions: Vec::new(),
         }
     }
 }
@@ -212,6 +233,10 @@ impl Completer for ShellCompleter {
             last_exit_code: snapshot.last_exit_code,
             history: snapshot.history,
             aliases: snapshot.aliases,
+            path_env: snapshot.path_env,
+            env_vars: snapshot.env_vars,
+            abbrs: snapshot.abbrs,
+            auto_functions: snapshot.auto_functions,
         };
 
         let combined_sigs;

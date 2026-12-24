@@ -46,10 +46,10 @@ const HARDCODED_BUILTINS: &[(&str, &str)] = &[
     ("env.path", "Show the PATH entries"),
     ("path", "Show/set the PATH"),
     ("completions", "Manage completion specs"),
+    ("command", "Execute an external command bypassing builtins"),
     ("use", "Import a module"),
     ("exit", "Exit the shell"),
     ("quit", "Exit the shell"),
-    ("q", "Exit the shell"),
 ];
 
 /// Complete command names from registry signatures + hardcoded builtins.
