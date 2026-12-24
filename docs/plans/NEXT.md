@@ -6,7 +6,7 @@
 
 - 下一个可用编号:**106**
 - 近期在册:
-  - 105 多监听器 Hook、生态桥接与三平台发布（设计 043 Stage 3）— [进行中](105-daily-driver-phase3-ecosystem-and-release.md)
+  - 105 多监听器 Hook、生态桥接与三平台发布（设计 043 Stage 3）— [已归档](archive/105-daily-driver-phase3-ecosystem-and-release.md)
   - 104 跨平台对等、标准内置命令与 Prompt/补全精修（设计 043 Stage 2）— [已归档](archive/104-daily-driver-phase2-cross-platform-parity.md)
   - 103 主力 CLI Shell 核心语义、TTY 透传与交互断线修复（设计 043 Stage 1）— [已归档](archive/103-daily-driver-phase1-core-ux-and-semantics.md)
   - 102 ARM64 上的 ash Linux C 字符指针 — [已归档](archive/102-arm64-landlock-c-char.md)
