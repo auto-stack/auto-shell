@@ -5,7 +5,6 @@
 
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::AtomPipeline;
 use miette::Result;

@@ -76,10 +76,6 @@ impl<'a> Scanner<'a> {
         Self { input, pos: 0 }
     }
 
-    fn len(&self) -> usize {
-        self.input.len()
-    }
-
     fn is_eof(&self) -> bool {
         self.pos >= self.input.len()
     }
@@ -115,11 +111,6 @@ impl<'a> Scanner<'a> {
     /// Advance by N bytes.
     fn advance_bytes(&mut self, n: usize) {
         self.pos = (self.pos + n).min(self.input.len());
-    }
-
-    /// Remaining input from current position.
-    fn rest(&self) -> &'a str {
-        &self.input[self.pos..]
     }
 }
 

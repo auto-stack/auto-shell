@@ -21,8 +21,11 @@ mod style {
     }
     pub struct Color;
     impl Color {
+        #[allow(non_upper_case_globals)]
         pub const Blue: DummyColor = DummyColor;
+        #[allow(non_upper_case_globals)]
         pub const Green: DummyColor = DummyColor;
+        #[allow(non_upper_case_globals)]
         pub const Cyan: DummyColor = DummyColor;
     }
     pub struct DummyColor;

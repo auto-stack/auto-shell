@@ -1,5 +1,4 @@
 use crate::cmd::{fs, Command, PipelineData, Signature};
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline};
 use miette::Result;

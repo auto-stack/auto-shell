@@ -485,8 +485,21 @@
     }
 
     // ---- cd ~ expansion ----
+    struct CwdRestore(PathBuf);
+    impl CwdRestore {
+        fn capture() -> Self {
+            Self(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        }
+    }
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
     #[test]
     fn test_cd_home_tilde() {
+        let _cwd = CwdRestore::capture();
         let mut shell = Shell::new();
         let home = dirs::home_dir().unwrap();
         shell.cd("~").unwrap();
@@ -500,6 +513,7 @@
 
     #[test]
     fn test_cd_home_subdir_preserves_suffix() {
+        let _cwd = CwdRestore::capture();
         // ~/foo must resolve to home/foo, not silently drop "foo".
         let mut shell = Shell::new();
         let home = dirs::home_dir().unwrap();
@@ -513,6 +527,7 @@
 
     #[test]
     fn test_cd_home_nonexistent_subdir_errors() {
+        let _cwd = CwdRestore::capture();
         // A nonexistent ~/subdir must NOT silently succeed (regression guard).
         let mut shell = Shell::new();
         let before = shell.pwd();
@@ -540,6 +555,7 @@
 
     #[test]
     fn test_execute_cd_tilde_via_full_pipeline() {
+        let _cwd = CwdRestore::capture();
         // cd ~ typed at the prompt goes through expand_tilde (producing an
         // absolute path) BEFORE Shell::cd sees it. Ensure the full execute()
         // path still lands in home on Windows (regression guard for absolute
@@ -1049,8 +1065,14 @@
         // Simulates the F2 AutoScript editor's repeated runs: each execution
         // is reset_script_state() + execute_script_content(). A pending
         // exit() and an error latch from a previous run must not leak into
-        // the next one.
+        // the next one. Use an isolated temp dir so `> ls` never depends on
+        // prior tests' cwd mutations or exceeds AV's DynTypeNodes budget.
+        let _cwd = CwdRestore::capture();
+        let dir = sandbox_tmp("repl-reset");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::env::set_current_dir(&dir).unwrap();
         let mut shell = Shell::new();
+        shell.current_dir = dir.clone();
 
         // Run 1: exit(3) — leaves a pending exit request.
         let _ = shell.execute_script_content("exit(3)");
@@ -1073,6 +1095,7 @@
         assert!(shell.script_had_error(), "unknown command must latch");
         shell.reset_script_state();
         assert!(!shell.script_had_error());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- PLAN-103: daily-driver Stage 1 semantics ----
@@ -1656,6 +1679,19 @@
                 "must not be intercepted as shell time builtin: {e}"
             );
         }
+    }
+
+    #[test]
+    fn plan106_hook_fn_validation_and_escaping() {
+        let mut shell = Shell::new();
+        assert!(shell.execute("hook chdir bad;fn").is_err());
+        assert!(shell.execute("hook chdir 123fn").is_err());
+        assert!(shell.execute("hook chdir valid_fn extra_arg").is_err());
+        assert!(shell.execute("hook chdir valid_fn_1").is_ok());
+        assert_eq!(
+            crate::shell::builtins::escape_auto_hook_arg("a\\b\"c\nd\re\tf"),
+            "a\\\\b\\\"c\\nd\\re\\tf"
+        );
     }
 
     

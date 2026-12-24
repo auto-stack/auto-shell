@@ -209,9 +209,12 @@ pub fn render_table_to_buffer(
     // Blit temp → buf (line by line, cell by cell).
     for y in 0..widget_area.height {
         for x in 0..widget_area.width.min(buf.area.width) {
-            let src = temp.get(x, y);
-            let dst = buf.get_mut(buf.area.x + x, buf.area.y + y);
-            *dst = src.clone();
+            if let (Some(src), Some(dst)) = (
+                temp.cell((x, y)),
+                buf.cell_mut((buf.area.x + x, buf.area.y + y)),
+            ) {
+                *dst = src.clone();
+            }
         }
     }
     Some(widget_area.height)

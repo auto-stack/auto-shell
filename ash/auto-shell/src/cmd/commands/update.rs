@@ -1,6 +1,5 @@
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::closure::{parse_closure, Closure};
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};

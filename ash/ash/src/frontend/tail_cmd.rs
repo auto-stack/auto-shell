@@ -135,8 +135,10 @@ pub fn build_freeze_text(output: &str) -> FreezeText {
 /// frozen summary points here so nothing is lost. Files are not actively
 /// cleaned (OS temp lifecycle, DEBTS-noted).
 pub fn spill_full_output(output: &str) -> io::Result<std::path::PathBuf> {
+    static SPILL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SPILL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = format!(
-        "ash-freeze-{}.log",
+        "ash-freeze-{}-{seq}.log",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())

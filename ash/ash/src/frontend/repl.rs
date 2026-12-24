@@ -80,7 +80,9 @@ impl Repl {
         login_mode: bool,
     ) -> Result<Self> {
         let mut shell = Shell::with_script_engine(engine);
-        if engine == ScriptEngine::Av && policy.active() {
+        // PLAN-106: apply active security policy unconditionally BEFORE loading
+        // /etc/profile, ~/.ash_profile, ~/.ashrc, and plugins.
+        if policy.active() {
             shell.set_policy(policy.clone());
         }
         // Plan 037 M2.1: inject the TUI render hook so structured data renders
@@ -143,9 +145,6 @@ impl Repl {
         // are picked up lazily by their respective loaders.
         let plugin_report = auto_shell::plugin::load_all_plugins(&mut shell)?;
         plugin_report.print_to_stderr();
-        if engine == ScriptEngine::AutoVm && policy.active() {
-            shell.set_policy(policy);
-        }
 
         // PLAN-105: enable opt-in ecosystem bridges (`[integrations]`).
         if shell_config.integrations.zoxide {
@@ -243,6 +242,7 @@ impl Repl {
             .with_osc133(osc133_enabled)
             .with_starship(use_starship);
         prompt.set_venv_name(shell.active_venv_name());
+        prompt.set_process_env(shell.process_env());
 
         // PLAN-089: shared live buffer & semantic highlight context.
         let highlight_ctx = Arc::new(RwLock::new(HighlightContext::new(
@@ -442,6 +442,7 @@ impl Repl {
             ctx.path_env = self.shell.get_env_var("PATH");
         }
         self.prompt.set_venv_name(self.shell.active_venv_name());
+        self.prompt.set_process_env(self.shell.process_env());
     }
 
     /// Plan 322: Update the AshPrompt character symbol based on ModeState.
@@ -1689,34 +1690,6 @@ fn wants_api_key_footer(err: &str) -> bool {
         || lower.contains("api key")
         || lower.contains("unauthorized")
         || lower.contains("401")
-}
-
-/// Check if a line has unclosed quotes (single or double).
-///
-/// Counts quote characters outside of the other quote type.
-/// An odd count means the quote is unclosed.
-fn has_unclosed_quote(line: &str) -> bool {
-    let mut single_count = 0;
-    let mut double_count = 0;
-    let mut chars = line.chars().peekable();
-
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => {
-                // Skip escaped character
-                chars.next();
-            }
-            '\'' if double_count % 2 == 0 => {
-                single_count += 1;
-            }
-            '"' if single_count % 2 == 0 => {
-                double_count += 1;
-            }
-            _ => {}
-        }
-    }
-
-    single_count % 2 != 0 || double_count % 2 != 0
 }
 
 /// Read history entries from the reedline FileBackedHistory file.

@@ -1401,7 +1401,14 @@ impl Shell {
             self.register_hook_listener(event, HookListener::ShellCmd(cmd.clone()));
             Ok(Some(format!("hook: {} [cmd] → {}\n", event, cmd)))
         } else {
+            if rest.len() > 1 {
+                miette::bail!(
+                    "hook {}: unexpected trailing arguments for function listener (use --cmd for shell commands)",
+                    event
+                );
+            }
             let func_name = rest[0];
+            validate_hook_fn_name(func_name)?;
             self.register_hook(event, func_name);
             Ok(Some(format!("hook: {} [fn] → {}\n", event, func_name)))
         }
@@ -1480,48 +1487,57 @@ impl Shell {
         let saved_pipestatus = self.last_pipestatus.clone();
         self.hook_depth += 1;
 
-        for listener in listeners {
-            match listener {
-                HookListener::AutoFn(func_name) => {
-                    let args_vec: Vec<String> = args
-                        .iter()
-                        .map(|s| {
-                            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
-                            format!("\"{escaped}\"")
-                        })
-                        .collect();
-                    let call = format!("{}({})", func_name, args_vec.join(", "));
-                    if let Err(e) = self.execute_auto(&call) {
-                        eprintln!("hook {}:fn:{}: {}", event, func_name, e);
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for listener in listeners {
+                match listener {
+                    HookListener::AutoFn(func_name) => {
+                        let args_vec: Vec<String> = args
+                            .iter()
+                            .map(|s| format!("\"{}\"", escape_auto_hook_arg(s)))
+                            .collect();
+                        let call = format!("{}({})", func_name, args_vec.join(", "));
+                        if let Err(e) = self.execute_auto(&call) {
+                            eprintln!("hook {}:fn:{}: {}", event, func_name, e);
+                        }
                     }
-                }
-                HookListener::ShellCmd(cmd) => {
-                    self.vars.push_scope();
-                    self.vars
-                        .set_env_scoped("ASH_HOOK_EVENT".to_string(), event.to_string());
-                    self.vars.set_env_scoped(
-                        "ASH_HOOK_ARG1".to_string(),
-                        args.first().copied().unwrap_or("").to_string(),
-                    );
-                    self.vars.set_env_scoped(
-                        "ASH_HOOK_ARG2".to_string(),
-                        args.get(1).copied().unwrap_or("").to_string(),
-                    );
-                    let res = self.execute_inner(&cmd);
-                    self.vars.pop_scope();
-                    if let Err(e) = res {
-                        eprintln!("hook {}:cmd:{}: {}", event, cmd, e);
+                    HookListener::ShellCmd(cmd) => {
+                        self.vars.push_scope();
+                        self.vars
+                            .set_env_scoped("ASH_HOOK_EVENT".to_string(), event.to_string());
+                        self.vars.set_env_scoped(
+                            "ASH_HOOK_ARG1".to_string(),
+                            args.first().copied().unwrap_or("").to_string(),
+                        );
+                        self.vars.set_env_scoped(
+                            "ASH_HOOK_ARG2".to_string(),
+                            args.get(1).copied().unwrap_or("").to_string(),
+                        );
+                        let inner_panic =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                self.execute_inner(&cmd)
+                            }));
+                        self.vars.pop_scope();
+                        match inner_panic {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => {
+                                eprintln!("hook {}:cmd:{}: {}", event, cmd, e);
+                            }
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        }
                     }
-                }
-                HookListener::BuiltinBridge(name) => {
-                    self.fire_bridge_hook(&name, event, args);
+                    HookListener::BuiltinBridge(name) => {
+                        self.fire_bridge_hook(&name, event, args);
+                    }
                 }
             }
-        }
+        }));
 
         self.hook_depth -= 1;
         self.last_exit_code = saved_exit_code;
         self.last_pipestatus = saved_pipestatus;
+        if let Err(payload) = panic_res {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     pub(super) fn get_variable(&self, name: &str) -> Option<String> {
@@ -2297,6 +2313,36 @@ fn validate_hook_event(event: &str) -> Result<()> {
             other
         )),
     }
+}
+
+fn validate_hook_fn_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let valid_first = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_first || !valid_rest {
+        miette::bail!(
+            "hook: invalid function name '{}' (expected ASCII identifier [A-Za-z_][A-Za-z0-9_]*)",
+            name
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn escape_auto_hook_arg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn is_shell_builtin_name(name: &str) -> bool {

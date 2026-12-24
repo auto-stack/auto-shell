@@ -1,6 +1,5 @@
 use crate::cmd::{Command, PipelineData, Signature};
 use crate::cmd::parser::ParsedArgs;
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::Value;
@@ -63,8 +62,6 @@ fn extract_text(input: &PipelineData) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn test_trim_both() {
         assert_eq!("  hello  ".trim(), "hello");

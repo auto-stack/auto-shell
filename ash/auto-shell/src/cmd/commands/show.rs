@@ -4,7 +4,7 @@
 //! Formerly `open` (Plan 001); renamed in Plan 004 because `open` now means
 //! "launch with the OS default application" across the auto-os ecosystem.
 
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::Path;
 
 use auto_val::Value;
@@ -15,7 +15,6 @@ use crate::cmd::commands::from_json::parse_json;
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::pipeline_convert::{atom_to_pipeline_data, pipeline_data_to_atom};
 use crate::cmd::{Command, PipelineData, Signature};
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 
 /// The target output format for `show`.
@@ -503,7 +502,6 @@ mod tests {
 
 #[cfg(test)]
 mod integration {
-    use super::*;
     use crate::shell::Shell;
     use std::sync::atomic::{AtomicU64, Ordering};
 

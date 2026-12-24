@@ -96,13 +96,13 @@ fn get_text(input: PipelineData) -> Result<String> {
 /// A 1-based index range, possibly open at the end ("2-" → open_end) or
 /// open at the start ("-3" → start=1).
 #[derive(Debug, Clone, Copy)]
-struct Range {
+pub(crate) struct Range {
     start: usize,
     end: usize,   // inclusive; for open "N-", set to usize::MAX
 }
 
 /// Parse a spec like "1,3" / "1-3" / "2-" / "-3" / "1,3-5" into ranges.
-pub fn parse_ranges(spec: &str) -> Result<Vec<Range>> {
+pub(crate) fn parse_ranges(spec: &str) -> Result<Vec<Range>> {
     let mut ranges = Vec::new();
     for part in spec.split(',') {
         let part = part.trim();
@@ -196,7 +196,7 @@ fn in_ranges(pos: usize, ranges: &[Range]) -> bool {
 }
 
 /// Extract specified character positions from each line (UTF-8 aware).
-pub fn cut_characters(text: &str, ranges: &[Range], _spec: &str) -> String {
+pub(crate) fn cut_characters(text: &str, ranges: &[Range], _spec: &str) -> String {
     text.lines()
         .map(|line| {
             line.chars()
@@ -216,7 +216,7 @@ pub fn cut_characters(text: &str, ranges: &[Range], _spec: &str) -> String {
 
 /// Extract specified byte positions, respecting UTF-8 char boundaries:
 /// a byte position that would split a multi-byte char is skipped.
-pub fn cut_bytes(text: &str, ranges: &[Range], _spec: &str) -> String {
+pub(crate) fn cut_bytes(text: &str, ranges: &[Range], _spec: &str) -> String {
     text.lines()
         .map(|line| {
             let bytes = line.as_bytes();

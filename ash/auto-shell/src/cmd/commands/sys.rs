@@ -3,7 +3,6 @@
 //! Provides disk, cpu, and memory information using sysinfo crate.
 
 use crate::cmd::{Command, PipelineData, Signature};
-use crate::shell::Shell;
 use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Value, Obj};
