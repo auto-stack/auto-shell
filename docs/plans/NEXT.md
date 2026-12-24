@@ -6,7 +6,7 @@
 
 - 下一个可用编号:**108**
 - 近期在册:
-  - 107 根 Workspace 合并与文档命令 Smoke Check — [进行中](107-root-workspace-and-docs-smoke-check.md)
+  - 107 根 Workspace 合并与文档命令 Smoke Check — [已归档](archive/107-root-workspace-and-docs-smoke-check.md)
   - 106 CLI 工程收口：零编译告警、消除测试 Flake、安全加固与包管理器清单 — [已归档](archive/106-engineering-polish-zero-warnings-and-packaging.md)
   - 105 多监听器 Hook、生态桥接与三平台发布（设计 043 Stage 3）— [已归档](archive/105-daily-driver-phase3-ecosystem-and-release.md)
   - 104 跨平台对等、标准内置命令与 Prompt/补全精修（设计 043 Stage 2）— [已归档](archive/104-daily-driver-phase2-cross-platform-parity.md)
