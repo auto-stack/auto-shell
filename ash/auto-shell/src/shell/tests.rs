@@ -1180,4 +1180,66 @@
         assert!(parsed.live_tail);
     }
 
+    #[test]
+    fn plan103_quoted_escape_not_treated_as_force_external() {
+        let (force, name, _, _) = extract_force_external(
+            &["command".into(), "echo".into(), "hi".into()],
+            true,
+            r#""command" echo hi"#,
+        );
+        assert!(!force, "quoted \"command\" must not trigger escape");
+        assert_eq!(name, "command");
+
+        let (force2, name2, _, _) = extract_force_external(
+            &["^echo".into(), "hi".into()],
+            true,
+            r#""^echo" hi"#,
+        );
+        assert!(!force2, "quoted \"^echo\" must not trigger escape");
+        assert_eq!(name2, "^echo");
+    }
+
+    #[test]
+    fn plan103_pipeline_redirect_no_side_effect_on_denial() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p103-deny-redir");
+        shell.current_dir = dir.clone();
+        shell.set_policy(ash_core::security::SecurityPolicy {
+            no_exec: true,
+            ..Default::default()
+        });
+        let err_file = dir.join("should_not_exist.log");
+        let cmd = format!("echo hi | blocked_ext_103 2> \"{}\"", err_file.display());
+        let _ = shell.execute_for_agent(&cmd, false, true);
+        assert!(
+            !err_file.exists(),
+            "denied pipeline stage must not create/truncate stderr redirect file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan103_pipeline_last_stage_2_to_1_merges_stderr() {
+        let mut shell = Shell::new();
+        let dir = sandbox_tmp("p103-last-2to1");
+        shell.current_dir = dir.clone();
+        let out_file = dir.join("last_merged.txt");
+        let cmd = if cfg!(windows) {
+            format!(
+                "echo start | command cmd /C \"echo outlast & echo errlast 1>&2\" > \"{}\" 2>&1",
+                out_file.display()
+            )
+        } else {
+            format!(
+                "echo start | command sh -c 'echo outlast; echo errlast >&2' > \"{}\" 2>&1",
+                out_file.display()
+            )
+        };
+        shell.execute(&cmd).unwrap();
+        let content = std::fs::read_to_string(&out_file).unwrap_or_default();
+        assert!(content.contains("outlast"), "missing stdout: {content:?}");
+        assert!(content.contains("errlast"), "missing stderr: {content:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     

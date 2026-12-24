@@ -1215,22 +1215,22 @@ impl Shell {
         if tokens.is_empty() {
             return Ok(None);
         }
+        let head_quoted = tokens[0].quoted;
 
         // Plan 302 Step 2.1: Expand globs in unquoted arguments (skip command name)
-        let mut parts = if tokens.len() > 1 {
+        let parts = if tokens.len() > 1 {
             self.expand_globs_tokens(&tokens)
         } else {
             tokens.into_iter().map(|t| t.value).collect()
         };
 
-        // PLAN-103: Builtin escape prefix (`command <cmd>` or `^<cmd>`).
+        // PLAN-103: Builtin escape prefix (`command <cmd>` or `^<cmd>`), unquoted only.
         let (force_external, cmd_name, args, external_input_owned) =
-            extract_force_external(&parts, &clean_input, input);
+            extract_force_external(&parts, head_quoted, input);
         let cmd_name = cmd_name.as_str();
         let args_slice: Vec<String> = args;
         let args = args_slice.as_slice();
         let external_line = external_input_owned.as_str();
-        let _ = &mut parts;
 
         // Plan 008 (MS2-A): centralized security policy check.
         // Decide *before* dispatch whether this command will be an external
@@ -3281,22 +3281,26 @@ fn lookup_user_home(username: &str) -> Option<String> {
 }
 
 
-/// PLAN-103: Detect `command <cmd>` or `^<cmd>` builtin-escape prefixes.
+/// PLAN-103: Detect unquoted `command <cmd>` or `^<cmd>` builtin-escape prefixes.
 ///
+/// Only unquoted token 0 triggers the escape so `"command" echo` / `"^echo"`
+/// can never cause a policy-vs-execution mismatch.
 /// Returns `(force_external, cmd_name, args, external_line)`.
 pub(super) fn extract_force_external(
     parts: &[String],
-    _clean_input: &str,
+    head_quoted: bool,
     raw_input: &str,
 ) -> (bool, String, Vec<String>, String) {
-    if parts.first().map(String::as_str) == Some("command") && parts.len() >= 2 {
+    if !head_quoted && parts.first().map(String::as_str) == Some("command") && parts.len() >= 2 {
         let stripped = strip_force_external_prefix(raw_input).to_string();
         (true, parts[1].clone(), parts[2..].to_vec(), stripped)
     } else if let Some(first) = parts.first() {
-        if let Some(rest) = first.strip_prefix('^') {
-            if !rest.is_empty() {
-                let stripped = strip_force_external_prefix(raw_input).to_string();
-                return (true, rest.to_string(), parts[1..].to_vec(), stripped);
+        if !head_quoted {
+            if let Some(rest) = first.strip_prefix('^') {
+                if !rest.is_empty() {
+                    let stripped = strip_force_external_prefix(raw_input).to_string();
+                    return (true, rest.to_string(), parts[1..].to_vec(), stripped);
+                }
             }
         }
         (false, first.clone(), parts[1..].to_vec(), raw_input.to_string())

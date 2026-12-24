@@ -351,9 +351,6 @@ pub fn complete(
 /// If `before_cursor` is at a command-name position (start of line, after `|`,
 /// `&&`, `||`, `;`, or right after `command `), return the prefix being typed.
 fn command_name_completion_prefix(before_cursor: &str) -> Option<&str> {
-    if before_cursor.contains('$') {
-        return None;
-    }
     let mut tail = before_cursor;
     for sep in ["&&", "||", "|", ";"] {
         if let Some(idx) = tail.rfind(sep) {
@@ -362,6 +359,9 @@ fn command_name_completion_prefix(before_cursor: &str) -> Option<&str> {
                 tail = after;
             }
         }
+    }
+    if tail.contains('$') {
+        return None;
     }
     let trimmed_start = tail.trim_start();
     // Handle `command <prefix>` escape builtin: next token is a command name.
@@ -529,7 +529,7 @@ fn ensure_spec(
         return;
     }
     // Skip commands known to ignore --help, block on stdin, or contain unsafe chars.
-    if HELP_PROBE_DENYLIST.contains(&cmd)
+    if is_denied_help_probe(cmd)
         || cmd.chars().any(|c| c.is_whitespace() || matches!(c, '|' | '&' | ';' | '>' | '<' | '`' | '$'))
     {
         return;
@@ -577,6 +577,21 @@ fn is_likely_script_path(cmd: &str) -> bool {
     }
     let lower = cmd.to_ascii_lowercase();
     [".ash", ".at", ".as", ".au", ".sh", ".bash"].iter().any(|ext| lower.ends_with(ext))
+}
+
+fn is_denied_help_probe(cmd: &str) -> bool {
+    let base = Path::new(cmd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(cmd)
+        .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".com"))
+        .unwrap_or(&base);
+    HELP_PROBE_DENYLIST.contains(&stem)
 }
 
 /// Directly spawn `<cmd> --help` (no shell wrapper) with stdin closed and a
@@ -630,11 +645,13 @@ fn capture_help(cmd: &str, cwd: &Path) -> String {
         }
     };
 
-    let out_bytes = out_reader.join().unwrap_or_default();
-    let err_bytes = err_reader.join().unwrap_or_default();
-    if !exited && out_bytes.is_empty() {
+    // On timeout, return immediately so a detached grandchild holding stdout/stderr
+    // open cannot block completion past the 300ms deadline.
+    if !exited {
         return String::new();
     }
+    let out_bytes = out_reader.join().unwrap_or_default();
+    let err_bytes = err_reader.join().unwrap_or_default();
     let out = String::from_utf8_lossy(&out_bytes).into_owned();
     if !out.trim().is_empty() {
         out

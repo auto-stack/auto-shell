@@ -271,7 +271,7 @@ impl Shell {
                         .map_err(|e| miette::miette!("bind: {}", e))?;
                     Ok(Some(format!("Custom bindings ({}):\n{}\n", bindings_path.display(), content)))
                 } else {
-                    Ok(Some("No custom bindings configured.\nDefault bindings:\n  Ctrl+R  — history search\n  Ctrl+S  — forward search\n  Ctrl+E  — edit in $EDITOR\n  Ctrl+F  — accept autosuggestion\n  Ctrl+→  — accept next word\n  Tab     — completion\n\nUse 'bind <key> <action>' to add bindings.\n".to_string()))
+                    Ok(Some("No custom bindings configured.\nDefault bindings:\n  Ctrl+R  — history search\n  Ctrl+S  — forward search\n  Alt+E   — edit in $EDITOR\n  Ctrl+F  — accept autosuggestion\n  Ctrl+→  — accept next word\n  Tab     — completion\n\nUse 'bind <key> <action>' to add bindings.\n".to_string()))
                 }
             }
             key => {

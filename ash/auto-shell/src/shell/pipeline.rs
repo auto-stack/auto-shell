@@ -14,7 +14,7 @@ impl Shell {
             let skip = match prev_op {
                 Some(ChainOp::And) if !last_success => true,
                 Some(ChainOp::Or) if last_success => true,
-                Some(ChainOp::Seq) | _ => false,
+                _ => false,
             };
             if skip {
                 prev_op = next_op.clone();
@@ -142,7 +142,7 @@ impl Shell {
         initial_input: Option<AtomPipeline>,
     ) -> Result<Option<AtomPipeline>> {
         use crate::cmd::{auto, builtin, external};
-        use crate::parser::quote::parse_args;
+        use crate::parser::quote::parse_args_with_meta;
         use ash_core::cmd::external::StreamCapture;
         use ash_core::parser::pipeline::PipeKind;
 
@@ -231,11 +231,13 @@ impl Shell {
                 raw_cmd.as_str()
             };
 
-            // Parse command into parts
-            let parts = parse_args(cmd);
-            if parts.is_empty() {
+            // Parse command into tokens with quote metadata
+            let tokens = parse_args_with_meta(cmd);
+            if tokens.is_empty() {
                 continue;
             }
+            let head_quoted = tokens[0].quoted;
+            let parts: Vec<String> = tokens.into_iter().map(|t| t.value).collect();
 
             // Plan 320: structured-pipeline DSL stage (filter/sort/select/...)?
             if let Some(op) = ash_core::parser::pipe_stages::parse_pipe_stage(cmd) {
@@ -264,48 +266,37 @@ impl Shell {
             // pipeline before dispatching this command.
             flush_dsl_ops!();
 
-            // PLAN-103: validate all stage-level redirect targets upfront
-            // (preserving PLAN-084 R-44 fail-closed path policy on non-last stages too),
-            // and handle stdin `< file` when no upstream pipe exists.
-            let mut stage_stderr_file: Option<std::fs::File> = None;
+            // PLAN-103: validate redirect PATHS upfront (no file open/read yet)
+            // so --sandbox/--read-only/--writable fail closed, and --no-exec/--deny/
+            // DryRun/platform-line never trigger pre-denial disk side effects.
+            let mut resolved_stdin: Option<PathBuf> = None;
+            let mut resolved_stderr: Option<(PathBuf, bool)> = None;
             if let Some(ref redir) = stage_redir {
                 if let Some(ref out_path) = redir.stdout {
                     let _ = self.resolve_path(out_path, true)?;
                 }
                 if let Some(ref in_path) = redir.stdin {
                     if input_pipeline.is_none() {
-                        let resolved = self.resolve_path(in_path, false)?;
-                        let content = std::fs::read_to_string(&resolved).into_diagnostic()?;
-                        input_pipeline = Some(AtomPipeline::text(content));
+                        resolved_stdin = Some(self.resolve_path(in_path, false)?);
                     }
                 }
                 match &redir.stderr {
-                    Some(StderrRedirect::ToStdout) if !is_last => {
+                    Some(StderrRedirect::ToStdout) => {
                         out_stream = PipeKind::StdoutAndStderr;
                     }
                     Some(StderrRedirect::File(path)) => {
-                        let resolved = self.resolve_path(path, true)?;
-                        stage_stderr_file = Some(std::fs::File::create(&resolved).into_diagnostic()?);
+                        resolved_stderr = Some((self.resolve_path(path, true)?, false));
                     }
                     Some(StderrRedirect::Append(path)) => {
-                        let resolved = self.resolve_path(path, true)?;
-                        stage_stderr_file = Some(
-                            std::fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&resolved)
-                                .into_diagnostic()?,
-                        );
+                        resolved_stderr = Some((self.resolve_path(path, true)?, true));
                     }
-                    _ => {}
+                    None => {}
                 }
             }
 
-            let (force_external, cmd_name_owned, args_owned, ext_cmd_owned) =
-                extract_force_external(&parts, cmd, cmd);
+            let (force_external, cmd_name_owned, args_vec, ext_cmd_owned) =
+                extract_force_external(&parts, head_quoted, cmd);
             let cmd_name = cmd_name_owned.as_str();
-            let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-            let args_vec: Vec<String> = args_owned.clone();
             let ext_cmd = ext_cmd_owned.as_str();
 
             // PLAN-084 R-44: a redirect left on a pipeline stage is opened by
@@ -339,6 +330,12 @@ impl Shell {
                     self.last_denial = Some(format!("{e}")); // Plan 072 M2
                     return Ok(None);
                 }
+            }
+
+            // Policy and path checks succeeded — now open stdin redirect if requested.
+            if let Some(in_path) = resolved_stdin {
+                let content = std::fs::read_to_string(&in_path).into_diagnostic()?;
+                input_pipeline = Some(AtomPipeline::text(content));
             }
 
             // Helper macro for finishing the last stage when stdout is redirected.
@@ -437,7 +434,7 @@ impl Shell {
 
             if prev_is_stream
                 && out_stream == PipeKind::Stdout
-                && stage_stderr_file.is_none()
+                && resolved_stderr.is_none()
                 && (force_external || (!builtin::is_legacy_builtin(cmd_name) && !self.has_auto_function(cmd_name)))
             {
                 let stream = input_pipeline
@@ -469,6 +466,45 @@ impl Shell {
                 }
             });
 
+            let open_stderr = || -> Result<Option<std::fs::File>> {
+                match resolved_stderr.as_ref() {
+                    Some((path, false)) => Ok(Some(std::fs::File::create(path).into_diagnostic()?)),
+                    Some((path, true)) => Ok(Some(
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                            .into_diagnostic()?,
+                    )),
+                    None => Ok(None),
+                }
+            };
+
+            let spawn_ext = |stdin_opt: Option<&str>| -> Result<ash_core::pipeline::ExternalStream> {
+                if let Some(err_file) = open_stderr()? {
+                    external::spawn_external_stream_with_stderr_file(
+                        ext_cmd,
+                        &self.current_dir,
+                        stdin_opt,
+                        err_file,
+                        &proc_env,
+                    )
+                } else {
+                    let capture = match out_stream {
+                        PipeKind::Stdout => StreamCapture::Stdout,
+                        PipeKind::Stderr => StreamCapture::Stderr,
+                        PipeKind::StdoutAndStderr => StreamCapture::Both,
+                    };
+                    external::spawn_external_stream_with_mode_env(
+                        ext_cmd,
+                        &self.current_dir,
+                        stdin_opt,
+                        capture,
+                        &proc_env,
+                    )
+                }
+            };
+
             let output_pipeline = if let Some(input) = &input_str {
                 // With pipeline input
                 if !force_external {
@@ -481,125 +517,38 @@ impl Shell {
                             auto::execute_auto_function(self, cmd_name, &args_vec, Some(input))?;
                         output.map(|s| AtomPipeline::text(s))
                     } else {
-                        let stream = if let Some(err_file) = stage_stderr_file.take() {
-                            external::spawn_external_stream_with_stderr_file(
-                                ext_cmd,
-                                &self.current_dir,
-                                Some(input),
-                                err_file,
-                                &proc_env,
-                            )?
-                        } else {
-                            let capture = match out_stream {
-                                PipeKind::Stdout => StreamCapture::Stdout,
-                                PipeKind::Stderr => StreamCapture::Stderr,
-                                PipeKind::StdoutAndStderr => StreamCapture::Both,
-                            };
-                            external::spawn_external_stream_with_mode_env(
-                                ext_cmd,
-                                &self.current_dir,
-                                Some(input),
-                                capture,
-                                &proc_env,
-                            )?
-                        };
+                        let stream = spawn_ext(Some(input))?;
                         self.pending_pipe_statuses
                             .push((Some(stream.exit_status_handle()), 0));
                         Some(AtomPipeline::ExternalStream(stream))
                     }
                 } else {
-                    let stream = if let Some(err_file) = stage_stderr_file.take() {
-                        external::spawn_external_stream_with_stderr_file(
-                            ext_cmd,
-                            &self.current_dir,
-                            Some(input),
-                            err_file,
-                            &proc_env,
-                        )?
-                    } else {
-                        let capture = match out_stream {
-                            PipeKind::Stdout => StreamCapture::Stdout,
-                            PipeKind::Stderr => StreamCapture::Stderr,
-                            PipeKind::StdoutAndStderr => StreamCapture::Both,
-                        };
-                        external::spawn_external_stream_with_mode_env(
-                            ext_cmd,
-                            &self.current_dir,
-                            Some(input),
-                            capture,
-                            &proc_env,
-                        )?
-                    };
+                    let stream = spawn_ext(Some(input))?;
+                    self.pending_pipe_statuses
+                        .push((Some(stream.exit_status_handle()), 0));
+                    Some(AtomPipeline::ExternalStream(stream))
+                }
+            } else if !force_external {
+                // No pipeline input
+                if let Some(output) = builtin::execute_builtin(cmd, &self.current_dir)? {
+                    self.pending_pipe_statuses.push((None, 0));
+                    Some(AtomPipeline::text(output))
+                } else if self.has_auto_function(cmd_name) {
+                    self.pending_pipe_statuses.push((None, 0));
+                    let output = auto::execute_auto_function(self, cmd_name, &args_vec, None)?;
+                    output.map(|s| AtomPipeline::text(s))
+                } else {
+                    let stream = spawn_ext(None)?;
                     self.pending_pipe_statuses
                         .push((Some(stream.exit_status_handle()), 0));
                     Some(AtomPipeline::ExternalStream(stream))
                 }
             } else {
-                // No pipeline input
-                if !force_external {
-                    if let Some(output) = builtin::execute_builtin(cmd, &self.current_dir)? {
-                        self.pending_pipe_statuses.push((None, 0));
-                        Some(AtomPipeline::text(output))
-                    } else if self.has_auto_function(cmd_name) {
-                        self.pending_pipe_statuses.push((None, 0));
-                        let output = auto::execute_auto_function(self, cmd_name, &args_vec, None)?;
-                        output.map(|s| AtomPipeline::text(s))
-                    } else {
-                        let stream = if let Some(err_file) = stage_stderr_file.take() {
-                            external::spawn_external_stream_with_stderr_file(
-                                ext_cmd,
-                                &self.current_dir,
-                                None,
-                                err_file,
-                                &proc_env,
-                            )?
-                        } else {
-                            let capture = match out_stream {
-                                PipeKind::Stdout => StreamCapture::Stdout,
-                                PipeKind::Stderr => StreamCapture::Stderr,
-                                PipeKind::StdoutAndStderr => StreamCapture::Both,
-                            };
-                            external::spawn_external_stream_with_mode_env(
-                                ext_cmd,
-                                &self.current_dir,
-                                None,
-                                capture,
-                                &proc_env,
-                            )?
-                        };
-                        self.pending_pipe_statuses
-                            .push((Some(stream.exit_status_handle()), 0));
-                        Some(AtomPipeline::ExternalStream(stream))
-                    }
-                } else {
-                    let stream = if let Some(err_file) = stage_stderr_file.take() {
-                        external::spawn_external_stream_with_stderr_file(
-                            ext_cmd,
-                            &self.current_dir,
-                            None,
-                            err_file,
-                            &proc_env,
-                        )?
-                    } else {
-                        let capture = match out_stream {
-                            PipeKind::Stdout => StreamCapture::Stdout,
-                            PipeKind::Stderr => StreamCapture::Stderr,
-                            PipeKind::StdoutAndStderr => StreamCapture::Both,
-                        };
-                        external::spawn_external_stream_with_mode_env(
-                            ext_cmd,
-                            &self.current_dir,
-                            None,
-                            capture,
-                            &proc_env,
-                        )?
-                    };
-                    self.pending_pipe_statuses
-                        .push((Some(stream.exit_status_handle()), 0));
-                    Some(AtomPipeline::ExternalStream(stream))
-                }
+                let stream = spawn_ext(None)?;
+                self.pending_pipe_statuses
+                    .push((Some(stream.exit_status_handle()), 0));
+                Some(AtomPipeline::ExternalStream(stream))
             };
-            let _ = args;
 
             // Store AtomPipeline for next command
             input_pipeline = output_pipeline;

@@ -48,6 +48,8 @@ pub struct Repl {
     live_cwd: Arc<RwLock<PathBuf>>,
     /// PLAN-103: opt-in live tail preview viewport for single external commands.
     live_tail: bool,
+    /// PLAN-103: requested exit code from `exit [N]` so `main()` exits after Drop.
+    exit_code: i32,
 }
 
 impl Repl {
@@ -282,6 +284,7 @@ impl Repl {
             history_store,
             live_cwd,
             live_tail,
+            exit_code: 0,
         };
         // Populate completion state (aliases, abbrs, Auto fns, PATH, session vars)
         // immediately after loading ~/.ashrc and plugins.
@@ -1302,6 +1305,11 @@ impl Repl {
         self.shell.set_policy(policy);
     }
 
+    /// PLAN-103: exit code requested by `exit [N]` inside the REPL.
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
     /// Run the REPL loop
     pub fn run(&mut self) -> Result<()> {
         // One-time Ctrl+C & job control handler init (protects ASH during commands)
@@ -1478,9 +1486,7 @@ impl Repl {
                             continue;
                         }
                         println!("Goodbye!");
-                        if exit_code != 0 {
-                            std::process::exit(exit_code);
-                        }
+                        self.exit_code = exit_code;
                         break;
                     }
                     warned_active_jobs = false;
