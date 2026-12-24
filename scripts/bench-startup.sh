@@ -2,7 +2,7 @@
 # scripts/bench-startup.sh — Cold-start latency benchmark for ash (PLAN-105).
 set -eu
 
-ASH_BIN="${1:-ash/target/release/ash}"
+ASH_BIN="${1:-target/release/ash}"
 ITERATIONS="${ITERATIONS:-20}"
 WARMUP="${WARMUP:-2}"
 

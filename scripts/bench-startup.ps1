@@ -1,6 +1,6 @@
 ﻿# scripts/bench-startup.ps1 — Cold-start latency benchmark for ash (PLAN-105).
 param(
-    [string]$AshBin = "ash/target/release/ash.exe",
+    [string]$AshBin = "target/release/ash.exe",
     [int]$Iterations = 20,
     [int]$Warmup = 2
 )

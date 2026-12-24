@@ -161,7 +161,7 @@ ash plugin remove <name>
 ```bash
 ash plugin install --local ./examples/plugins/git-extras
 ash plugin install --local ./examples/plugins/deploy-pack
-ash smart list   # 看到 deploy.run
+ash plugin show deploy-pack
 ```
 
 ## 7. 不在 v1 范围内

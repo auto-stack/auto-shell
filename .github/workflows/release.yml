@@ -75,12 +75,12 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --locked --manifest-path ash/Cargo.toml -p ash --target ${{ matrix.target }}
+        run: cargo build --release --locked -p ash --target ${{ matrix.target }}
 
       - name: Smoke test native binary
         if: matrix.native
         shell: bash
-        run: ./ash/target/${{ matrix.target }}/release/${{ matrix.artifact }} --version
+        run: ./target/${{ matrix.target }}/release/${{ matrix.artifact }} --version
 
       - name: Package archive (Unix)
         if: matrix.archive_ext == 'tar.gz'
@@ -88,7 +88,7 @@ jobs:
         run: |
           stage="dist/${{ matrix.asset_name }}"
           mkdir -p "$stage"
-          cp "ash/target/${{ matrix.target }}/release/${{ matrix.artifact }}" "$stage/"
+          cp "target/${{ matrix.target }}/release/${{ matrix.artifact }}" "$stage/"
           if [ -d skills ]; then cp -R skills "$stage/"; fi
           tar -C dist -czf "dist/${{ matrix.asset_name }}.tar.gz" "${{ matrix.asset_name }}"
 
@@ -98,7 +98,7 @@ jobs:
         run: |
           $stage = "dist\${{ matrix.asset_name }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "ash\target\${{ matrix.target }}\release\${{ matrix.artifact }}" $stage
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.artifact }}" $stage
           if (Test-Path skills) { Copy-Item -Recurse skills "$stage\skills" }
           Compress-Archive -Path "$stage" -DestinationPath "dist\${{ matrix.asset_name }}.zip" -Force
 

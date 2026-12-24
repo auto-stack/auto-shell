@@ -8,7 +8,7 @@
 |------|-----------|-----|
 | 输出不可靠解析 | 文本流，需正则猜结构 | **结构化 JSON 信封** |
 | 安全无保障 | `rm -rf /` 直接执行 | **内置沙箱**（路径/网络/读写拦截） |
-| 命令能力不可发现 | Agent 靠猜 | **79 命令的 JSON Schema catalog** |
+| 命令能力不可发现 | Agent 靠猜 | **90+ 命令的 JSON Schema catalog** |
 | 跨平台不一致 | bash≠pwsh | **三平台同一行为** |
 
 ## Agent CLI 接口（Plan 028）
@@ -207,9 +207,13 @@ ash -c "ls" --json
 
 这是 Plan 007 的原始 Agent 接口，**仍然可用**。新的 `ash agent run` 是它的增强版（结构化信封 + 错误枚举）。两者并行，旧的不废弃。
 
-## MCP 集成（计划中）
+## MCP 集成（已实现，PLAN-097）
 
-`ash agent describe-tools` 和 `ash agent run` 的输出格式**跟 MCP 兼容**（`tools/list` + `tools/call`）。未来 `ash agent mcp-serve`（独立 Plan）会在两者上加一层 stdio JSON-RPC 包装，让 Claude Desktop / Cursor 直接连。
+`ash agent` 现已内置完整的 Agent 运行时子命令族（`run`、`check`、`read-output`、`checkpoint`、`describe-tools`、`describe-policy`、`serve`）：
+
+- `ash agent read-output <output_id> [--offset N] [--limit N] [--grep PAT]`：分页或检索溢写到文件的超长输出。
+- `ash agent checkpoint <create|list|diff|restore|drop>`：事务检查点快照管理。
+- `ash agent serve`：持久化的 stdio JSON-RPC 2.0 / MCP 服务端（暴露 `ash_job_*` 与 `ash_checkpoint_*` 等工具），可直接接入 Claude Desktop / Cursor。
 
 ## AI 模式的工具参数与思考档位（Plan 083）
 

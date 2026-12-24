@@ -93,8 +93,7 @@ var rows = > ls | where type == file | select name      // RECORDS: Array of obj
   `Missing name after filter keyword`-style parse error or a `sort: ... (os error 2)`
   means ash passed the name through (e.g. `filter` is **not** an ash builtin in v0.1.0 —
   use `where`; bare `sort size` reaches the system `sort.exe` — see the dot-form rule).
-- `ash agent ...` subcommands (describe-tools etc.) are **not implemented** in v0.1.0 —
-  don't script against them.
+- `ash agent` subcommands (`run`, `check`, `read-output`, `checkpoint`, `describe-tools`, `describe-policy`, `serve`) are implemented (PLAN-097+) — see `docs/for-agents.md` for Envelope v2 and MCP server usage.
 
 ## Structured interop: the `>` forms (PLAN-082+, probe-verified)
 
