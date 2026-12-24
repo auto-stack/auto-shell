@@ -238,7 +238,7 @@ fn main() -> Result<()> {
                 continue;
             }
             "-h" | "--help" => {
-                println!("ash — AutoShell v0.1.0");
+                println!("ash — AutoShell v{}", env!("CARGO_PKG_VERSION"));
                 println!();
                 println!("USAGE:");
                 println!("  ash               Start interactive REPL");
@@ -283,7 +283,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             "-v" | "--version" => {
-                println!("ash (AutoShell) v0.1.0");
+                println!("ash (AutoShell) v{}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             _ => {
@@ -327,7 +327,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    println!("AutoShell v0.1.0");
+    println!("AutoShell v{}", env!("CARGO_PKG_VERSION"));
     println!("Type 'exit' or press Ctrl+D to exit");
     println!();
 

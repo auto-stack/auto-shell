@@ -378,6 +378,11 @@ fn docs_documented_cli_commands_execute_cleanly() {
     assert!(out.status.success(), "--version failed: {:?}", out);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("ash"), "unexpected --version output: {stdout}");
+    assert!(
+        stdout.contains(env!("CARGO_PKG_VERSION")),
+        "expected version {} in --version output: {stdout}",
+        env!("CARGO_PKG_VERSION")
+    );
 
     // --help
     let out = run(&["--help"]);

@@ -1,11 +1,11 @@
 {
-  "version": "0.1.0",
+  "version": "0.5.1",
   "description": "Structured, AI-ready daily-driver shell powered by AutoLang",
   "homepage": "https://github.com/auto-stack/auto-shell",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/auto-stack/auto-shell/releases/download/v0.1.0/ash-windows-x86_64.zip",
+      "url": "https://github.com/auto-stack/auto-shell/releases/download/v0.5.1/ash-windows-x86_64.zip",
       "extract_dir": "ash-windows-x86_64",
       "hash": "REPLACE_WITH_SHA256_FROM_SHA256SUMS_TXT"
     }

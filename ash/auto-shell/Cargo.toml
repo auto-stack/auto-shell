@@ -1,6 +1,6 @@
 [package]
 name = "auto-shell"
-version = "0.1.0"
+version = "0.5.1"
 edition = "2021"
 description = "ASH - A modern shell environment using AutoLang as the scripting language (pure Shell logic layer; Plan 037 M2.2)"
 authors = ["AutoLang Contributors"]
