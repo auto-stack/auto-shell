@@ -53,6 +53,7 @@ fn ash_bin() -> &'static str {
 fn tokenize_doc_cmd(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
+    let mut in_token = false;
     let mut quote: Option<char> = None;
     let mut chars = line.chars().peekable();
 
@@ -61,19 +62,26 @@ fn tokenize_doc_cmd(line: &str) -> Vec<String> {
             Some(q) if ch == q => quote = None,
             Some(_) => cur.push(ch),
             None => match ch {
-                '\'' | '"' => quote = Some(ch),
-                '#' if cur.is_empty() => break,
-                '|' if cur.is_empty() => break,
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '#' if !in_token => break,
+                '|' if !in_token => break,
                 c if c.is_whitespace() => {
-                    if !cur.is_empty() {
+                    if in_token {
                         tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
                     }
                 }
-                c => cur.push(c),
+                c => {
+                    cur.push(c);
+                    in_token = true;
+                }
             },
         }
     }
-    if !cur.is_empty() {
+    if in_token {
         tokens.push(cur);
     }
     tokens
@@ -177,7 +185,6 @@ fn docs_cli_invocations_match_real_cli() {
     .collect();
     let agent_flags: HashSet<&str> = [
         "--format",
-        "--json",
         "--track-side-effects",
         "--max-output-bytes",
         "--max-lines",
@@ -198,6 +205,33 @@ fn docs_cli_invocations_match_real_cli() {
     ]
     .into_iter()
     .collect();
+    // Global flags stripped by `strip_global_agent_flags` in `ash/ash/src/main.rs`.
+    let global_agent_value_flags: HashSet<&str> = [
+        "--allow",
+        "--deny",
+        "--audit",
+        "--sandbox",
+        "--writable",
+        "--policy-file",
+        "--script-engine",
+    ]
+    .into_iter()
+    .collect();
+    let global_agent_bool_flags: HashSet<&str> = [
+        "--no-exec",
+        "--no-network",
+        "--dry-run",
+        "--read-only",
+        "--json",
+        "--result-json",
+        "--bash-compat",
+        "--private",
+    ]
+    .into_iter()
+    .collect();
+    let checkpoint_actions: HashSet<&str> = ["create", "list", "diff", "restore", "drop"]
+        .into_iter()
+        .collect();
 
     // Authoritative subcommands/flags from ash/auto-shell/src/plugin/cli.rs
     let plugin_subcommands: HashSet<&str> = [
@@ -237,20 +271,40 @@ fn docs_cli_invocations_match_real_cli() {
                         errors.push(format!("{rel}:{line_no}: missing agent subcommand in `{cmd_line}`"));
                         break;
                     };
-                    if !agent_subcommands.contains(sub) {
+                    if !is_placeholder(sub) && !agent_subcommands.contains(sub) {
                         errors.push(format!(
                             "{rel}:{line_no}: unknown `ash agent` subcommand `{sub}` in `{cmd_line}`"
                         ));
                     }
-                    for extra in &tokens[i + 2..] {
+                    if sub == "checkpoint" {
+                        if let Some(action) = tokens.get(i + 2).map(String::as_str) {
+                            if !is_placeholder(action) && !checkpoint_actions.contains(action) {
+                                errors.push(format!(
+                                    "{rel}:{line_no}: unknown `ash agent checkpoint` action `{action}` in `{cmd_line}`"
+                                ));
+                            }
+                        }
+                    }
+                    let mut j = i + 2;
+                    while j < tokens.len() {
+                        let extra = tokens[j].as_str();
+                        if global_agent_value_flags.contains(extra) {
+                            j += 2;
+                            continue;
+                        }
+                        if global_agent_bool_flags.contains(extra) {
+                            j += 1;
+                            continue;
+                        }
                         if extra.starts_with('-')
                             && !is_placeholder(extra)
-                            && !agent_flags.contains(extra.as_str())
+                            && !agent_flags.contains(extra)
                         {
                             errors.push(format!(
                                 "{rel}:{line_no}: unknown `ash agent {sub}` flag `{extra}` in `{cmd_line}`"
                             ));
                         }
+                        j += 1;
                     }
                     break;
                 } else if tok == "plugin" {
@@ -258,7 +312,7 @@ fn docs_cli_invocations_match_real_cli() {
                         errors.push(format!("{rel}:{line_no}: missing plugin subcommand in `{cmd_line}`"));
                         break;
                     };
-                    if !plugin_subcommands.contains(sub) {
+                    if !is_placeholder(sub) && !plugin_subcommands.contains(sub) {
                         errors.push(format!(
                             "{rel}:{line_no}: unknown `ash plugin` subcommand `{sub}` in `{cmd_line}`"
                         ));

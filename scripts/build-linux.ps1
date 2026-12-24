@@ -7,7 +7,7 @@ to the Aunix VM (`visus@192.168.29.131`).
 param(
     [ValidateSet("debug", "release")]
     [string]$Profile = "release",
-    [string]$TargetDir = "d:\autostack\auto-shell\ash\target",
+    [string]$TargetDir = "d:\autostack\auto-shell\target",
     [string]$ZigExe = "D:\soft\zig\zig.exe",
     [string]$WslDistro = "Ubuntu-22.04",
     [string]$RemoteHost = "visus@192.168.29.131",
@@ -22,7 +22,7 @@ if (-not (Test-Path $ZigExe)) {
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$Manifest = Join-Path $RepoRoot "ash\Cargo.toml"
+$Manifest = Join-Path $RepoRoot "Cargo.toml"
 if (-not (Test-Path $Manifest)) {
     throw "Cargo manifest not found at '$Manifest'"
 }
@@ -111,6 +111,7 @@ $env:OPENSSL_INCLUDE_DIR = $OpensslIncDir
 $CargoArgs = @(
     "build",
     "--manifest-path", $Manifest,
+    "-p", "ash",
     "--bin", "ash",
     "--target", "x86_64-unknown-linux-gnu"
 )

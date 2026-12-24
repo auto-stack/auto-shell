@@ -2,7 +2,7 @@
 //!
 //! Stores each command execution with structured metadata:
 //! `cwd`, `exit_status`, `duration_ms`, `session_id`, `timestamp_ms`.
-//! Uses `rusqlite 0.30` (matching `ash/Cargo.lock`) with WAL mode and
+//! Uses `rusqlite 0.30` (matching root `Cargo.lock`) with WAL mode and
 //! one-time migration from legacy plain-text `~/.auto-shell-history`.
 
 use std::path::Path;
