@@ -1,6 +1,6 @@
 # Design 043 — 主力 CLI Shell 成熟化加固（替代 fish / pwsh 三阶段路线）
 
-- **状态**: 已批准（实施中）
+- **状态**: 已完成（PLAN-103 / PLAN-104 / PLAN-105 均已归档合并）
 - **日期**: 2026-12-24
 - **关联计划**: PLAN-103（Stage 1）、PLAN-104（Stage 2）、PLAN-105（Stage 3）
 

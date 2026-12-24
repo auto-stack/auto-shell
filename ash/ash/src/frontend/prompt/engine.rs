@@ -16,8 +16,15 @@ use crate::prompt::module::PromptModule;
 use crate::prompt::modules::{
     character::CharacterModule, cmd_duration::CmdDurationModule, directory::DirectoryModule,
     git_branch::GitBranchModule, git_status::GitStatusModule, status::StatusModule,
-    time::TimeModule,
+    time::TimeModule, venv::VenvModule,
 };
+use std::cell::Cell;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+const STARSHIP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Modular prompt engine implementing `reedline::Prompt`.
 ///
@@ -52,6 +59,11 @@ pub struct AshPrompt {
     /// PLAN-103: last command exit status and duration wired from REPL.
     last_status: Option<i32>,
     cmd_duration_ms: Option<u64>,
+    /// PLAN-105: active virtual environment / conda name (shared for `&self` sync).
+    venv_name: Arc<RwLock<Option<String>>>,
+    /// PLAN-105: opt-in external Starship prompt bridge (500ms timeout + fallback).
+    starship: bool,
+    starship_active: Cell<bool>,
 }
 
 impl AshPrompt {
@@ -69,10 +81,14 @@ impl AshPrompt {
             active_jobs: (0, 0),
             last_status: None,
             cmd_duration_ms: None,
+            venv_name: Arc::new(RwLock::new(None)),
+            starship: false,
+            starship_active: Cell::new(false),
             config,
         };
 
         // Register left prompt modules (in display order)
+        p.add_module(Box::new(VenvModule::new(&p.config)));
         p.add_module(Box::new(DirectoryModule::new(&p.config)));
         p.add_module(Box::new(GitBranchModule::new(&p.config)));
         p.add_module(Box::new(GitStatusModule::new(&p.config)));
@@ -112,6 +128,25 @@ impl AshPrompt {
     /// PLAN-103: update last command duration (ms) shown by CmdDurationModule.
     pub fn set_cmd_duration_ms(&mut self, duration_ms: Option<u64>) {
         self.cmd_duration_ms = duration_ms;
+    }
+
+    /// PLAN-105: enable or disable external Starship prompt rendering.
+    #[must_use]
+    pub fn with_starship(mut self, enabled: bool) -> Self {
+        self.starship = enabled;
+        self
+    }
+
+    /// PLAN-105: update active virtual environment / conda badge name.
+    pub fn set_venv_name(&self, venv: Option<String>) {
+        if let Ok(mut guard) = self.venv_name.write() {
+            *guard = venv;
+        }
+    }
+
+    /// PLAN-105: expose shared handle so `Repl::sync_completion_state` can sync venv state.
+    pub fn venv_handle(&self) -> Arc<RwLock<Option<String>>> {
+        Arc::clone(&self.venv_name)
     }
 
     /// PLAN-095: format active job badge (`None` when both counts are 0).
@@ -251,13 +286,19 @@ impl AshPrompt {
     pub fn render_all(&self) -> (String, String, String) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+        let venv = self
+            .venv_name
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
         let ctx = AshContext::new(
             cwd,
             home,
             self.cmd_duration_ms,
             self.last_status,
             self.config.clone(),
-        );
+        )
+        .with_venv_name(venv);
         let left = self.render_left(&ctx);
         let right = self.render_right(&ctx);
         let indicator = self.render_indicator(&ctx);
@@ -265,13 +306,95 @@ impl AshPrompt {
     }
 }
 
+/// Invoke `starship prompt` with a hard 500ms timeout and no stdin.
+fn run_starship_prompt(
+    right: bool,
+    cwd: &std::path::Path,
+    status: Option<i32>,
+    duration_ms: Option<u64>,
+    jobs: usize,
+) -> Option<String> {
+    let mut cmd = Command::new("starship");
+    cmd.arg("prompt");
+    if right {
+        cmd.arg("--right");
+    }
+    cmd.arg(format!("--status={}", status.unwrap_or(0)))
+        .arg(format!("--cmd-duration={}", duration_ms.unwrap_or(0)))
+        .arg(format!("--jobs={jobs}"))
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut s = stdout;
+        let _ = s.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + STARSHIP_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                let bytes = reader.join().unwrap_or_default();
+                if st.success() {
+                    return Some(String::from_utf8_lossy(&bytes).into_owned());
+                } else {
+                    return None;
+                }
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
 impl reedline::Prompt for AshPrompt {
     fn render_prompt_left(&self) -> Cow<'_, str> {
+        if self.starship {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let total_jobs = self.active_jobs.0 + self.active_jobs.1;
+            if let Some(rendered) =
+                run_starship_prompt(false, &cwd, self.last_status, self.cmd_duration_ms, total_jobs)
+            {
+                self.starship_active.set(true);
+                let osc_a = if self.osc133 {
+                    crate::term::osc133::OSC_PROMPT_START
+                } else {
+                    ""
+                };
+                return Cow::Owned(format!("{osc_a}{rendered}"));
+            }
+            self.starship_active.set(false);
+        }
         let (left, _, _) = self.render_all();
         Cow::Owned(left)
     }
 
     fn render_prompt_right(&self) -> Cow<'_, str> {
+        if self.starship && self.starship_active.get() {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let total_jobs = self.active_jobs.0 + self.active_jobs.1;
+            return Cow::Owned(
+                run_starship_prompt(true, &cwd, self.last_status, self.cmd_duration_ms, total_jobs)
+                    .unwrap_or_default(),
+            );
+        }
         let (_, right, _) = self.render_all();
         Cow::Owned(right)
     }
@@ -280,6 +403,14 @@ impl reedline::Prompt for AshPrompt {
         &self,
         mode: reedline::PromptEditMode,
     ) -> Cow<'_, str> {
+        if self.starship && self.starship_active.get() {
+            let osc_b = if self.osc133 {
+                crate::term::osc133::OSC_COMMAND_START
+            } else {
+                ""
+            };
+            return Cow::Owned(osc_b.to_string());
+        }
         let (_, _, indicator) = self.render_all();
         let prefix = match mode {
             reedline::PromptEditMode::Vi(reedline::PromptViMode::Normal) => {
@@ -412,5 +543,19 @@ mod tests {
         assert!(vi_norm.contains("[N]"), "expected [N] in Vi normal indicator: {vi_norm:?}");
         let vi_ins = prompt.render_prompt_indicator(PromptEditMode::Vi(PromptViMode::Insert));
         assert!(vi_ins.contains("[I]"), "expected [I] in Vi insert indicator: {vi_ins:?}");
+    }
+
+    #[test]
+    fn plan105_starship_falls_back_gracefully_when_disabled_or_missing() {
+        use reedline::Prompt;
+        let prompt = AshPrompt::new(AshConfig::default()).with_starship(false);
+        assert!(!prompt.render_prompt_left().is_empty());
+        assert!(prompt.render_prompt_indicator(reedline::PromptEditMode::Default).contains("❯"));
+
+        // Even when starship is missing on PATH (or times out), prompt must never panic/empty out.
+        let p_star = AshPrompt::new(AshConfig::default()).with_starship(true);
+        p_star.set_venv_name(Some("demo-env".to_string()));
+        let left = p_star.render_prompt_left();
+        assert!(!left.is_empty());
     }
 }

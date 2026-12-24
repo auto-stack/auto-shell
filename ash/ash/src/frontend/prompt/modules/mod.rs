@@ -7,3 +7,4 @@ pub mod git_branch;
 pub mod git_status;
 pub mod status;
 pub mod time;
+pub mod venv;

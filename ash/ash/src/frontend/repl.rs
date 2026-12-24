@@ -147,7 +147,21 @@ impl Repl {
             shell.set_policy(policy);
         }
 
+        // PLAN-105: enable opt-in ecosystem bridges (`[integrations]`).
+        if shell_config.integrations.zoxide {
+            if let Err(e) = shell.enable_bridge("zoxide") {
+                eprintln!("bridge zoxide: {e}");
+            }
+        }
+        if shell_config.integrations.direnv {
+            if let Err(e) = shell.enable_bridge("direnv") {
+                eprintln!("bridge direnv: {e}");
+            }
+        }
+
         shell.enable_script_interrupts();
+        // PLAN-105: pre-warm syntect grammars in background only for interactive REPL.
+        auto_shell::cmd::commands::code_highlight::warmup();
 
         // PLAN-090: SQLite structured history (or in-memory for --private).
         let history_store = if private_mode {
@@ -219,9 +233,16 @@ impl Repl {
         // (`editor_overlay`, Plan 070), not in reedline.
         let edit_mode = build_edit_mode(use_vi);
 
-        // Create modular prompt (AshPrompt) with optional OSC 133 markers (PLAN-089).
+        // Create modular prompt (AshPrompt) with optional OSC 133 markers (PLAN-089)
+        // and opt-in external Starship bridge (PLAN-105).
         let osc133_enabled = crate::term::osc133::should_enable_osc133(shell_config.shell_integration);
-        let prompt = AshPrompt::new(auto_shell::prompt::AshConfig::load()).with_osc133(osc133_enabled);
+        let use_starship = shell_config.integrations.starship
+            || std::env::var("ASH_PROMPT")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("starship"));
+        let prompt = AshPrompt::new(auto_shell::prompt::AshConfig::load())
+            .with_osc133(osc133_enabled)
+            .with_starship(use_starship);
+        prompt.set_venv_name(shell.active_venv_name());
 
         // PLAN-089: shared live buffer & semantic highlight context.
         let highlight_ctx = Arc::new(RwLock::new(HighlightContext::new(
@@ -420,6 +441,7 @@ impl Repl {
             ctx.aliases = cmds;
             ctx.path_env = self.shell.get_env_var("PATH");
         }
+        self.prompt.set_venv_name(self.shell.active_venv_name());
     }
 
     /// Plan 322: Update the AshPrompt character symbol based on ModeState.

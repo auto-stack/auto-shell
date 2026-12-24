@@ -105,6 +105,17 @@ pub struct AshShellConfig {
     pub ls_icons: IconStyle,
     /// Plan 008 (MS2-A): security policy from `[security]` config section.
     pub security: SecurityConfig,
+    /// PLAN-105: opt-in ecosystem integrations (`[integrations]`).
+    pub integrations: IntegrationsConfig,
+}
+
+/// PLAN-105: Opt-in third-party ecosystem integrations (all default `false`
+/// so startup stays fast and zero-cost when unused).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntegrationsConfig {
+    pub zoxide: bool,
+    pub direnv: bool,
+    pub starship: bool,
 }
 
 /// Plan 008 (MS2-A): security policy fields read from `[security]` config.
@@ -163,6 +174,7 @@ impl Default for AshShellConfig {
             external_completer: "auto".to_string(),
             ls_icons: IconStyle::default(),
             security: SecurityConfig::default(),
+            integrations: IntegrationsConfig::default(),
         }
     }
 }
@@ -270,6 +282,16 @@ impl AshShellConfig {
                 sc.writable = split_csv(&v);
             }
         }
+        // PLAN-105: [integrations] section
+        if let Some(v) = get_bool(cfg, "integrations", "zoxide") {
+            config.integrations.zoxide = v;
+        }
+        if let Some(v) = get_bool(cfg, "integrations", "direnv") {
+            config.integrations.direnv = v;
+        }
+        if let Some(v) = get_bool(cfg, "integrations", "starship") {
+            config.integrations.starship = v;
+        }
         config
     }
 
@@ -364,6 +386,19 @@ impl AshShellConfig {
             }
             if let Some(v) = sec.get("writable").and_then(|v| v.as_str()) {
                 sc.writable = split_csv(v);
+            }
+        }
+
+        // PLAN-105: [integrations] section
+        if let Some(integ) = value.get("integrations").and_then(|v| v.as_table()) {
+            if let Some(v) = integ.get("zoxide").and_then(|v| v.as_bool()) {
+                config.integrations.zoxide = v;
+            }
+            if let Some(v) = integ.get("direnv").and_then(|v| v.as_bool()) {
+                config.integrations.direnv = v;
+            }
+            if let Some(v) = integ.get("starship").and_then(|v| v.as_bool()) {
+                config.integrations.starship = v;
             }
         }
 

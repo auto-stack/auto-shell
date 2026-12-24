@@ -25,10 +25,14 @@ fn theme_set() -> &'static ThemeSet {
     TS.get_or_init(|| ThemeSet::load_defaults())
 }
 
-/// Pre-warm the syntax and theme caches in a background thread.
-/// Call this early (e.g. from `Shell::new()`) so that the first `show`
-/// invocation doesn't block on syntect loading.
+/// Pre-warm the syntax and theme caches in a background thread (idempotent).
+/// Call this early from interactive `Repl` startup so the first `show`
+/// invocation doesn't block on syntect loading, without slowing down `ash -c`.
 pub fn warmup() {
+    static WARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WARMED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     std::thread::Builder::new()
         .name("syntect-warmup".into())
         .spawn(|| {

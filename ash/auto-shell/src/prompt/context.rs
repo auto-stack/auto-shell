@@ -293,6 +293,8 @@ pub struct AshContext {
     pub last_status: Option<i32>,
     /// Prompt configuration
     pub config: AshConfig,
+    /// PLAN-105: active virtual environment or conda badge name
+    pub venv_name: Option<String>,
 }
 
 impl AshContext {
@@ -304,6 +306,7 @@ impl AshContext {
             cmd_duration_ms: None,
             last_status: None,
             config: AshConfig::default(),
+            venv_name: None,
         }
     }
 
@@ -321,7 +324,14 @@ impl AshContext {
             cmd_duration_ms,
             last_status,
             config,
+            venv_name: None,
         }
+    }
+
+    /// Attach an active virtual environment / conda environment badge name.
+    pub fn with_venv_name(mut self, venv_name: Option<String>) -> Self {
+        self.venv_name = venv_name;
+        self
     }
 
     /// Get git info from the global cache. Never blocks, never does I/O.
