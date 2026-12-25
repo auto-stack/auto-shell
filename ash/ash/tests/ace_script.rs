@@ -2119,5 +2119,44 @@ fn plan110_pilot_scripts_run_end_to_end() {
                 "unexpected bench line: {line}"
             );
         }
+
+        // Regression check: omitted --bin with flags must NOT treat "--iterations" as binary path.
+        let r3 = ash(
+            &sb,
+            &["--script-engine", "av", &bench_s, "--iterations", "2", "--warmup", "1"],
+            None,
+        );
+        assert_eq!(r3.code, 1, "expected missing default binary exit 1");
+        assert!(
+            !r3.stderr.contains("at --iterations"),
+            "flag mistakenly treated as --bin: {}",
+            r3.stderr
+        );
+        assert!(
+            r3.stderr.contains("binary not found at target/release/ash"),
+            "unexpected stderr: {}",
+            r3.stderr
+        );
+
+        // Regression check: relative --script and --auto-bin resolve against caller cwd.
+        let r4 = ash(
+            &sb,
+            &[
+                "--script-engine",
+                "av",
+                &run_vm_s,
+                "--dry-run",
+                "--auto-bin",
+                "./bin/auto",
+                "--script",
+                "boot.ash",
+            ],
+            None,
+        );
+        let out4 = String::from_utf8_lossy(&r4.stdout);
+        assert_eq!(r4.code, 0, "run_vm rel stderr: {}\nstdout: {}", r4.stderr, out4);
+        let cwd_fwd = sb.cwd.to_string_lossy().replace('\\', "/");
+        assert!(out4.contains(&format!("{cwd_fwd}/./bin/auto")) || out4.contains(&format!("{cwd_fwd}/bin/auto")), "stdout: {out4}");
+        assert!(out4.contains(&format!("boot_script: {cwd_fwd}/boot.ash")), "stdout: {out4}");
     });
 }

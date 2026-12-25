@@ -150,9 +150,11 @@ fn read_option<'a>(script_args: &'a [String], flag: &str) -> Option<&'a str> {
             }
             return None;
         }
-        if let Some(rest) = arg.strip_prefix(flag) {
-            if let Some(val) = rest.strip_prefix('=') {
-                return Some(val);
+        if flag.starts_with('-') {
+            if let Some(rest) = arg.strip_prefix(flag) {
+                if let Some(val) = rest.strip_prefix('=') {
+                    return Some(val);
+                }
             }
         }
         i += 1;
@@ -206,6 +208,8 @@ mod tests {
         assert_eq!(read_option(&args, "--tail"), None);
         assert_eq!(read_option(&args, "--x"), None);
         assert_eq!(read_option(&args, "--missing"), None);
+        let kv = s(&["foo=bar"]);
+        assert_eq!(read_option(&kv, "foo"), None);
     }
 
     #[test]

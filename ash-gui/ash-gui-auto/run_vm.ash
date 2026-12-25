@@ -2,11 +2,26 @@
 // Replaces paired run_vm.sh + run_vm.ps1 with a single .ash script.
 //
 // Usage:
-//   ash ash-gui/ash-gui-auto/run_vm.ash [--dry-run] [--auto-bin <path>] [--script <file>] [--script-args "<args>"] [runner args...]
+//   ash ash-gui/ash-gui-auto/run_vm.ash [--dry-run] [--auto-bin <path>] [--script <file>] [--script-args "<args>"] [--] [runner args...]
+
+fn resolve_from_cwd(cwd str, raw str) {
+    var p = raw.replace("\\", "/")
+    if p.len() == 0 {
+        return p
+    }
+    if p.starts_with("/") {
+        return p
+    }
+    if p.contains(":") {
+        return p
+    }
+    return (cwd + "/" + p)
+}
 
 var dry_run = system("argv has --dry-run").trim() == "true"
 var me = > argv script
 var p = > sys os
+var caller_cwd = system("pwd").trim().replace("\\", "/")
 
 var script_dir = (me.dir + "").replace("\\", "/")
 if script_dir.len() == 0 {
@@ -26,8 +41,12 @@ if auto_bin.len() == 0 {
     auto_bin = "auto"
 }
 auto_bin = auto_bin.replace("\\", "/")
+if auto_bin.contains("/") {
+    auto_bin = resolve_from_cwd(caller_cwd, auto_bin)
+}
 
-var boot_script = system("argv opt --script").trim().replace("\\", "/")
+var boot_script_raw = system("argv opt --script").trim()
+var boot_script = resolve_from_cwd(caller_cwd, boot_script_raw)
 var boot_args = system("argv opt --script-args").trim()
 
 if dry_run {
@@ -40,7 +59,7 @@ if dry_run {
         print("  boot_script: " + boot_script)
         print("  boot_args:   " + boot_args)
     }
-    print("  command:     " + auto_bin + " run -r av")
+    print("  command:     \"" + auto_bin + "\" run -r av")
     exit(0)
 }
 
@@ -70,9 +89,14 @@ if boot_script.len() > 0 {
 
 var extra = ""
 var skip_next = false
+var after_double_dash = false
 for a in > argv {
-    if skip_next {
+    if after_double_dash {
+        extra = extra + " \"" + a + "\""
+    } else if skip_next {
         skip_next = false
+    } else if a == "--" {
+        after_double_dash = true
     } else if a == "--dry-run" {
         // launcher-only flag
     } else if a == "--auto-bin" {
@@ -81,18 +105,18 @@ for a in > argv {
         skip_next = true
     } else if a == "--script-args" {
         skip_next = true
-    } else if a.contains("--auto-bin=") {
+    } else if a.starts_with("--auto-bin=") {
         // already consumed
-    } else if a.contains("--script=") {
+    } else if a.starts_with("--script=") {
         // already consumed
-    } else if a.contains("--script-args=") {
+    } else if a.starts_with("--script-args=") {
         // already consumed
     } else {
-        extra = extra + " " + a
+        extra = extra + " \"" + a + "\""
     }
 }
 
 print("Launching ash-gui (ACE/AV, ash-server cdylib)...")
 > cd "$script_dir"
-> $auto_bin run -r av $extra
+> "$auto_bin" run -r av $extra
 exit(system_status())

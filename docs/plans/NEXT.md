@@ -6,7 +6,7 @@
 
 - 下一个可用编号:**111**
 - 近期在册:
-  - 110 ash 脚本运行时易用性增强（$0 / argv / sys os / date 单调计时）与双端试点脚本迁移（设计 044 Phase 1） — [进行中](110-ash-script-ergonomics-and-pilot-ports.md)
+  - 110 ash 脚本运行时易用性增强（$0 / argv / sys os / date 单调计时）与双端试点脚本迁移（设计 044 Phase 1） — [已归档](archive/110-ash-script-ergonomics-and-pilot-ports.md)
   - 109 v0.5.1 里程碑发版准备（版本统一与 Release Notes） — [已归档](archive/109-release-v0-5-1-prep.md)
   - 108 彻底清理遗留 Command::run / PipelineData / pipeline_convert 分支 — [已归档](archive/108-remove-legacy-command-run-and-pipeline-data.md)
   - 107 根 Workspace 合并与文档命令 Smoke Check — [已归档](archive/107-root-workspace-and-docs-smoke-check.md)

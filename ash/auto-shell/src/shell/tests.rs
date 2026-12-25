@@ -1709,8 +1709,6 @@
         );
     }
 
-    
-
     #[test]
     fn plan110_execute_script_file_restores_identity_and_strips_verbatim_prefix() {
         let tmp_dir = std::env::temp_dir().join(format!("ash-plan110-id-{}", std::process::id()));
@@ -1718,13 +1716,17 @@
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let outer_file = tmp_dir.join("outer.ash");
         let inner_file = tmp_dir.join("inner.ash");
+        let bad_file = tmp_dir.join("bad.ash");
         std::fs::write(&outer_file, "var x = 1\n").unwrap();
         std::fs::write(&inner_file, "var y = 2\n").unwrap();
+        std::fs::write(&bad_file, "var broken = (1\n").unwrap();
 
         let mut shell = Shell::with_script_engine(ScriptEngine::Av);
         let norm_outer = normalize_script_path(&outer_file, &shell.pwd());
         let norm_outer_dir = norm_outer.parent().unwrap().to_path_buf();
         assert!(!norm_outer.to_string_lossy().starts_with(r"\\?\"));
+        #[cfg(windows)]
+        assert!(!norm_outer.to_string_lossy().contains('\\'));
 
         shell.set_script_path(Some(norm_outer.clone()));
         shell
@@ -1735,7 +1737,18 @@
             .set_local("ASH_SCRIPT_DIR".to_string(), norm_outer_dir.to_string_lossy().to_string());
 
         shell.execute_script_file(&inner_file).unwrap();
+        assert_eq!(shell.script_path(), Some(norm_outer.as_path()));
+        assert_eq!(
+            shell.vars.get_local("ASH_SCRIPT_PATH").map(String::as_str),
+            Some(norm_outer.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            shell.vars.get_local("ASH_SCRIPT_DIR").map(String::as_str),
+            Some(norm_outer_dir.to_string_lossy().as_ref())
+        );
 
+        // `source_file` must also bind and restore identity, including on Err.
+        assert!(shell.source_file(&bad_file).is_err());
         assert_eq!(shell.script_path(), Some(norm_outer.as_path()));
         assert_eq!(
             shell.vars.get_local("ASH_SCRIPT_PATH").map(String::as_str),
@@ -1749,6 +1762,10 @@
         // Also verifies restoration when no prior script identity was set.
         let mut clean = Shell::with_script_engine(ScriptEngine::Av);
         clean.execute_script_file(&inner_file).unwrap();
+        assert_eq!(clean.script_path(), None);
+        assert!(clean.vars.get_local("ASH_SCRIPT_PATH").is_none());
+        assert!(clean.vars.get_local("ASH_SCRIPT_DIR").is_none());
+        assert!(clean.source_file(&bad_file).is_err());
         assert_eq!(clean.script_path(), None);
         assert!(clean.vars.get_local("ASH_SCRIPT_PATH").is_none());
         assert!(clean.vars.get_local("ASH_SCRIPT_DIR").is_none());

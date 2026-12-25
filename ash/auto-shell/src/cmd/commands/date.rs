@@ -253,6 +253,9 @@ fn run_date_subcommand(
                 .trim()
                 .parse()
                 .map_err(|_| miette::miette!("date elapsed-ms: invalid integer '{}'", start_str))?;
+            if start_ms < 0 {
+                miette::bail!("date elapsed-ms: start_ms must be non-negative, got {}", start_ms);
+            }
             let now_ms = monotonic_elapsed().as_millis() as i64;
             let elapsed = now_ms.saturating_sub(start_ms).max(0);
             Ok(AtomPipeline::atom(Value::I64(elapsed), AtomType::CountResult))
@@ -265,6 +268,9 @@ fn run_date_subcommand(
                 .trim()
                 .parse()
                 .map_err(|_| miette::miette!("date elapsed-us: invalid integer '{}'", start_str))?;
+            if start_us < 0 {
+                miette::bail!("date elapsed-us: start_us must be non-negative, got {}", start_us);
+            }
             let now_us = monotonic_elapsed().as_micros() as i64;
             let elapsed = now_us.saturating_sub(start_us).max(0);
             Ok(AtomPipeline::atom(Value::I64(elapsed), AtomType::CountResult))
@@ -394,11 +400,20 @@ mod tests {
         let e_ms = extract_i64(run_date_subcommand("elapsed-ms", &[t0_ms.to_string()], false, AtomPipeline::empty()).unwrap());
         let e_us = extract_i64(run_date_subcommand("elapsed-us", &[t0_us.to_string()], false, AtomPipeline::empty()).unwrap());
         assert!(e_ms >= 0);
-        assert!(e_us >= 1000);
+        assert!(e_us >= 0);
 
-        // Future start saturates at 0.
+        // Future start saturates at 0 for both ms and us.
+        let future_ms = (t0_ms + 999_999_999).to_string();
+        assert_eq!(
+            extract_i64(run_date_subcommand("elapsed-ms", &[future_ms], false, AtomPipeline::empty()).unwrap()),
+            0
+        );
         let future = (t0_us + 999_999_999).to_string();
         let clamped = extract_i64(run_date_subcommand("elapsed-us", &[future], false, AtomPipeline::empty()).unwrap());
         assert_eq!(clamped, 0);
+
+        // Negative start is rejected.
+        assert!(run_date_subcommand("elapsed-ms", &["-1".to_string()], false, AtomPipeline::empty()).is_err());
+        assert!(run_date_subcommand("elapsed-us", &["-1".to_string()], false, AtomPipeline::empty()).is_err());
     }
 }

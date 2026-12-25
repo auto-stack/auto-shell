@@ -80,7 +80,7 @@ Measured across the 267 active scripts and verified against `ash/auto-shell/src/
 Zero cross-repo changes to `auto-lang` or `auto-lang-ace-host`:
 
 1. **Script identity (`$0`, `$ASH_SCRIPT_PATH`, `$ASH_SCRIPT_DIR`)**
-   - Saved/restored around `Shell::execute_script_file` so nested `source` calls restore the caller's identity cleanly.
+   - Saved/restored via shared `Shell::with_script_identity` around both `Shell::execute_script_file` and `Shell::source_file` (so `source`, `.`, and `./script.ash` all bind and restore the caller's identity cleanly).
    - Normalized absolute path with Windows `\\?\` verbatim prefix stripped.
 2. **Structured `argv` built-in command**
    - Subcommands: `all` (default), `count`, `get <idx> [default]`, `has <flag> [alias...]`, `opt <flag> [default]`, `positionals`, `script` (`{path, dir, name}`).

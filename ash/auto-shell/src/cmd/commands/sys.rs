@@ -18,7 +18,7 @@ impl Command for SysCommand {
 
     fn signature(&self) -> Signature {
         Signature::new("sys", "Get system information")
-            .optional("subcommand", "Subcommand: disks, cpu, mem, os")
+            .optional("subcommand", "Subcommand: disks, cpu, mem, os (alias: platform)")
     }
 
     fn run_atom(
@@ -42,7 +42,7 @@ impl SysCommand {
             "mem" | "memory" => build_mem().map(|v| (v, AtomType::MemoryInfo)),
             "os" | "platform" => build_os().map(|v| (v, AtomType::Record)),
             "all" => build_all().map(|v| (v, AtomType::SystemInfo)),
-            _ => miette::bail!("sys: unknown subcommand '{}'. Use: disks, cpu, mem, os", subcommand),
+            _ => miette::bail!("sys: unknown subcommand '{}'. Use: disks, cpu, mem, os (or platform)", subcommand),
         }
     }
 }
@@ -159,6 +159,14 @@ mod tests {
         assert_eq!(get_str("os"), Some(std::env::consts::OS.to_string()));
         assert_eq!(get_str("arch"), Some(std::env::consts::ARCH.to_string()));
         assert_eq!(get_str("family"), Some(std::env::consts::FAMILY.to_string()));
+        assert_eq!(
+            get_str("dylib_prefix"),
+            Some(if cfg!(windows) { "" } else { "lib" }.to_string())
+        );
+        assert_eq!(
+            get_str("path_sep"),
+            Some(if cfg!(windows) { ";" } else { ":" }.to_string())
+        );
         assert_eq!(
             get_str("exe_ext"),
             Some(if cfg!(windows) { ".exe" } else { "" }.to_string())

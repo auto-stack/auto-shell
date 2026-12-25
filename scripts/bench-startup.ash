@@ -31,6 +31,9 @@ fn measure_cmd(label str, exe str, args str, iters str, warm str) {
     print(label + "  min=" + min_us + "us  avg=" + avg_us + "us  max=" + max_us + "us  (n=" + iters + ")")
 }
 
+// Note: each sample wraps `shell_exec` with `system("date elapsed-us ...")`,
+// so reported values include one `date` bridge call (~0.1-1ms) inside the sample.
+
 var show_help = system("argv has --help -h").trim() == "true"
 if show_help {
     print("Usage: ash scripts/bench-startup.ash [--bin <path>] [--iterations <N>] [--warmup <N>]")
@@ -40,7 +43,12 @@ if show_help {
 var p = > sys os
 var ash_bin = system("argv opt --bin").trim()
 if ash_bin.len() == 0 {
-    ash_bin = system("argv get 0").trim()
+    var pos0 = system("argv get 0").trim()
+    if pos0.len() > 0 {
+        if !pos0.starts_with("-") {
+            ash_bin = pos0
+        }
+    }
 }
 if ash_bin.len() == 0 {
     ash_bin = "target/release/ash" + p.exe_ext

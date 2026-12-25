@@ -416,13 +416,15 @@ impl Shell {
             .into_diagnostic()
             .map_err(|e| miette::miette!("source: {}: {}", path.display(), e))?;
 
-        if self.script_engine == ScriptEngine::AutoVm {
-            return self.execute_script_content(&content);
-        }
-        match self.run_av_submission(&content, ScriptEntry::Repl, false).0 {
-            RunOutcome::Failed(message) => Err(miette::miette!("{message}")),
-            _ => Ok(()),
-        }
+        self.with_script_identity(path, |shell| {
+            if shell.script_engine == ScriptEngine::AutoVm {
+                return shell.execute_script_content(&content);
+            }
+            match shell.run_av_submission(&content, ScriptEntry::Repl, false).0 {
+                RunOutcome::Failed(message) => Err(miette::miette!("{message}")),
+                _ => Ok(()),
+            }
+        })
     }
 
     // -----------------------------------------------------------------------

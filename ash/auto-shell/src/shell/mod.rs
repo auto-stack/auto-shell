@@ -2501,6 +2501,19 @@ impl Shell {
             .into_diagnostic()
             .map_err(|e| miette::miette!("ash: {}: {}", path.display(), e))?;
 
+        self.with_script_identity(path, |shell| {
+            shell.execute_script_content_as(&content, ScriptEntry::File)
+        })
+    }
+
+    /// PLAN-110: Temporarily bind `script_path`, `ASH_SCRIPT_PATH`, and
+    /// `ASH_SCRIPT_DIR` to the normalized `path` for the duration of `f`,
+    /// restoring the previous values on exit (including error paths).
+    pub(super) fn with_script_identity<T>(
+        &mut self,
+        path: &std::path::Path,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         let resolved_path = normalize_script_path(path, &self.current_dir);
         let resolved_dir = resolved_path
             .parent()
@@ -2519,7 +2532,7 @@ impl Shell {
             resolved_dir.to_string_lossy().to_string(),
         );
 
-        let res = self.execute_script_content_as(&content, ScriptEntry::File);
+        let res = f(self);
 
         self.script_path = prev_script_path;
         match prev_local_path {
