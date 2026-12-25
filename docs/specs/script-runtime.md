@@ -41,7 +41,7 @@ AV 的 Shell 从构造到退出没有旧会话初始化、旧宿主注册和旧�
 | AV 结局 | stdout 与 stderr | 退出码 |
 |---|---|---|
 | `Success` | 未挂 `OutputHook` 的 CLI/终端路径经 `ConsoleSink`（PLAN-112）实时流式写出 stdout/stderr，`print`/`eprint` 与外部命令严格按程序顺序交错；挂载 `OutputHook` 的嵌入宿主保持原有缓冲交回 | 0 |
-| `exit(code)`（`av.exit`） | 已捕获的 console 字节先写出，stderr 没有附加行 | 脚本自己的 `code`，经 Shell 既有的退出锁存 |
+| `exit(code)`（`av.exit`） | 未挂 `OutputHook` 时已实时写出（挂 `OutputHook` 时先写出缓冲字节），stderr 没有附加行 | 脚本自己的 `code`，经 Shell 既有的退出锁存 |
 | `Diagnostic`、`Denied`、`ResourceDenied`、其余 `HostFailure` | console 字节照常写出；stderr 追加一行 `Error: script engine 'av': <stage> diagnostic `<code>` (line N of the rewritten program): <message>` | 1 |
 | `Cancelled` | CLI 入口（`-s`、文件）不可达：ash 不传取消标志（按代码路径，这一臂不锁存失败、退出码会是 0）。交互会话里可达：没有失败诊断，提示符处打印一行 `  已取消`，后面是 REPL 既有的红色耗时 ✗ 状态标记，不锁存失败 | CLI 不可达；交互 130（这次提交的状态码） |
 

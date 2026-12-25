@@ -112,7 +112,7 @@ Pure `auto-shell` additions (keeps `auto-lang` untouched while its `master` has 
    - `stat --no-follow` (`-L`) inspects the link itself and reports `is_reparse`.
    - Cross-platform pilot `scripts/wt-guard.ash` replacing `wt-guard.{ps1,sh}`.
 
-### Phase 2B — Cross-Repo AV Streaming Console (PLAN-112 — **Executing**)
+### Phase 2B — Cross-Repo AV Streaming Console (PLAN-112 — **Completed**)
 
 Additive `ConsoleSink` API in `auto-lang-ace-host::shell_bridge` (`run_shell_script_streaming`, `execute_prepared_shell_script_streaming`):
 

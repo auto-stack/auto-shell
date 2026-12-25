@@ -185,8 +185,9 @@ pub(crate) fn run_with<'a>(
         }
     };
 
-    // Console bytes are the script's own output: route them through OutputHook
-    // when attached, or write stdout before stderr directly before any diagnostic.
+    // Console bytes are the script's own output: on the streaming CLI path
+    // these buffers are empty (already flushed live via `StdioConsoleSink`),
+    // so this is a no-op; with an `OutputHook`, buffered bytes route through it.
     if let Some(console) = &report.console {
         shell.emit_av_console(&console.stdout, &console.stderr);
     }
