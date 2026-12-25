@@ -318,6 +318,10 @@ pub struct Shell {
     script_proc_scope_ids: Vec<String>,
     /// PLAN-111: LIFO cleanup commands registered via `trap-exit` in the active script scope.
     script_exit_hooks: Vec<String>,
+    /// PLAN-114: Advisory file locks acquired via `lock acquire` in scripts.
+    script_locks: crate::script_lock::ScriptLockManager,
+    /// PLAN-114: IDs of locks acquired in the active script scope (auto-released on exit after `trap-exit`).
+    script_lock_scope_ids: Vec<u64>,
     /// Plan 037 M2.1: injectable structured-output renderer. `None` (default)
     /// means Shell renders structured data as plain text. The TUI frontend
     /// injects a ratatui-based hook via `set_render_hook`.
@@ -590,6 +594,36 @@ impl ShellContext for Shell {
     fn clear_exit_hooks(&mut self) {
         self.script_exit_hooks.clear();
     }
+    fn check_policy(
+        &self,
+        command: &str,
+        args: &[String],
+        is_external: bool,
+    ) -> miette::Result<ash_core::security::Decision> {
+        self.policy.check(command, args, is_external)
+    }
+    fn lock_acquire(
+        &mut self,
+        path: &str,
+        timeout_ms: u64,
+    ) -> miette::Result<crate::script_lock::LockInfo> {
+        let resolved = self.resolve_path(path, true)?;
+        let info = self.script_locks.acquire(resolved, timeout_ms)?;
+        self.script_lock_scope_ids.push(info.id);
+        Ok(info)
+    }
+    fn lock_release(&mut self, id_or_path: &str) -> bool {
+        let released = self.script_locks.release(id_or_path);
+        if released {
+            if let Ok(id) = id_or_path.parse::<u64>() {
+                self.script_lock_scope_ids.retain(|&x| x != id);
+            }
+        }
+        released
+    }
+    fn lock_list(&self) -> Vec<crate::script_lock::LockInfo> {
+        self.script_locks.list()
+    }
 }
 
 impl Shell {
@@ -729,6 +763,8 @@ impl Shell {
             reg.register(Box::new(commands::hash::HashCommand));
             reg.register(Box::new(commands::random::RandomCommand));
             reg.register(Box::new(commands::mktemp::MktempCommand));
+            reg.register(Box::new(commands::lock::LockCommand));
+            reg.register(Box::new(commands::env_get::EnvGetCommand));
             reg
         };
 
@@ -815,6 +851,8 @@ impl Shell {
             script_procs: crate::script_proc::ScriptProcManager::new(),
             script_proc_scope_ids: Vec::new(),
             script_exit_hooks: Vec::new(),
+            script_locks: crate::script_lock::ScriptLockManager::new(),
+            script_lock_scope_ids: Vec::new(),
             render_hook: None, // Plan 037 M2.1: no structured renderer by default
             pager_hook: None,  // Plan 037 M2.2: no interactive pager by default
             output_hook: None, // Plan 040 M3: no script-output sink by default
@@ -2663,6 +2701,7 @@ impl Shell {
 
         let prev_hooks = std::mem::take(&mut self.script_exit_hooks);
         let prev_proc_ids = std::mem::take(&mut self.script_proc_scope_ids);
+        let prev_lock_ids = std::mem::take(&mut self.script_lock_scope_ids);
 
         let res = f(self);
 
@@ -2675,6 +2714,7 @@ impl Shell {
 
         let hooks = std::mem::take(&mut self.script_exit_hooks);
         let mut scope_proc_ids = std::mem::take(&mut self.script_proc_scope_ids);
+        let mut scope_lock_ids = std::mem::take(&mut self.script_lock_scope_ids);
 
         for hook in hooks.into_iter().rev() {
             if let Err(e) = self.execute(&hook) {
@@ -2682,12 +2722,16 @@ impl Shell {
             }
             // Reap any child spawned by the hook itself inside this teardown frame.
             scope_proc_ids.extend(self.script_proc_scope_ids.drain(..));
+            scope_lock_ids.extend(self.script_lock_scope_ids.drain(..));
             self.script_exit_hooks.clear();
         }
         self.script_procs.kill_ids(&scope_proc_ids);
+        // Release locks AFTER trap-exit hooks so cleanup runs while locks remain held.
+        self.script_locks.release_ids(&scope_lock_ids);
 
         self.script_exit_hooks = prev_hooks;
         self.script_proc_scope_ids = prev_proc_ids;
+        self.script_lock_scope_ids = prev_lock_ids;
 
         if saved_exit_req {
             self.host.request_exit(saved_exit_code);

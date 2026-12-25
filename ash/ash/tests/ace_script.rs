@@ -2534,3 +2534,169 @@ fn plan113_check_app_submodules_self_test() {
         assert!(out.contains("[self-test] detector OK"), "stdout: {out}");
     });
 }
+
+/// PLAN-114: `complete` (`ok`, `--cwd`, `--no-exec` policy), `stat` epoch
+/// timestamps, `env-get`, and `lock` (acquire/release/auto-release/contention).
+#[test]
+fn plan114_complete_stat_env_get_and_lock_in_av_scripts() {
+    timed("plan114_complete_stat_env_get_and_lock_in_av_scripts", || {
+        let sb = Sandbox::new();
+        let sub = sb.cwd.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let sub_s = sub.to_string_lossy().replace('\\', "/");
+        let file = sub.join("note.txt");
+        fs::write(&file, "hi").unwrap();
+        let file_s = file.to_string_lossy().replace('\\', "/");
+        let lock_file = sb.cwd.join("held.lock");
+        let lock_s = lock_file.to_string_lossy().replace('\\', "/");
+
+        #[cfg(windows)]
+        let ok_cmd = format!("> complete --cwd \"{sub_s}\" cmd /c \"dir /b note.txt\"");
+        #[cfg(unix)]
+        let ok_cmd = format!("> complete --cwd \"{sub_s}\" ls note.txt");
+
+        let script = format!(
+            "var r = {ok_cmd}\n\
+             if r.ok {{\n    print(\"ok=true\")\n}} else {{\n    print(\"ok=false\")\n}}\n\
+             var rout = \"\" + r.stdout\n\
+             print(\"out=\" + rout.trim())\n\
+             var st = > stat \"{file_s}\"\n\
+             if st.modified_epoch > 1000000000 {{\n    print(\"epoch=valid\")\n}} else {{\n    print(\"epoch=bad\")\n}}\n\
+             print(\"env_missing=\" + system(\"env-get ASH_NO_SUCH_VAR_114 defval\").trim())\n\
+             print(\"env_has=\" + system(\"env-get ASH_NO_SUCH_VAR_114 --has\").trim())\n\
+             var lk = > lock acquire \"{lock_s}\" --timeout 500\n\
+             print(\"locked=\" + lk.path)\n"
+        );
+        let run = ash(&sb, &["--script-engine", "av", "-s"], Some(&script));
+        let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(out.contains("ok=true\n"), "stdout: {out}");
+        assert!(out.contains("out=note.txt\n"), "stdout: {out}");
+        assert!(out.contains("epoch=valid\n"), "stdout: {out}");
+        assert!(out.contains("env_missing=defval\n"), "stdout: {out}");
+        assert!(out.contains("env_has=false\n"), "stdout: {out}");
+
+        // After script exit, `with_script_scope` must have auto-released the lock.
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_file)
+            .unwrap();
+        assert!(f.try_lock().is_ok(), "lock must be auto-released on script exit");
+
+        // While we hold the OS lock, an AV script must time out cleanly.
+        let contend = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some(&format!("var _c = > lock acquire \"{lock_s}\" --timeout 150\n")),
+        );
+        assert_eq!(
+            contend.code, 1,
+            "expected lock timeout exit 1, stderr: {}\nstdout: {}",
+            contend.stderr,
+            String::from_utf8_lossy(&contend.stdout)
+        );
+        assert!(
+            contend.stderr.contains("timed out"),
+            "stderr: {}",
+            contend.stderr
+        );
+        drop(f);
+
+        // `--no-exec` must block `complete`.
+        let denied = ash(
+            &sb,
+            &["--no-exec", "--script-engine", "av", "-s"],
+            Some("var d = > complete git --version\nprint(\"unreachable\")\n"),
+        );
+        assert_eq!(denied.code, 1);
+        assert!(denied.stdout.is_empty());
+        assert!(
+            denied.stderr.contains("no-exec") || denied.stderr.contains("--no-exec") || denied.stderr.contains("denied"),
+            "stderr: {}",
+            denied.stderr
+        );
+    });
+}
+
+/// PLAN-114: `scripts/fp-provision-policy.ash --self-test` passes end-to-end.
+#[test]
+fn plan114_fp_provision_policy_self_test() {
+    timed("plan114_fp_provision_policy_self_test", || {
+        let sb = Sandbox::new();
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let script = repo_root.join("scripts/fp-provision-policy.ash");
+        let ash_bin = env!("CARGO_BIN_EXE_ash");
+        let run = ash(
+            &sb,
+            &[
+                "--script-engine",
+                "av",
+                script.to_str().unwrap(),
+                "--self-test",
+                "--ash",
+                ash_bin,
+            ],
+            None,
+        );
+        let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(out.contains("[self-test] policy provisioner OK"), "stdout: {out}");
+
+        // Also verify BOM-prefixed input with an unrelated principal is read cleanly,
+        // preserves the unrelated principal, and writes UTF-8 without BOM.
+        let policy_path = sb.cwd.join("bom-policy.json");
+        let seeded = format!(
+            "{{\"entries\":[{{\"cred\":\"{}\",\"principal\":\"other-svc\",\"operations\":[\"read\"],\"book_scopes\":[\"book:keep\"]}}]}}\n",
+            "a".repeat(64)
+        );
+        let mut with_bom = vec![0xEFu8, 0xBB, 0xBF];
+        with_bom.extend_from_slice(seeded.as_bytes());
+        fs::write(&policy_path, &with_bom).unwrap();
+        let policy_s = policy_path.to_string_lossy().replace('\\', "/");
+
+        let run_bom = ash(
+            &sb,
+            &[
+                "--script-engine",
+                "av",
+                script.to_str().unwrap(),
+                "add-book",
+                "b9",
+                "--policy",
+                &policy_s,
+            ],
+            None,
+        );
+        let bom_out = String::from_utf8_lossy(&run_bom.stdout).replace("\r\n", "\n");
+        assert_eq!(
+            run_bom.code, 0,
+            "BOM test stderr: {}\nstdout: {}",
+            run_bom.stderr, bom_out
+        );
+        assert!(bom_out.contains("book_scopes=book:b9"), "stdout: {bom_out}");
+        let raw_after = fs::read(&policy_path).unwrap();
+        assert!(
+            !raw_after.starts_with(&[0xEF, 0xBB, 0xBF]),
+            "output must not contain UTF-8 BOM"
+        );
+        let text_after = String::from_utf8(raw_after).unwrap();
+        assert!(
+            text_after.contains("\"other-svc\""),
+            "unrelated principal must be preserved: {text_after}"
+        );
+        assert!(
+            text_after.contains("\"book:keep\""),
+            "unrelated principal scopes must be preserved: {text_after}"
+        );
+        assert!(
+            text_after.contains("\"fp-reader\"") && text_after.contains("\"book:b9\""),
+            "fp-reader entry must be added: {text_after}"
+        );
+    });
+}

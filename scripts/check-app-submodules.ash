@@ -49,11 +49,11 @@ if threshold < 0 {
 }
 
 fn count_staged_deletions(repo_dir str) int {
-    var rc = system("complete git -C \"" + repo_dir + "\" status --porcelain | get exit_code").trim()
-    if rc != "0" {
+    var res = > complete --cwd "$repo_dir" git status --porcelain
+    if !res.ok {
         return -1
     }
-    var out = system("complete git -C \"" + repo_dir + "\" status --porcelain | get stdout")
+    var out = "" + res.stdout
     var count = 0
     for line in out.split("\n") {
         if line.starts_with("D ") {
@@ -113,12 +113,13 @@ if os_kind != "directory" {
 }
 
 var failed = false
-var sub_rc = system("complete git -C \"" + os_root + "\" submodule status --recursive | get exit_code").trim()
-if sub_rc != "0" {
-    eprint("[app-submodules] FAIL: git submodule status failed (exit " + sub_rc + ") under " + os_root)
+var sub_res = > complete --cwd "$os_root" git submodule status --recursive
+if !sub_res.ok {
+    eprint("[app-submodules] FAIL: git submodule status failed under " + os_root)
     exit(2)
 }
-var sub_out = system("complete git -C \"" + os_root + "\" submodule status --recursive | get stdout").trim()
+var sub_out_raw = "" + sub_res.stdout
+var sub_out = sub_out_raw.trim()
 if sub_out.len() == 0 {
     print("[app-submodules] FAIL: no submodules registered under " + os_root)
     exit(1)

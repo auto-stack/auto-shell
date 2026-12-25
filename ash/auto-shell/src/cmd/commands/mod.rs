@@ -14,6 +14,7 @@ pub mod diff;
 pub mod du;
 pub mod each;
 pub mod echo;
+pub mod env_get;
 pub mod file;
 pub mod find;
 pub mod fmt;
@@ -38,6 +39,7 @@ pub mod http_put;
 pub mod insert;
 // Plan 037 M2.2: `less`/`more` pagers moved to ash-tui (crossterm-dependent).
 pub mod ln;
+pub mod lock;
 pub mod ls;
 pub mod math_avg;
 pub mod math_max;

@@ -1,29 +1,13 @@
 //! `mktemp` command — create temporary files or directories safely (Design 044 / PLAN-113).
 
-use std::path::PathBuf;
-
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::{Command, ShellContext, Signature};
+use crate::script_lock::normalize_display_path;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::Value;
 use miette::{IntoDiagnostic, Result};
 
 pub struct MktempCommand;
-
-fn normalize_path(path: PathBuf) -> String {
-    let raw = path.to_string_lossy();
-    #[cfg(windows)]
-    let raw = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw.into_owned()
-    };
-    #[cfg(not(windows))]
-    let raw = raw.into_owned();
-    raw.replace('\\', "/")
-}
 
 fn validate_prefix(prefix: &str) -> Result<()> {
     if prefix.contains('/') || prefix.contains('\\') || prefix.contains("..") || prefix.contains('\0')
@@ -90,7 +74,7 @@ impl Command for MktempCommand {
             path
         };
 
-        let normalized = normalize_path(created);
+        let normalized = normalize_display_path(&created);
         Ok(AtomPipeline::from_atom(Atom::new(
             Value::str(&normalized),
             AtomType::Text,

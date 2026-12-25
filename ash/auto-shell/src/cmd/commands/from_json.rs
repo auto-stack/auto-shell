@@ -254,8 +254,9 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-/// Parse a JSON string into a Value.
+/// Parse a JSON string into a Value (strips a leading UTF-8 BOM if present).
 pub fn parse_json(input: &str) -> Result<Value> {
+    let input = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut parser = JsonParser::new(input);
     let value = parser.parse_value()?;
     parser.skip_whitespace();
@@ -271,6 +272,12 @@ pub fn parse_json(input: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_json_strips_utf8_bom() {
+        let v = parse_json("\u{FEFF}{\"ok\":true}").unwrap();
+        assert!(v.to_string().contains("ok"));
+    }
 
     #[test]
     fn test_parse_string() {

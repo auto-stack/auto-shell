@@ -8,7 +8,6 @@ use crate::cmd::ShellContext;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Value, Obj};
 use miette::{IntoDiagnostic, Result};
-use std::path::PathBuf;
 
 pub struct StatCommand;
 
@@ -37,13 +36,12 @@ impl Command for StatCommand {
         let path_arg = args.first()
             .ok_or_else(|| miette::miette!("stat: missing file argument"))?;
 
-        let path = if std::path::Path::new(path_arg).is_absolute() {
-            PathBuf::from(path_arg)
-        } else {
-            shell.pwd().join(path_arg)
-        };
-
         let no_follow = args.has_flag("no-follow");
+        let path = if no_follow {
+            shell.resolve_path_no_follow(path_arg)?
+        } else {
+            shell.resolve_path(path_arg, false)?
+        };
         let metadata = if no_follow {
             std::fs::symlink_metadata(&path)
         } else {
@@ -65,22 +63,26 @@ impl Command for StatCommand {
 
         let size = metadata.len();
 
-        let modified = metadata.modified()
+        let modified_epoch = metadata
+            .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| {
-                let secs = d.as_secs() as i64;
+            .map(|d| d.as_secs() as i64);
+        let modified = modified_epoch
+            .map(|secs| {
                 chrono::DateTime::from_timestamp(secs, 0)
                     .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
                     .unwrap_or_else(|| secs.to_string())
             })
             .unwrap_or_else(|| "unknown".to_string());
 
-        let created = metadata.created()
+        let created_epoch = metadata
+            .created()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| {
-                let secs = d.as_secs() as i64;
+            .map(|d| d.as_secs() as i64);
+        let created = created_epoch
+            .map(|secs| {
                 chrono::DateTime::from_timestamp(secs, 0)
                     .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
                     .unwrap_or_else(|| secs.to_string())
@@ -105,7 +107,15 @@ impl Command for StatCommand {
         obj.set("size", Value::I64(size as i64));
         obj.set("type", Value::str(file_type));
         obj.set("modified", Value::str(&modified));
+        obj.set(
+            "modified_epoch",
+            modified_epoch.map(Value::I64).unwrap_or(Value::Nil),
+        );
         obj.set("created", Value::str(&created));
+        obj.set(
+            "created_epoch",
+            created_epoch.map(Value::I64).unwrap_or(Value::Nil),
+        );
         obj.set("permissions", Value::str(&permissions));
         obj.set("readonly", Value::Bool(readonly));
         obj.set("is_reparse", Value::Bool(is_reparse));
@@ -130,5 +140,34 @@ mod tests {
         let sig = cmd.signature();
         assert_eq!(sig.name, "stat");
         assert!(sig.arguments.iter().any(|a| a.name == "file" && a.required));
+    }
+
+    #[test]
+    fn stat_includes_epoch_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        std::fs::write(&file, "abc").unwrap();
+        let file_s = file.to_string_lossy().replace('\\', "/");
+
+        let mut shell = crate::shell::Shell::new();
+        let sig = StatCommand.signature();
+        let parsed = crate::cmd::parser::parse_args(&sig, &[file_s]).unwrap();
+        let obj = match StatCommand.run_atom(&parsed, AtomPipeline::Empty, &mut shell).unwrap() {
+            AtomPipeline::Atom(a) => match a.value {
+                Value::Obj(o) => *o,
+                _ => panic!("expected record"),
+            },
+            _ => panic!("expected atom"),
+        };
+        let modified_epoch = match obj.get("modified_epoch") {
+            Some(Value::I64(n)) => n,
+            other => panic!("expected I64 modified_epoch, got {other:?}"),
+        };
+        assert!(modified_epoch > 1_000_000_000);
+        let expected_fmt = chrono::DateTime::from_timestamp(modified_epoch, 0)
+            .unwrap()
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(obj.get("modified").unwrap().to_astr().as_str(), expected_fmt);
     }
 }

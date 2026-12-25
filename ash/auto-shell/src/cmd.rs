@@ -356,6 +356,25 @@ pub trait ShellContext {
         Vec::new()
     }
     fn clear_exit_hooks(&mut self) {}
+    /// PLAN-114: evaluate the active `SecurityPolicy` before spawning an external command.
+    fn check_policy(
+        &self,
+        _command: &str,
+        _args: &[String],
+        _is_external: bool,
+    ) -> Result<ash_core::security::Decision> {
+        Ok(ash_core::security::Decision::Allow)
+    }
+    /// PLAN-114: acquire an exclusive advisory file lock scoped to the current script.
+    fn lock_acquire(&mut self, _path: &str, _timeout_ms: u64) -> Result<crate::script_lock::LockInfo> {
+        miette::bail!("lock acquire is not supported in this shell context")
+    }
+    fn lock_release(&mut self, _id_or_path: &str) -> bool {
+        false
+    }
+    fn lock_list(&self) -> Vec<crate::script_lock::LockInfo> {
+        Vec::new()
+    }
 }
 
 /// Trait that all shell commands must implement
