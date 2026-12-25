@@ -25,6 +25,7 @@ impl Command for WriteFileCommand {
         .option("text", "Literal text to write")
         .flag("append", "Append instead of truncating")
         .flag("mkdir", "Create missing parent directories")
+        .flag("atomic", "Write atomically via same-directory temp file + sync + replace (UTF-8, no BOM)")
     }
 
     fn run_atom(
@@ -48,6 +49,12 @@ impl Command for WriteFileCommand {
             pipeline_to_text(input)?
         };
 
+        let atomic = args.has_flag("atomic");
+        let append = args.has_flag("append");
+        if atomic && append {
+            miette::bail!("write-file: --atomic cannot be combined with --append");
+        }
+
         if args.has_flag("mkdir") {
             if let Some(parent) = target.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -59,7 +66,21 @@ impl Command for WriteFileCommand {
         }
 
         let bytes = content.as_bytes();
-        if args.has_flag("append") {
+        if atomic {
+            let parent = target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut temp = tempfile::NamedTempFile::new_in(parent)
+                .into_diagnostic()
+                .map_err(|e| miette::miette!("write-file: cannot create temp file in '{}': {e}", parent.display()))?;
+            temp.write_all(bytes)
+                .and_then(|_| temp.as_file().sync_all())
+                .into_diagnostic()
+                .map_err(|e| miette::miette!("write-file: atomic write failed '{}': {e}", target.display()))?;
+            temp.persist(&target)
+                .map_err(|e| miette::miette!("write-file: atomic replace failed '{}': {}", target.display(), e.error))?;
+        } else if append {
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -136,10 +157,34 @@ mod tests {
         WriteFileCommand.run_atom(&p2, AtomPipeline::Empty, &mut shell).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "line1\nline2\nline3\n");
 
+        // Atomic write replaces cleanly without BOM or leftover temp files.
+        let p_atomic = crate::cmd::parser::parse_args(
+            &sig,
+            &[file_s.clone(), "--text".into(), "atomic-v2\n".into(), "--atomic".into()],
+        )
+        .unwrap();
+        WriteFileCommand.run_atom(&p_atomic, AtomPipeline::Empty, &mut shell).unwrap();
+        let raw = std::fs::read(&file).unwrap();
+        assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(raw, b"atomic-v2\n");
+        let entries: Vec<_> = std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries.len(), 1);
+
+        let p_conflict = crate::cmd::parser::parse_args(
+            &sig,
+            &[file_s.clone(), "--text".into(), "bad".into(), "--atomic".into(), "--append".into()],
+        )
+        .unwrap();
+        assert!(WriteFileCommand.run_atom(&p_conflict, AtomPipeline::Empty, &mut shell).is_err());
+
         let mut ro = ash_core::security::SecurityPolicy::default();
         ro.read_only = true;
         shell.set_policy(ro);
         assert!(WriteFileCommand.run_atom(&p2, AtomPipeline::Empty, &mut shell).is_err());
+        assert!(WriteFileCommand.run_atom(&p_atomic, AtomPipeline::Empty, &mut shell).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

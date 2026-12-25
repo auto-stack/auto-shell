@@ -726,6 +726,9 @@ impl Shell {
             reg.register(Box::new(commands::trap_exit::TrapExitCommand));
             reg.register(Box::new(commands::write_file::WriteFileCommand));
             reg.register(Box::new(commands::reparse::ReparseCommand));
+            reg.register(Box::new(commands::hash::HashCommand));
+            reg.register(Box::new(commands::random::RandomCommand));
+            reg.register(Box::new(commands::mktemp::MktempCommand));
             reg
         };
 

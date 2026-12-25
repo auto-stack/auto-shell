@@ -4,8 +4,9 @@
 > **约定**:立项时先读本文件取下一个可用编号,写计划文件的同时把本文件 +1
 > 并在同一次提交里入库;归档(移入 archive/)不改号。
 
-- 下一个可用编号:**113**
+- 下一个可用编号:**114**
 - 近期在册:
+  - 113 设计 044 Phase 3：`hash`、`random`、`mktemp`、`write-file --atomic` 与 `check-app-submodules.ash` / `build-lsp.ash` — [已归档](archive/113-phase3-hash-random-mktemp-atomic-and-paired-ports.md)
   - 112 设计 044 Phase 2B：AV 脚本流式控制台输出（`auto-lang-ace-host::shell_bridge::ConsoleSink`） — [已归档](archive/112-phase2b-streaming-av-console.md)
   - 111 设计 044 Phase 2A：脚本后台进程句柄（`proc`）、`trap-exit` 清理、多行 `"""` 块与 `write-file`、`reparse`/`stat --no-follow` 与 `wt-guard.ash` — [已归档](archive/111-phase2a-proc-trap-multiline-and-reparse.md)
   - 110 ash 脚本运行时易用性增强（$0 / argv / sys os / date 单调计时）与双端试点脚本迁移（设计 044 Phase 1） — [已归档](archive/110-ash-script-ergonomics-and-pilot-ports.md)

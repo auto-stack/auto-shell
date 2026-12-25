@@ -1,6 +1,6 @@
 # Design 044: `ash` Script Migration Survey (`D:/autostack`) & Runtime Ergonomics
 
-- **Status:** Active (Phase 1 executing in [PLAN-110](../docs/plans/110-ash-script-ergonomics-and-pilot-ports.md))
+- **Status:** Active (Phases 1–3 completed — [PLAN-110](../docs/plans/archive/110-ash-script-ergonomics-and-pilot-ports.md), [PLAN-111](../docs/plans/archive/111-phase2a-proc-trap-multiline-and-reparse.md), [PLAN-112](../docs/plans/archive/112-phase2b-streaming-av-console.md), [PLAN-113](../docs/plans/archive/113-phase3-hash-random-mktemp-atomic-and-paired-ports.md))
 - **Baseline:** `ash (AutoShell) v0.5.1` (`ec7bb44`)
 - **Date:** 2026-12-25
 - **Related:** [Design 039](039-shell-structured-interop.md), [Design 041](041-ace-script-runtime.md), [script-runtime spec](../docs/specs/script-runtime.md)
@@ -119,6 +119,18 @@ Additive `ConsoleSink` API in `auto-lang-ace-host::shell_bridge` (`run_shell_scr
 1. CLI/terminal AV script runs (when no `OutputHook` is attached) stream `print`/`eprint`/`shell_run` live to stdout/stderr in true program order — so `print("before")` appears before a subsequent external command (`> cmd ...`).
 2. `OutputHook` embedders keep existing buffered delivery; per-call/per-run byte budgets, cancel polls, and zero double-emission are preserved.
 3. Native multi-line raw strings / heredocs in the AutoLang parser remain a future `auto-lang` language-spec item (`ash`'s preprocessor already provides 1:1 line-numbered `"""` raw blocks).
+
+### Phase 3 — Operational Script Primitives & Cross-Repo Paired Ports (PLAN-113 — **Completed**)
+
+Pure `auto-shell` additions using existing locked dependencies (`sha2 0.10`, `getrandom 0.2`, `tempfile 3`):
+
+1. **`hash`** (`sha256` / `sha-256`): stream file, `--text <str>`, or pipeline input to lowercase 64-char hex.
+2. **`random`** (OS CSPRNG via `getrandom`): `hex [bytes]`, `uuid` (RFC 4122 v4), and rejection-sampled `int <min> <max>`.
+3. **`mktemp`** (registered in `WRITE_COMMANDS`): `-d`/`--dir`, `--prefix`, `--parent`, enforcing `SecurityPolicy` and prefix traversal checks; returns normalized `/` path without Windows `\\?\` prefix.
+4. **`write-file --atomic`**: same-directory `NamedTempFile` + `sync_all()` + `persist()` (UTF-8, no BOM); rejects `--atomic --append`.
+5. **Real paired `.ps1`/`.sh` script ports**:
+   - `scripts/check-app-submodules.ash` (cross-platform port of `auto-os/scripts/check-app-submodules.{ps1,sh}`, with `--self-test` using `mktemp -d` + `trap-exit`).
+   - `auto-vscode/build-lsp.ash` (cross-platform port unifying `auto-vscode/build-lsp.{ps1,sh}`).
 
 ## 6. Non-Goals
 

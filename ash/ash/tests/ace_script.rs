@@ -2462,3 +2462,75 @@ fn plan112_av_streaming_preserves_exit_code_and_stderr() {
         assert_eq!(run.stderr, "warn1\n");
     });
 }
+
+/// PLAN-113: `hash`, `random`, `mktemp`, and `write-file --atomic` work cleanly
+/// inside AV `.ash` scripts, including `trap-exit` cleanup of temp dirs.
+#[test]
+fn plan113_hash_random_mktemp_and_atomic_write_in_av_scripts() {
+    timed("plan113_hash_random_mktemp_and_atomic_write_in_av_scripts", || {
+        let sb = Sandbox::new();
+        let script = concat!(
+            "var tmp = system(\"mktemp -d --prefix p113-\").trim()\n",
+            "print(\"tmp=\" + tmp)\n",
+            "> trap-exit rm -rf \"$tmp\"\n",
+            "var target = tmp + \"/data.txt\"\n",
+            "> write-file \"$target\" --text \"hello\" --atomic\n",
+            "> write-file \"$target\" --text \"hello\" --atomic\n",
+            "var fh = system(\"hash sha256 \\\"\" + target + \"\\\"\").trim()\n",
+            "var th = system(\"hash sha256 --text hello\").trim()\n",
+            "var ph = system(\"cat \\\"\" + target + \"\\\" | hash sha256\").trim()\n",
+            "var rhex = system(\"random hex 16\").trim()\n",
+            "var ruuid = system(\"random uuid\").trim()\n",
+            "print(\"fh=\" + fh)\n",
+            "print(\"th=\" + th)\n",
+            "print(\"ph=\" + ph)\n",
+            "print(\"rhex_len=\" + rhex.len())\n",
+            "print(\"ruuid_len=\" + ruuid.len())\n",
+        );
+        let run = ash(&sb, &["--script-engine", "av", "-s"], Some(script));
+        let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(run.stderr.is_empty(), "stderr: {}", run.stderr);
+        let lines: Vec<&str> = out.lines().collect();
+        let tmp_path = lines[0].strip_prefix("tmp=").expect("tmp= line");
+        assert!(
+            !std::path::Path::new(tmp_path).exists(),
+            "trap-exit must remove temp dir {tmp_path}"
+        );
+        let expected = "fh=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert!(out.contains(expected), "stdout: {out}");
+        assert!(
+            out.contains("th=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),
+            "stdout: {out}"
+        );
+        assert!(
+            out.contains("ph=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"),
+            "stdout: {out}"
+        );
+        assert!(out.contains("rhex_len=32\n"), "stdout: {out}");
+        assert!(out.contains("ruuid_len=36\n"), "stdout: {out}");
+    });
+}
+
+/// PLAN-113: `scripts/check-app-submodules.ash --self-test` passes end-to-end.
+#[test]
+fn plan113_check_app_submodules_self_test() {
+    timed("plan113_check_app_submodules_self_test", || {
+        let sb = Sandbox::new();
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let script = repo_root.join("scripts/check-app-submodules.ash");
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", script.to_str().unwrap(), "--self-test"],
+            None,
+        );
+        let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(out.contains("[self-test] clean=0"), "stdout: {out}");
+        assert!(out.contains("[self-test] detector OK"), "stdout: {out}");
+    });
+}
