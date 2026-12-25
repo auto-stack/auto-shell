@@ -49,7 +49,13 @@ impl Command for TrapExitCommand {
                 Ok(AtomPipeline::atom(Value::str(""), AtomType::Text))
             }
             Some(_) => {
-                let cmd_str = args.positionals.join(" ").trim().to_string();
+                let cmd_str = args
+                    .positionals
+                    .iter()
+                    .map(|tok| quote_if_needed(tok))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let cmd_str = cmd_str.trim().to_string();
                 if cmd_str.is_empty() {
                     miette::bail!("trap-exit: cleanup command cannot be empty");
                 }
@@ -57,5 +63,14 @@ impl Command for TrapExitCommand {
                 Ok(AtomPipeline::atom(Value::str(""), AtomType::Text))
             }
         }
+    }
+}
+
+fn quote_if_needed(tok: &str) -> String {
+    if tok.is_empty() || tok.chars().any(|c| c.is_whitespace() || c == '"') {
+        let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        tok.to_string()
     }
 }

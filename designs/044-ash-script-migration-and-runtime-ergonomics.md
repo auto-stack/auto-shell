@@ -93,7 +93,7 @@ Zero cross-repo changes to `auto-lang` or `auto-lang-ace-host`:
    - `scripts/bench-startup.ash`
    - Existing `.sh` and `.ps1` files stay intact during pilot validation.
 
-### Phase 2A — Pure `auto-shell` Process, Teardown, Multi-line Templates & Reparse (PLAN-111 — **Executing**)
+### Phase 2A — Pure `auto-shell` Process, Teardown, Multi-line Templates & Reparse (PLAN-111 — **Completed**)
 
 Pure `auto-shell` additions (keeps `auto-lang` untouched while its `master` has uncommitted work):
 

@@ -387,15 +387,35 @@ impl ScriptProcManager {
 
             let state = entry.refresh();
             if state != "running" {
-                // Drain remaining lines once more for pattern matches after process exit.
+                // Drain reader threads until EOF (bounded by remaining deadline
+                // or a short grace window) so fast-exiting commands never race
+                // pattern matching against pipe closure.
                 let mut matched_line = None;
                 if let Some(ref re) = regex {
-                    if let Ok(buf) = entry.output.0.lock() {
-                        let start_idx = scan_from.saturating_sub(buf.evicted).min(buf.lines.len());
-                        for line in &buf.lines[start_idx..] {
-                            if re.is_match(line) {
-                                matched_line = Some(line.clone());
+                    let drain_deadline = deadline
+                        .unwrap_or_else(|| Instant::now() + Duration::from_millis(500));
+                    if let Ok(mut guard) = entry.output.0.lock() {
+                        loop {
+                            let start_idx =
+                                scan_from.saturating_sub(guard.evicted).min(guard.lines.len());
+                            for line in &guard.lines[start_idx..] {
+                                if re.is_match(line) {
+                                    matched_line = Some(line.clone());
+                                    break;
+                                }
+                            }
+                            scan_from = guard.total_lines();
+                            if matched_line.is_some() || guard.open_streams == 0 {
                                 break;
+                            }
+                            let now = Instant::now();
+                            if now >= drain_deadline {
+                                break;
+                            }
+                            let wait_dur = (drain_deadline - now).min(Duration::from_millis(25));
+                            match entry.output.1.wait_timeout(guard, wait_dur) {
+                                Ok((g, _)) => guard = g,
+                                Err(_) => break,
                             }
                         }
                     }

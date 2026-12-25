@@ -37,7 +37,7 @@ impl Command for ReparseCommand {
         let path_arg = args
             .second()
             .ok_or_else(|| miette::miette!("reparse {sub}: missing path operand"))?;
-        let target = shell.resolve_path(path_arg, false)?;
+        let target = shell.resolve_path_no_follow(path_arg)?;
 
         match sub {
             "check" => Ok(AtomPipeline::from_atom(Atom::new(

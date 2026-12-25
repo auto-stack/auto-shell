@@ -2352,9 +2352,24 @@ fn plan111_reparse_and_wt_guard_pilot() {
 
         assert!(linked_ok, "failed to create test junction/symlink");
 
-        // Run wt-guard and stat --no-follow; always unlink before Sandbox::drop!
+        // Run wt-guard on parent dir, directly on the link itself, and stat --no-follow;
+        // always unlink before Sandbox::drop!
         let r_dirty = ash(&sb, &["--script-engine", "av", &wt_guard_s, &clean_s], None);
         let link_s = link_path.to_string_lossy().replace('\\', "/");
+        let r_link_guard = ash(&sb, &["--script-engine", "av", &wt_guard_s, &link_s], None);
+        let r_check_link = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some(&format!(
+                "var c = > reparse check \"{link_s}\"\n\
+                 if c.is_reparse {{\n\
+                     print(\"check_reparse=true\")\n\
+                 }} else {{\n\
+                     print(\"check_reparse=false\")\n\
+                 }}\n\
+                 print(\"check_kind=\" + c.kind)\n"
+            )),
+        );
         let r_stat = ash(
             &sb,
             &["--script-engine", "av", "-s"],
@@ -2378,6 +2393,22 @@ fn plan111_reparse_and_wt_guard_pilot() {
         assert!(r_dirty.stderr.contains("BLOCKED"), "stderr: {}", r_dirty.stderr);
         assert!(r_dirty.stderr.contains("linked_dir"), "stderr: {}", r_dirty.stderr);
         assert!(!r_dirty.stderr.contains("should-not-descend"), "stderr: {}", r_dirty.stderr);
+
+        assert_eq!(
+            r_link_guard.code, 1,
+            "wt-guard directly on link must exit 1, stderr: {}",
+            r_link_guard.stderr
+        );
+        assert!(r_link_guard.stderr.contains("linked_dir"), "stderr: {}", r_link_guard.stderr);
+        assert!(
+            !r_link_guard.stderr.contains("should-not-descend"),
+            "stderr: {}",
+            r_link_guard.stderr
+        );
+
+        let check_out = String::from_utf8_lossy(&r_check_link.stdout);
+        assert_eq!(r_check_link.code, 0, "check stderr: {}\nstdout: {}", r_check_link.stderr, check_out);
+        assert!(check_out.contains("check_reparse=true\n"), "check stdout: {check_out}");
 
         let stat_out = String::from_utf8_lossy(&r_stat.stdout);
         assert_eq!(r_stat.code, 0, "stat stderr: {}\nstdout: {}", r_stat.stderr, stat_out);

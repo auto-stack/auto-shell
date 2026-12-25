@@ -6,7 +6,7 @@
 
 - 下一个可用编号:**112**
 - 近期在册:
-  - 111 设计 044 Phase 2A：脚本后台进程句柄（`proc`）、`trap-exit` 清理、多行 `"""` 块与 `write-file`、`reparse`/`stat --no-follow` 与 `wt-guard.ash` — [进行中](111-phase2a-proc-trap-multiline-and-reparse.md)
+  - 111 设计 044 Phase 2A：脚本后台进程句柄（`proc`）、`trap-exit` 清理、多行 `"""` 块与 `write-file`、`reparse`/`stat --no-follow` 与 `wt-guard.ash` — [已归档](archive/111-phase2a-proc-trap-multiline-and-reparse.md)
   - 110 ash 脚本运行时易用性增强（$0 / argv / sys os / date 单调计时）与双端试点脚本迁移（设计 044 Phase 1） — [已归档](archive/110-ash-script-ergonomics-and-pilot-ports.md)
   - 109 v0.5.1 里程碑发版准备（版本统一与 Release Notes） — [已归档](archive/109-release-v0-5-1-prep.md)
   - 108 彻底清理遗留 Command::run / PipelineData / pipeline_convert 分支 — [已归档](archive/108-remove-legacy-command-run-and-pipeline-data.md)

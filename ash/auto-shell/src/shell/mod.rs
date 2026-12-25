@@ -451,6 +451,45 @@ impl ShellContext for Shell {
     fn resolve_path(&self, arg: &str, for_write: bool) -> miette::Result<std::path::PathBuf> {
         Shell::resolve_path(self, arg, for_write)
     }
+    fn resolve_path_no_follow(&self, arg: &str) -> miette::Result<std::path::PathBuf> {
+        let p = std::path::Path::new(arg);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.current_dir.join(p)
+        };
+        let leaf_path = if let (Some(parent), Some(name)) = (joined.parent(), joined.file_name()) {
+            if parent.as_os_str().is_empty() {
+                joined.clone()
+            } else {
+                let parent_canon = parent.canonicalize().unwrap_or_else(|_| parent.to_path_buf());
+                parent_canon.join(name)
+            }
+        } else {
+            joined.canonicalize().unwrap_or(joined)
+        };
+        if let Some(ref sandbox) = self.policy.sandbox_dir {
+            let sandbox_canon = sandbox.canonicalize().map_err(|e| {
+                denied_path(
+                    "sandbox-invalid",
+                    Some(sandbox.clone()),
+                    format!("sandbox: invalid --sandbox {}: {}", sandbox.display(), e),
+                )
+            })?;
+            if !leaf_path.starts_with(&sandbox_canon) {
+                return Err(denied_path(
+                    "sandbox-outside",
+                    Some(leaf_path.clone()),
+                    format!(
+                        "sandbox: {} is outside sandbox {}",
+                        leaf_path.display(),
+                        sandbox_canon.display()
+                    ),
+                ));
+            }
+        }
+        Ok(leaf_path)
+    }
     fn is_pipeline_last(&self) -> bool {
         Shell::is_pipeline_last(self)
     }
@@ -2626,15 +2665,21 @@ impl Shell {
         let saved_script_had_error = self.script_had_error;
         let saved_last_exit_code = self.last_exit_code;
 
-        let hooks = std::mem::replace(&mut self.script_exit_hooks, prev_hooks);
-        let scope_proc_ids = std::mem::replace(&mut self.script_proc_scope_ids, prev_proc_ids);
+        let hooks = std::mem::take(&mut self.script_exit_hooks);
+        let mut scope_proc_ids = std::mem::take(&mut self.script_proc_scope_ids);
 
         for hook in hooks.into_iter().rev() {
             if let Err(e) = self.execute(&hook) {
                 eprintln!("ash: trap-exit warning: {e}");
             }
+            // Reap any child spawned by the hook itself inside this teardown frame.
+            scope_proc_ids.extend(self.script_proc_scope_ids.drain(..));
+            self.script_exit_hooks.clear();
         }
         self.script_procs.kill_ids(&scope_proc_ids);
+
+        self.script_exit_hooks = prev_hooks;
+        self.script_proc_scope_ids = prev_proc_ids;
 
         if saved_exit_req {
             self.host.request_exit(saved_exit_code);

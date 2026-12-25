@@ -264,6 +264,16 @@ pub trait ShellContext {
     fn pwd(&self) -> std::path::PathBuf;
     /// Resolve a path argument relative to cwd, with sandbox enforcement.
     fn resolve_path(&self, arg: &str, for_write: bool) -> Result<std::path::PathBuf>;
+    /// PLAN-111: Resolve a path relative to cwd without following a leaf symlink
+    /// or Windows junction (enforcing `--sandbox` against the parent directory).
+    fn resolve_path_no_follow(&self, arg: &str) -> Result<std::path::PathBuf> {
+        let p = std::path::Path::new(arg);
+        if p.is_absolute() {
+            Ok(p.to_path_buf())
+        } else {
+            Ok(self.pwd().join(p))
+        }
+    }
     /// Whether this command is the last stage of a pipeline (writes to terminal).
     fn is_pipeline_last(&self) -> bool;
     /// The command registry (for help/introspection).
