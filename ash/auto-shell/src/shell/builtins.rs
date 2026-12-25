@@ -416,7 +416,7 @@ impl Shell {
             .into_diagnostic()
             .map_err(|e| miette::miette!("source: {}: {}", path.display(), e))?;
 
-        self.with_script_identity(path, |shell| {
+        self.with_script_scope(Some(path), |shell| {
             if shell.script_engine == ScriptEngine::AutoVm {
                 return shell.execute_script_content(&content);
             }

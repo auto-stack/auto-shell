@@ -112,6 +112,16 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 - **跨平台信息**：`sys os`（别名 `sys platform`）返回 `{os, arch, family, exe_ext, dylib_prefix, dylib_ext, path_sep}`。
 - **单调计时**：`date epoch-ms`、`date monotonic-ms`、`date monotonic-us`、`date elapsed-ms <start>`、`date elapsed-us <start>` 均返回 `I64` / `AtomType::CountResult`；`elapsed-*` 拒绝负数 `start`，并在 `start` 大于当前读数时饱和为 `0`。
 
+### 脚本后台进程、退出清理、多行文本与重解析点（PLAN-111）
+
+- **`proc` 命令**（`passthrough_flags`，复用 `agent::exec::ProcessTreeGuard`）：
+  - `proc spawn [--log <file>] [--cwd <dir>] [--] <prog> [args...]`：经 `SecurityPolicy::check(program, args, true)` 校验后直接启动子进程（不经平台 Shell），可选 `--cwd`/`--log` 均走 `resolve_path`；返回 `{id, pid, command, state, exit_code, total_lines, elapsed_ms}`。
+  - `proc status <id>`、`proc alive <id>`、`proc wait <id> [--timeout <ms>] [--match <regex>]`、`proc tail <id> [--lines <N>]`、`proc kill <id>`、`proc list`。
+- **`trap-exit` 与作用域清理**：`Shell::with_script_scope` 包裹 `execute_script_file`、`source_file` 与 `ScriptEntry::Stdin`。脚本退出时（无论成功、错误、`exit(code)` 或取消），先按 LIFO 逆序执行已注册的 `trap-exit` 清理命令（单个失败仅向 stderr 输出告警，不中断其余钩子），再自动终止并回收该作用域内仍运行的 `proc` 子进程，最后恢复原 `exit(code)` / `script_had_error` / `last_exit_code` 锁存状态。
+- **多行 `"""` 原始文本块**：预处理阶段将独立的 `"""` … `"""` 多行块折叠为转义后的单行双引号字面量，并补齐相同数量的空行，使后续 AV 诊断行号与源码 1:1 对齐；未闭合的 `"""` 返回预处理错误；既有的 `cat <<EOF` heredoc 拒绝行为保持不变。
+- **`write-file` 命令**：`write-file <path> [--from-env <VAR>] [--text <STR>] [--append] [--mkdir]`，已列入 `WRITE_COMMANDS` 并经 `resolve_path(..., true)` 校验（`--read-only`/`--sandbox`/`--writable` 均生效）。
+- **`reparse` 与 `stat --no-follow`**：`reparse check <path>` 与 `reparse scan <path> [--limit <N>]` 仅使用 `std::fs::symlink_metadata` 不跟随符号链接或 Windows junction（返回 `{path, kind}`，Windows 下统一 `/` 分隔）；`stat --no-follow`（`-L`）检查链接自身并返回 `is_reparse` 字段。
+
 ### 会话携带（AV）
 
 六个状态携带内建来自 auto-lang 的 PLAN-1157（`shell.host/1`）：`state_save(key, value)`、`state_load(key)`、`state_load_int(key)`、`state_load_text(key)`、`state_load_bool(key)`、`state_load_float(key)`。ash 的交互会话把它们当作携带表，每次提交由 `AvSession::program` 拼成一个程序：

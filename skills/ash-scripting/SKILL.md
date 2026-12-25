@@ -95,6 +95,37 @@ print("took " + elapsed_us + "us")
 
 Legacy positional interpolation (`$1`, `$2`, ...) still works inside `system("...")` and `> cmd`. Note: `system("echo $@")` returns the literal `"$@"` when no args were passed (Plan 034 Bug 2) — prefer `> argv` / `argv count`.
 
+## Background processes, exit cleanup, multi-line templates, and reparse points (PLAN-111)
+
+```auto
+// LIFO cleanup hooks (run on exit, error, or exit(code); original exit code preserved)
+> trap-exit rm -f tmp.marker
+> trap-exit echo cleaning up
+
+// Managed background child process (auto-reaped on script exit if still running)
+var srv = > proc spawn --log server.log ash -c "echo ready; sleep 5"
+var w = > proc wait $srv.id --match ready --timeout 5000
+if w.matched { print("server ready") }
+var pid = system("proc status " + srv.id + " | get pid").trim()
+var lines = > proc tail $srv.id --lines 10
+> proc kill $srv.id
+
+// Multi-line """ raw block + safe write-file (no shell-quoting loss, 1:1 line numbers)
+var tpl = """
+# Generated Config
+key = "value"
+literal = $NOT_EXPANDED
+"""
+export("CFG_BODY", tpl)
+> write-file out/config.toml --from-env CFG_BODY --mkdir
+
+// Non-following symlink / Windows junction scan
+var hits = > reparse scan . --limit 50
+for h in hits {
+    print(h.kind + ": " + h.path)
+}
+```
+
 ## Running commands from a script
 
 Two bridges, pick by whether you want the **text** or the **records**:

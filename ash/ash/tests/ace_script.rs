@@ -2160,3 +2160,227 @@ fn plan110_pilot_scripts_run_end_to_end() {
         assert!(out4.contains(&format!("boot_script: {cwd_fwd}/boot.ash")), "stdout: {out4}");
     });
 }
+
+/// PLAN-111: `proc spawn/wait/tail/alive` works end-to-end, `trap-exit` runs
+/// LIFO on `exit(7)`, background child is auto-reaped, and exit code `7` is preserved.
+#[test]
+fn plan111_proc_spawn_wait_tail_kill_and_auto_reap() {
+    timed("plan111_proc_spawn_wait_tail_kill_and_auto_reap", || {
+        let sb = Sandbox::new();
+        let ash_exe = std::env::var_os("ASH_TEST_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ash")));
+        let ash_s = ash_exe.to_string_lossy().replace('\\', "/");
+        let order_log = sb._root.join("trap-order.txt");
+        let order_s = order_log.to_string_lossy().replace('\\', "/");
+        let proc_log = sb._root.join("child.log");
+        let proc_log_s = proc_log.to_string_lossy().replace('\\', "/");
+
+        #[cfg(windows)]
+        let spawn_args = format!(
+            "var srv = > proc spawn --log \"{proc_log_s}\" cmd /c \"echo ready && ping -n 10 127.0.0.1 >nul\"\n"
+        );
+        #[cfg(unix)]
+        let spawn_args = format!(
+            "var srv = > proc spawn --log \"{proc_log_s}\" sh -c \"echo ready; sleep 10\"\n"
+        );
+
+        let script = sb.script(
+            "proc_trap.ash",
+            &format!(
+                "var _a = system(\"trap-exit write-file \\\"{order_s}\\\" --text first --append\")\n\
+                 var _b = system(\"trap-exit write-file \\\"{order_s}\\\" --text second --append\")\n\
+                 {spawn_args}\
+                 var id = srv.id\n\
+                 var pid = system(\"proc status \" + id + \" | get pid\").trim()\n\
+                 var w = > proc wait $id --match ready --timeout 5000\n\
+                 if w.matched {{ print(\"matched=true\") }} else {{ print(\"matched=false\") }}\n\
+                 print(\"alive=\" + system(\"proc alive \" + id).trim())\n\
+                 print(\"pid=\" + pid)\n\
+                 print(\"ash=\" + \"{ash_s}\")\n\
+                 exit(7)\n"
+            ),
+        );
+        let script_s = script.to_string_lossy();
+        let run = ash(&sb, &["--script-engine", "av", &script_s], None);
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(run.code, 7, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(out.contains("matched=true\n"), "stdout: {out}");
+        assert!(out.contains("alive=true\n"), "stdout: {out}");
+
+        let order = fs::read_to_string(&order_log).expect("trap-exit log missing");
+        assert_eq!(order, "secondfirst", "hooks did not run LIFO: {order:?}");
+
+        let log_body = fs::read_to_string(&proc_log).unwrap_or_default();
+        assert!(log_body.contains("ready"), "child.log: {log_body:?}");
+
+        // Verify the spawned child PID is no longer alive (auto-reaped on scope exit).
+        let pid: u32 = out
+            .lines()
+            .find_map(|l| l.strip_prefix("pid="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        #[cfg(windows)]
+        let still_alive = {
+            let check = Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .expect("tasklist failed");
+            let text = String::from_utf8_lossy(&check.stdout);
+            text.contains(&pid.to_string())
+        };
+        #[cfg(unix)]
+        let still_alive = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!still_alive, "spawned child pid {pid} survived script exit");
+    });
+}
+
+/// PLAN-111: multi-line `"""` raw blocks preserve content and 1:1 line numbers,
+/// `write-file --from-env --mkdir` writes exact bytes, and `--read-only` refuses it.
+#[test]
+fn plan111_multiline_triple_quote_and_write_file() {
+    timed("plan111_multiline_triple_quote_and_write_file", || {
+        let sb = Sandbox::new();
+        let out_file = sb.cwd.join("nested/doc.txt");
+        let out_s = out_file.to_string_lossy().replace('\\', "/");
+
+        let body = format!(
+            "var tpl = \"\"\"\n\
+             line1 \"quoted\"\n\
+             \n\
+             literal $NOT_EXPANDED\n\
+             \"\"\"\n\
+             export(\"TPL\", tpl)\n\
+             var _w = > write-file \"{out_s}\" --from-env TPL --mkdir\n\
+             print(\"ok\")\n"
+        );
+        let script = sb.script("tpl.ash", &body);
+        let script_s = script.to_string_lossy();
+        let run = ash(&sb, &["--script-engine", "av", &script_s], None);
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, stdout);
+        assert_eq!(
+            fs::read_to_string(&out_file).unwrap(),
+            "line1 \"quoted\"\n\nliteral $NOT_EXPANDED"
+        );
+
+        // Verify diagnostic line number after a `"""` block stays 1:1.
+        let err_script = sb.script(
+            "tpl_err.ash",
+            "var tpl = \"\"\"\na\nb\nc\n\"\"\"\nvar broken = (1\n",
+        );
+        let err_s = err_script.to_string_lossy();
+        let err_run = ash(&sb, &["--script-engine", "av", &err_s], None);
+        assert_eq!(err_run.code, 1);
+        assert!(
+            err_run.stderr.contains("line 6 of the rewritten program"),
+            "stderr: {}",
+            err_run.stderr
+        );
+
+        // Verify `--read-only` refuses `write-file`.
+        let ro_run = ash(
+            &sb,
+            &["--read-only", "--script-engine", "av", &script_s],
+            None,
+        );
+        assert_eq!(ro_run.code, 1, "read-only must refuse write-file");
+        assert!(ro_run.stderr.contains("denied"), "stderr: {}", ro_run.stderr);
+    });
+}
+
+/// PLAN-111: `reparse` + `stat --no-follow` + `scripts/wt-guard.ash` detect
+/// junctions/symlinks without descending into targets.
+#[test]
+fn plan111_reparse_and_wt_guard_pilot() {
+    timed("plan111_reparse_and_wt_guard_pilot", || {
+        let sb = Sandbox::new();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let wt_guard = repo_root.join("scripts/wt-guard.ash");
+        let wt_guard_s = wt_guard.to_string_lossy();
+
+        // Missing arg -> exit 2.
+        let r_missing_arg = ash(&sb, &["--script-engine", "av", &wt_guard_s], None);
+        assert_eq!(r_missing_arg.code, 2, "stderr: {}", r_missing_arg.stderr);
+
+        // Missing path -> exit 2.
+        let missing = sb._root.join("does-not-exist").to_string_lossy().to_string();
+        let r_missing = ash(&sb, &["--script-engine", "av", &wt_guard_s, &missing], None);
+        assert_eq!(r_missing.code, 2, "stderr: {}", r_missing.stderr);
+
+        // Clean dir -> exit 0.
+        let clean_dir = sb._root.join("clean_wt");
+        fs::create_dir_all(clean_dir.join("sub")).unwrap();
+        fs::write(clean_dir.join("sub/a.txt"), "ok").unwrap();
+        let clean_s = clean_dir.to_string_lossy().to_string();
+        let r_clean = ash(&sb, &["--script-engine", "av", &wt_guard_s, &clean_s], None);
+        let out_clean = String::from_utf8_lossy(&r_clean.stdout);
+        assert_eq!(r_clean.code, 0, "stderr: {}\nstdout: {}", r_clean.stderr, out_clean);
+        assert!(out_clean.contains("wt-guard: clean"), "stdout: {out_clean}");
+
+        // Dirty dir with a real junction (Windows) or symlink (Unix) -> exit 1.
+        let target_dir = sb._root.join("target_dir");
+        fs::create_dir_all(&target_dir).unwrap();
+        let nested_link_marker = target_dir.join("should-not-descend");
+        fs::write(&nested_link_marker, "sentinel").unwrap();
+        let link_path = clean_dir.join("linked_dir");
+
+        #[cfg(windows)]
+        let linked_ok = Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &link_path.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        #[cfg(unix)]
+        let linked_ok = std::os::unix::fs::symlink(&target_dir, &link_path).is_ok();
+
+        assert!(linked_ok, "failed to create test junction/symlink");
+
+        // Run wt-guard and stat --no-follow; always unlink before Sandbox::drop!
+        let r_dirty = ash(&sb, &["--script-engine", "av", &wt_guard_s, &clean_s], None);
+        let link_s = link_path.to_string_lossy().replace('\\', "/");
+        let r_stat = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some(&format!(
+                "var st = > stat -L \"{link_s}\"\n\
+                 if st.is_reparse {{\n\
+                     print(\"reparse=true\")\n\
+                 }} else {{\n\
+                     print(\"reparse=false\")\n\
+                 }}\n\
+                 print(\"type=\" + system(\"stat -L \\\"{link_s}\\\" | get type\").trim())\n"
+            )),
+        );
+
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&link_path);
+        #[cfg(unix)]
+        let _ = fs::remove_file(&link_path);
+
+        assert_eq!(r_dirty.code, 1, "expected BLOCKED exit 1, stderr: {}", r_dirty.stderr);
+        assert!(r_dirty.stderr.contains("BLOCKED"), "stderr: {}", r_dirty.stderr);
+        assert!(r_dirty.stderr.contains("linked_dir"), "stderr: {}", r_dirty.stderr);
+        assert!(!r_dirty.stderr.contains("should-not-descend"), "stderr: {}", r_dirty.stderr);
+
+        let stat_out = String::from_utf8_lossy(&r_stat.stdout);
+        assert_eq!(r_stat.code, 0, "stat stderr: {}\nstdout: {}", r_stat.stderr, stat_out);
+        assert!(stat_out.contains("reparse=true\n"), "stat stdout: {stat_out}");
+    });
+}

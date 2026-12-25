@@ -75,13 +75,13 @@ Measured across the 267 active scripts and verified against `ash/auto-shell/src/
 
 ## 5. Phased Roadmap
 
-### Phase 1 — Pure `auto-shell` Ergonomics & Paired Pilots (PLAN-110)
+### Phase 1 — Pure `auto-shell` Ergonomics & Paired Pilots (PLAN-110 — **Completed**, merged `d7d1b7a`)
 
 Zero cross-repo changes to `auto-lang` or `auto-lang-ace-host`:
 
 1. **Script identity (`$0`, `$ASH_SCRIPT_PATH`, `$ASH_SCRIPT_DIR`)**
    - Saved/restored via shared `Shell::with_script_identity` around both `Shell::execute_script_file` and `Shell::source_file` (so `source`, `.`, and `./script.ash` all bind and restore the caller's identity cleanly).
-   - Normalized absolute path with Windows `\\?\` verbatim prefix stripped.
+   - Normalized absolute path with Windows `\\?\` / `\\?\UNC\` prefix stripped and `\` normalized to `/`.
 2. **Structured `argv` built-in command**
    - Subcommands: `all` (default), `count`, `get <idx> [default]`, `has <flag> [alias...]`, `opt <flag> [default]`, `positionals`, `script` (`{path, dir, name}`).
    - Uses `passthrough_flags` so `argv has --foo` and `argv opt --foo` never fail flag validation (and `argv has --help` does not trigger `argv`'s own help text).
@@ -93,14 +93,31 @@ Zero cross-repo changes to `auto-lang` or `auto-lang-ace-host`:
    - `scripts/bench-startup.ash`
    - Existing `.sh` and `.ps1` files stay intact during pilot validation.
 
-### Phase 2 — Cross-Repo AV Runtime Enhancements (Future Plan)
+### Phase 2A — Pure `auto-shell` Process, Teardown, Multi-line Templates & Reparse (PLAN-111 — **Executing**)
 
-Requires coordinated changes with `auto-lang-ace-host` / `ace-av`:
+Pure `auto-shell` additions (keeps `auto-lang` untouched while its `master` has uncommitted work):
 
-1. Incremental streaming console sink during AV script execution (so `print()` interleaves live with `shell_run` external output).
-2. Script-level `spawn` / `wait` / `kill_pid` job handles plus `on_exit` / `defer` cleanup registration.
-3. Multi-line raw strings / heredocs in AutoLang script syntax.
-4. Optional `reparse` / `lstat` built-in (would unlock `wt-guard.ash` and `clean-targets.ash`).
+1. **Background process handles (`proc`)** reusing `agent::exec::ProcessTreeGuard` (Windows Job Object / Unix `setpgid` + `killpg`):
+   - `proc spawn [--log <file>] [--cwd <dir>] [--] <prog> [args...]`
+   - `proc status <id>`, `proc alive <id>`, `proc wait <id> [--timeout <ms>] [--match <regex>]`, `proc tail <id> [--lines <N>]`, `proc kill <id>`, `proc list`.
+   - Checked against `SecurityPolicy::check(program, args, true)` so `--read-only`/`--no-exec`/`--dry-run` apply to spawned children.
+2. **Exit cleanup hooks (`trap-exit`) & automatic child reaping**:
+   - `trap-exit <cmd...>`, `trap-exit --list`, `trap-exit --clear`.
+   - Scoped around `execute_script_file`, `source_file`, and `ScriptEntry::Stdin`; runs hooks in LIFO order on exit (ok, error, `exit(code)`, cancelled), auto-kills any still-running `proc` children from the scope, and preserves the script's original exit code/error latch.
+3. **Multi-line `"""` raw block strings & `write-file`**:
+   - Preprocessor folds standalone `"""` block literals into escaped single-line strings plus matching blank lines (1:1 diagnostic line numbers preserved; existing `cat <<EOF` refusal untouched).
+   - `write-file <path> [--from-env <VAR>] [--text <STR>] [--append] [--mkdir]` enforces `resolve_path(..., true)` and is registered in `WRITE_COMMANDS`.
+4. **Non-following `reparse` built-in & `stat --no-follow` + `scripts/wt-guard.ash`**:
+   - `reparse check <path>` and `reparse scan <path> [--limit <N>]` via `std::fs::symlink_metadata` (never follows Windows junctions or symlinks).
+   - `stat --no-follow` (`-L`) inspects the link itself and reports `is_reparse`.
+   - Cross-platform pilot `scripts/wt-guard.ash` replacing `wt-guard.{ps1,sh}`.
+
+### Phase 2B — Cross-Repo AV Runtime Enhancements (Future Plan)
+
+Requires coordinated changes with `auto-lang-ace-host` / `ace-av` once `auto-lang` `master` is clean:
+
+1. Incremental streaming `ConsoleHost` sink in `auto-lang-ace-host::shell_bridge` during AV script execution (so `print()` interleaves live with `shell_run` external output).
+2. Native multi-line raw strings / heredocs in AutoLang parser (superseding preprocessor `"""` folding).
 
 ## 6. Non-Goals
 

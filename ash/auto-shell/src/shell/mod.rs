@@ -312,6 +312,12 @@ pub struct Shell {
     /// PLAN-110: Active script file path (when executing a script file or `source`).
     /// Exposed via `$0`, `$ASH_SCRIPT_PATH`, `$ASH_SCRIPT_DIR`, and `argv script`.
     script_path: Option<PathBuf>,
+    /// PLAN-111: Background processes spawned via `proc spawn` in scripts.
+    script_procs: crate::script_proc::ScriptProcManager,
+    /// PLAN-111: IDs of `proc` handles spawned in the active script scope (auto-reaped on exit).
+    script_proc_scope_ids: Vec<String>,
+    /// PLAN-111: LIFO cleanup commands registered via `trap-exit` in the active script scope.
+    script_exit_hooks: Vec<String>,
     /// Plan 037 M2.1: injectable structured-output renderer. `None` (default)
     /// means Shell renders structured data as plain text. The TUI frontend
     /// injects a ratatui-based hook via `set_render_hook`.
@@ -481,6 +487,70 @@ impl ShellContext for Shell {
     fn script_args(&self) -> &[String] {
         Shell::script_args(self)
     }
+    fn script_proc_spawn(
+        &mut self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+        log_file: Option<&str>,
+    ) -> miette::Result<crate::script_proc::ProcInfo> {
+        let args_vec = args.to_vec();
+        match self.policy.check(program, &args_vec, true) {
+            Ok(ash_core::security::Decision::Allow) => {}
+            Ok(ash_core::security::Decision::DryRun) => {
+                miette::bail!("dry-run: would spawn {} {}", program, args_vec.join(" "));
+            }
+            Err(e) => return Err(e),
+        }
+        let resolved_cwd = match cwd {
+            Some(c) => self.resolve_path(c, false)?,
+            None => self.current_dir.clone(),
+        };
+        let resolved_log = match log_file {
+            Some(l) => Some(self.resolve_path(l, true)?),
+            None => None,
+        };
+        let env = self.process_env();
+        let info = self.script_procs.spawn(
+            program,
+            args,
+            &resolved_cwd,
+            &env,
+            resolved_log.as_deref(),
+        )?;
+        self.script_proc_scope_ids.push(info.id.clone());
+        Ok(info)
+    }
+    fn script_proc_status(&mut self, id: &str) -> miette::Result<crate::script_proc::ProcInfo> {
+        self.script_procs.status(id)
+    }
+    fn script_proc_wait(
+        &mut self,
+        id: &str,
+        timeout_ms: Option<u64>,
+        pattern: Option<&str>,
+    ) -> miette::Result<crate::script_proc::ProcWaitInfo> {
+        self.script_procs.wait(id, timeout_ms, pattern)
+    }
+    fn script_proc_tail(&mut self, id: &str, lines: usize) -> miette::Result<Vec<String>> {
+        self.script_procs.tail(id, lines)
+    }
+    fn script_proc_kill(&mut self, id: &str) -> miette::Result<crate::script_proc::ProcInfo> {
+        self.script_procs.kill(id)
+    }
+    fn script_proc_list(&mut self) -> Vec<crate::script_proc::ProcInfo> {
+        self.script_procs.list()
+    }
+    fn register_exit_hook(&mut self, cmd: String) -> miette::Result<()> {
+        self.script_exit_hooks.push(cmd);
+        Ok(())
+    }
+    fn list_exit_hooks(&self) -> Vec<String> {
+        self.script_exit_hooks.clone()
+    }
+    fn clear_exit_hooks(&mut self) {
+        self.script_exit_hooks.clear();
+    }
 }
 
 impl Shell {
@@ -613,6 +683,10 @@ impl Shell {
             reg.register(Box::new(commands::version::VersionCommand));
             reg.register(Box::new(commands::history::HistoryCommand));
             reg.register(Box::new(commands::argv::ArgvCommand));
+            reg.register(Box::new(commands::proc::ProcCommand));
+            reg.register(Box::new(commands::trap_exit::TrapExitCommand));
+            reg.register(Box::new(commands::write_file::WriteFileCommand));
+            reg.register(Box::new(commands::reparse::ReparseCommand));
             reg
         };
 
@@ -696,6 +770,9 @@ impl Shell {
             is_pipeline_last: true, // standalone commands act as pipeline-final
             script_args: Vec::new(), // Plan 034 Bug 2: no script args by default
             script_path: None,       // PLAN-110: no active script file by default
+            script_procs: crate::script_proc::ScriptProcManager::new(),
+            script_proc_scope_ids: Vec::new(),
+            script_exit_hooks: Vec::new(),
             render_hook: None, // Plan 037 M2.1: no structured renderer by default
             pager_hook: None,  // Plan 037 M2.2: no interactive pager by default
             output_hook: None, // Plan 040 M3: no script-output sink by default
@@ -2501,47 +2578,82 @@ impl Shell {
             .into_diagnostic()
             .map_err(|e| miette::miette!("ash: {}: {}", path.display(), e))?;
 
-        self.with_script_identity(path, |shell| {
+        self.with_script_scope(Some(path), |shell| {
             shell.execute_script_content_as(&content, ScriptEntry::File)
         })
     }
 
-    /// PLAN-110: Temporarily bind `script_path`, `ASH_SCRIPT_PATH`, and
-    /// `ASH_SCRIPT_DIR` to the normalized `path` for the duration of `f`,
-    /// restoring the previous values on exit (including error paths).
-    pub(super) fn with_script_identity<T>(
+    /// PLAN-110 / PLAN-111: Establish an isolated script scope carrying
+    /// optional script identity (`$0`, `ASH_SCRIPT_PATH`, `ASH_SCRIPT_DIR`),
+    /// `trap-exit` cleanup hooks, and tracked `proc` child handles. On exit
+    /// (ok, error, `exit(code)`, or cancelled), hooks run in LIFO order,
+    /// still-running scoped children are killed and reaped, and the script's
+    /// exit status and error latch are preserved.
+    pub(super) fn with_script_scope<T>(
         &mut self,
-        path: &std::path::Path,
+        path: Option<&std::path::Path>,
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let resolved_path = normalize_script_path(path, &self.current_dir);
-        let resolved_dir = resolved_path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| self.current_dir.clone());
+        let saved_identity = path.map(|p| {
+            let resolved_path = normalize_script_path(p, &self.current_dir);
+            let resolved_dir = resolved_path
+                .parent()
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| self.current_dir.clone());
+            let prev_script_path = self.script_path.replace(resolved_path.clone());
+            let prev_local_path = self.vars.get_local("ASH_SCRIPT_PATH").cloned();
+            let prev_local_dir = self.vars.get_local("ASH_SCRIPT_DIR").cloned();
+            self.vars.set_local(
+                "ASH_SCRIPT_PATH".to_string(),
+                resolved_path.to_string_lossy().to_string(),
+            );
+            self.vars.set_local(
+                "ASH_SCRIPT_DIR".to_string(),
+                resolved_dir.to_string_lossy().to_string(),
+            );
+            (prev_script_path, prev_local_path, prev_local_dir)
+        });
 
-        let prev_script_path = self.script_path.replace(resolved_path.clone());
-        let prev_local_path = self.vars.get_local("ASH_SCRIPT_PATH").cloned();
-        let prev_local_dir = self.vars.get_local("ASH_SCRIPT_DIR").cloned();
-        self.vars.set_local(
-            "ASH_SCRIPT_PATH".to_string(),
-            resolved_path.to_string_lossy().to_string(),
-        );
-        self.vars.set_local(
-            "ASH_SCRIPT_DIR".to_string(),
-            resolved_dir.to_string_lossy().to_string(),
-        );
+        let prev_hooks = std::mem::take(&mut self.script_exit_hooks);
+        let prev_proc_ids = std::mem::take(&mut self.script_proc_scope_ids);
 
         let res = f(self);
 
-        self.script_path = prev_script_path;
-        match prev_local_path {
-            Some(v) => self.vars.set_local("ASH_SCRIPT_PATH".to_string(), v),
-            None => self.vars.unset_local("ASH_SCRIPT_PATH"),
+        // Snapshot exit/error state before running teardown hooks so `exit(code)`
+        // and script failure flags are preserved.
+        let saved_exit_req = self.host.exit_requested();
+        let saved_exit_code = self.host.exit_code();
+        let saved_script_had_error = self.script_had_error;
+        let saved_last_exit_code = self.last_exit_code;
+
+        let hooks = std::mem::replace(&mut self.script_exit_hooks, prev_hooks);
+        let scope_proc_ids = std::mem::replace(&mut self.script_proc_scope_ids, prev_proc_ids);
+
+        for hook in hooks.into_iter().rev() {
+            if let Err(e) = self.execute(&hook) {
+                eprintln!("ash: trap-exit warning: {e}");
+            }
         }
-        match prev_local_dir {
-            Some(v) => self.vars.set_local("ASH_SCRIPT_DIR".to_string(), v),
-            None => self.vars.unset_local("ASH_SCRIPT_DIR"),
+        self.script_procs.kill_ids(&scope_proc_ids);
+
+        if saved_exit_req {
+            self.host.request_exit(saved_exit_code);
+        } else {
+            self.host.reset_exit_state();
+        }
+        self.script_had_error = saved_script_had_error;
+        self.last_exit_code = saved_last_exit_code;
+
+        if let Some((prev_script_path, prev_local_path, prev_local_dir)) = saved_identity {
+            self.script_path = prev_script_path;
+            match prev_local_path {
+                Some(v) => self.vars.set_local("ASH_SCRIPT_PATH".to_string(), v),
+                None => self.vars.unset_local("ASH_SCRIPT_PATH"),
+            }
+            match prev_local_dir {
+                Some(v) => self.vars.set_local("ASH_SCRIPT_DIR".to_string(), v),
+                None => self.vars.unset_local("ASH_SCRIPT_DIR"),
+            }
         }
 
         res
@@ -2559,17 +2671,22 @@ impl Shell {
     /// (`autovm`) is the historical path, unchanged; `av` is PLAN-084's
     /// explicit candidate.
     pub fn execute_script_content_as(&mut self, content: &str, entry: ScriptEntry) -> Result<()> {
-        match self.script_engine {
+        let run = |shell: &mut Self| match shell.script_engine {
             ScriptEngine::AutoVm => {
-                self.script_entry = entry;
-                self.execute_script_content_autovm(content)
+                shell.script_entry = entry;
+                shell.execute_script_content_autovm(content)
             }
             ScriptEngine::Av => {
-                if let RunOutcome::Failed(message) = self.run_av_submission(content, entry, false).0 {
+                if let RunOutcome::Failed(message) = shell.run_av_submission(content, entry, false).0 {
                     eprintln!("Error: {message}");
                 }
                 Ok(())
             }
+        };
+        if entry == ScriptEntry::Stdin {
+            self.with_script_scope(None, run)
+        } else {
+            run(self)
         }
     }
 
@@ -2889,6 +3006,45 @@ impl Shell {
                 };
                 brace_depth += Self::count_net_braces(&emitted);
                 auto_block.push_str(&emitted);
+                continue;
+            }
+
+            // ── PLAN-111: Multi-line `"""` raw block strings ────────────
+            // Fold standalone `"""` ... `"""` blocks into escaped single-line
+            // string literals followed by matching blank lines so downstream
+            // AV diagnostic line numbers stay 1:1 with the source file.
+            if let Some(prefix) = strip_opening_triple_quote(line) {
+                let mut raw_lines: Vec<&str> = Vec::new();
+                let mut closing_suffix: Option<String> = None;
+                let mut consumed_lines: usize = 0;
+                while let Some(body_line) = lines.next() {
+                    consumed_lines += 1;
+                    let body_trimmed = body_line.trim();
+                    if let Some(rest) = body_trimmed.strip_prefix("\"\"\"") {
+                        closing_suffix = Some(rest.to_string());
+                        break;
+                    }
+                    raw_lines.push(body_line);
+                }
+                let Some(suffix) = closing_suffix else {
+                    miette::bail!("unterminated multi-line `\"\"\"` string literal");
+                };
+                brace_depth += Self::count_net_braces(prefix);
+                brace_depth += Self::count_net_braces(&suffix);
+                if brace_depth < 0 {
+                    brace_depth = 0;
+                }
+                let raw_body = raw_lines.join("\n");
+                let escaped = escape_triple_quote_body(&raw_body);
+                auto_block.push_str(prefix);
+                auto_block.push('"');
+                auto_block.push_str(&escaped);
+                auto_block.push('"');
+                auto_block.push_str(&suffix);
+                auto_block.push('\n');
+                for _ in 0..consumed_lines {
+                    auto_block.push('\n');
+                }
                 continue;
             }
 
@@ -3700,6 +3856,35 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
 #[cfg(not(windows))]
 fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
+}
+
+/// PLAN-111: If `line` ends with an opening standalone `"""` (and does not
+/// contain an earlier `"""` on the same line), return the prefix before it.
+fn strip_opening_triple_quote(line: &str) -> Option<&str> {
+    let trimmed_end = line.trim_end();
+    if !trimmed_end.ends_with("\"\"\"") {
+        return None;
+    }
+    let prefix = &trimmed_end[..trimmed_end.len() - 3];
+    if prefix.contains("\"\"\"") {
+        return None;
+    }
+    Some(prefix)
+}
+
+/// PLAN-111: Escape a raw multi-line `"""` block body into a standard double-quoted literal.
+fn escape_triple_quote_body(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for ch in body.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 mod builtins;

@@ -1772,3 +1772,17 @@
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn plan111_triple_quote_preserves_line_numbers_and_rejects_unterminated() {
+        let mut shell = Shell::with_script_engine(ScriptEngine::Av);
+        let src = "var tpl = \"\"\"\nline 1 \"quoted\"\nline 2 $lit\n\"\"\"\nvar x = 1\n";
+        let prepared = shell.prepare_av_source(src, ScriptEntry::File).unwrap();
+        let line_count = prepared.lines().count();
+        assert_eq!(line_count, src.lines().count(), "prepared:\n{prepared}");
+        assert!(prepared.contains("\\\"quoted\\\""), "prepared:\n{prepared}");
+        assert!(prepared.contains("line 2 $lit"), "prepared:\n{prepared}");
+
+        let bad = "var tpl = \"\"\"\nunclosed\n";
+        assert!(shell.prepare_av_source(bad, ScriptEntry::File).is_err());
+    }

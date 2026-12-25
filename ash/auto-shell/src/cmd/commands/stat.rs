@@ -21,6 +21,11 @@ impl Command for StatCommand {
         Signature::new("stat", "Display file status")
             .required("file", "File to inspect")
             .flag_with_short("format", 'f', "Custom format string (stub)")
+            .flag_with_short(
+                "no-follow",
+                'L',
+                "Inspect symlink or Windows reparse point itself without following",
+            )
     }
 
     fn run_atom(
@@ -38,13 +43,21 @@ impl Command for StatCommand {
             shell.pwd().join(path_arg)
         };
 
-        let metadata = std::fs::metadata(&path)
-            .into_diagnostic()
-            .map_err(|e| miette::miette!("stat: cannot stat '{}': {}", path_arg, e))?;
+        let no_follow = args.has_flag("no-follow");
+        let metadata = if no_follow {
+            std::fs::symlink_metadata(&path)
+        } else {
+            std::fs::metadata(&path)
+        }
+        .into_diagnostic()
+        .map_err(|e| miette::miette!("stat: cannot stat '{}': {}", path_arg, e))?;
 
-        let file_type = if path.is_dir() {
+        let (is_reparse, is_symlink, reparse_kind) = super::reparse::inspect_reparse(&metadata);
+        let file_type = if no_follow && is_reparse {
+            reparse_kind
+        } else if metadata.is_dir() {
             "directory"
-        } else if path.is_symlink() {
+        } else if is_symlink {
             "symlink"
         } else {
             "file"
@@ -95,6 +108,7 @@ impl Command for StatCommand {
         obj.set("created", Value::str(&created));
         obj.set("permissions", Value::str(&permissions));
         obj.set("readonly", Value::Bool(readonly));
+        obj.set("is_reparse", Value::Bool(is_reparse));
 
         Ok(AtomPipeline::from_atom(Atom::new(Value::Obj(Box::new(obj)), AtomType::Record)))
     }

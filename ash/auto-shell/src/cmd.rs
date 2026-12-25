@@ -309,6 +309,43 @@ pub trait ShellContext {
     fn script_args(&self) -> &[String] {
         &[]
     }
+    /// PLAN-111: spawn a managed background child process in the current script scope.
+    fn script_proc_spawn(
+        &mut self,
+        _program: &str,
+        _args: &[String],
+        _cwd: Option<&str>,
+        _log_file: Option<&str>,
+    ) -> Result<crate::script_proc::ProcInfo> {
+        miette::bail!("proc spawn is not supported in this shell context")
+    }
+    fn script_proc_status(&mut self, _id: &str) -> Result<crate::script_proc::ProcInfo> {
+        miette::bail!("proc status is not supported in this shell context")
+    }
+    fn script_proc_wait(
+        &mut self,
+        _id: &str,
+        _timeout_ms: Option<u64>,
+        _pattern: Option<&str>,
+    ) -> Result<crate::script_proc::ProcWaitInfo> {
+        miette::bail!("proc wait is not supported in this shell context")
+    }
+    fn script_proc_tail(&mut self, _id: &str, _lines: usize) -> Result<Vec<String>> {
+        miette::bail!("proc tail is not supported in this shell context")
+    }
+    fn script_proc_kill(&mut self, _id: &str) -> Result<crate::script_proc::ProcInfo> {
+        miette::bail!("proc kill is not supported in this shell context")
+    }
+    fn script_proc_list(&mut self) -> Vec<crate::script_proc::ProcInfo> {
+        Vec::new()
+    }
+    fn register_exit_hook(&mut self, _cmd: String) -> Result<()> {
+        miette::bail!("trap-exit is not supported in this shell context")
+    }
+    fn list_exit_hooks(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn clear_exit_hooks(&mut self) {}
 }
 
 /// Trait that all shell commands must implement
