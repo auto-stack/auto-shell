@@ -98,6 +98,20 @@ engine=<autovm|av> entry=<stdin|file|repl|command> outcome=<…>
 - 空查询是成功的空列表，脚本继续。
 - 每次调用交回的文本至多 1 MiB（auto-lang 的上限），超限是资源拒绝，不截断成成功。
 
+### 脚本身份、参数与计时内建（PLAN-110）
+
+- **脚本身份**：`Shell::execute_script_file` 将当前脚本路径规范化（相对路径按 cwd 解析，可 `canonicalize` 时去掉 Windows `\\?\` / `\\?\UNC\` 前缀，并将 Windows `\` 规范为 `/` 以避免双引号命令插值转义丢失）后写入 `script_path` 及本地变量 `ASH_SCRIPT_PATH`、`ASH_SCRIPT_DIR`，并在退出时（含错误路径）恢复上一层的值；`$0` 插值展开为 `script_path`。
+- **`argv` 命令**（`passthrough_flags`，仅单独 `--help`/`-?` 显示自身帮助）：
+  - `argv [all]`：全部脚本参数（列表）；
+  - `argv count`：参数个数；
+  - `argv get <idx> [default]`：按 0 基下标读取；
+  - `argv has <flag> [alias ...]`：匹配标志或其 `--flag=...` 形式（`--` 之后停止匹配）；
+  - `argv opt <flag> [default]`：读取 `--flag <value>` 或 `--flag=<value>`（`--` 之后停止）；
+  - `argv positionals`：跳过 `-*` 标志的位置参数列表（`--` 之后全视为位置参数）；
+  - `argv script`：当前脚本记录 `{path, dir, name}`（stdin/REPL 为空串）。
+- **跨平台信息**：`sys os`（别名 `sys platform`）返回 `{os, arch, family, exe_ext, dylib_prefix, dylib_ext, path_sep}`。
+- **单调计时**：`date epoch-ms`、`date monotonic-ms`、`date monotonic-us`、`date elapsed-ms <start>`、`date elapsed-us <start>` 均返回 `I64` / `AtomType::CountResult`，`elapsed-*` 在 `start` 大于当前读数时饱和为 `0`。
+
 ### 会话携带（AV）
 
 六个状态携带内建来自 auto-lang 的 PLAN-1157（`shell.host/1`）：`state_save(key, value)`、`state_load(key)`、`state_load_int(key)`、`state_load_text(key)`、`state_load_bool(key)`、`state_load_float(key)`。ash 的交互会话把它们当作携带表，每次提交由 `AvSession::program` 拼成一个程序：

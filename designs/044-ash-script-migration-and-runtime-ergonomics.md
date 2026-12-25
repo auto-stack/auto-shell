@@ -1,0 +1,109 @@
+# Design 044: `ash` Script Migration Survey (`D:/autostack`) & Runtime Ergonomics
+
+- **Status:** Active (Phase 1 executing in [PLAN-110](../docs/plans/110-ash-script-ergonomics-and-pilot-ports.md))
+- **Baseline:** `ash (AutoShell) v0.5.1` (`ec7bb44`)
+- **Date:** 2026-12-25
+- **Related:** [Design 039](039-shell-structured-interop.md), [Design 041](041-ace-script-runtime.md), [script-runtime spec](../docs/specs/script-runtime.md)
+
+## 1. Context & Goal
+
+With `ash` v0.5.1 released as a daily-driver CLI shell, we audited all `*.ps1` and `*.sh` scripts across `D:/autostack` to answer two concrete questions:
+
+1. Which real scripts can be rewritten in cross-platform `.ash` scripts today?
+2. Which minimal script-runtime additions unlock the highest percentage of the remaining scripts?
+
+## 2. Script Survey (`D:/autostack`)
+
+Scanning `D:/autostack` while pruning `.git`, `target`, `node_modules`, `.worktree*`, `.wt`, `vendor`, `dist`, `gen`, `.venv`, `__pycache__`, `.am`, `.playwright-cli`, `build`, `out`, `scratch`, `tmp`, `.cargo-targets`, `.sccache`, `builds`, `daizhigev20`, `.tools`, `.locks`, `.retention`, `reader-017-samples`, `plan-arti*`, and `assets` yielded **796** `*.ps1` / `*.sh` files:
+
+| Bucket | Count | Description |
+|---|---:|---|
+| Active operational / test scripts | **267** | ~245 unique after ~20 `auto-os/apps/*` submodule mirrors |
+| Parity / fixture baselines | 157 | Mostly `auto-shell/ash/ash/tests/parity/cases/*/{bash.sh,pwsh.ps1}` |
+| Historical attachments / evidence | 341 | `attachments/`, `evidence/`, `archive/`, `.cache/`, `.runtime/`, `spikes/`, `auto-ui/artifacts/` |
+| Third-party | 31 | `readest/` |
+| **Total** | **796** | |
+
+### Active Scripts by Repo (267 total)
+
+| Repo | Total | `.ps1` | `.sh` | Primary role |
+|---|---:|---:|---:|---|
+| `auto-lang` | 79 | 56 | 23 | Verification batteries (`verify-ac-*`, `verify-av-*`), plan/worktree helpers, benchmarks |
+| `auto-os` | 62 | 36 | 26 | Desktop launcher, submodule checks, service builders, smoke tests, policy provisioning |
+| `auto-input` | 33 | 33 | 0 | Windows IME / manager / installer / host acceptance tests (heavy Win32/UIA) |
+| `auto-ui` | 12 | 11 | 1 | Verification runners, window capture helpers, clean/perf scripts |
+| `auto-shell` | 9 | 5 | 4 | Installers, startup benchmark, Linux cross-build/VM verify, `ash-gui` launcher |
+| `<root>` | 7 | 5 | 2 | `wt-guard`, `clean-targets`, `clean-autolang-targets`, `run-gallery-658` |
+| `auto-ai` | 7 | 0 | 7 | `retranspile.sh` pipelines, daemon e2e harnesses, junction check |
+| Others (`auto-pacs`, `auto-man`, `auto-blog`, `auto-term`, `skills`, `auto-vscode`, ...) | 58 | 28 | 30 | Packaging, API probes, skill verifiers, LSP build, repro scripts |
+
+### Paired `.ps1` + `.sh` Scripts (10 sets)
+
+Highest-leverage consolidation targets (2 platform scripts → 1 cross-platform `.ash`):
+
+1. `auto-vscode/build-lsp.{ps1,sh}`
+2. `auto-os/scripts/check-app-submodules.{ps1,sh}`
+3. `auto-os/scripts/desktop.{ps1,sh}`
+4. `auto-os/scripts/build_notes_service.{ps1,sh}`
+5. `auto-os/scripts/fp_provision_policy.{ps1,sh}`
+6. `auto-os/scripts/fp_provision_work_items_policy.{ps1,sh}`
+7. `auto-shell/ash-gui/ash-gui-auto/run_vm.{ps1,sh}` *(Phase 1 pilot)*
+8. `auto-shell/scripts/bench-startup.{ps1,sh}` *(Phase 1 pilot)*
+9. `wt-guard.{ps1,sh}` *(blocked on ReparsePoint non-following traversal)*
+10. `auto-shell/install.{ps1,sh}` *(bootstrap — cannot depend on `ash`)*
+
+## 3. Feasibility Tiers (267 active scripts)
+
+| Tier | Count | Share | Characteristics & Examples |
+|---|---:|---:|---|
+| **Tier 1 — Ready today** | **93** | **35%** | Linear build/clean/deploy/API-probe wrappers (`clean-example-targets.sh`, `deploy-website.ps1`, `build-lsp.{ps1,sh}`, `check-app-submodules.{ps1,sh}`, `auto-blog/tests/probe/*.ps1`, `auto-man/release.ps1`, `run-gallery-658.ps1`). |
+| **Tier 2 — Needs small runtime ergonomics** | **76** | **28%** | Flag-heavy launchers (`desktop.{ps1,sh}`, `run_vm.{ps1,sh}`), benchmarks (`bench-startup.{ps1,sh}`, `measure-*-873.sh`), daemon/e2e harnesses (`e2e-daemon-a2r.sh`, `smoke-020..037`), template generators (`new-plan.sh`, `retranspile.sh`). |
+| **Tier 3 — Keep in PowerShell / Bash** | **98** | **37%** | Bootstrap installers (`auto-shell/install.{ps1,sh}`, 2), Windows `.NET`/Win32/UIA/COM/ReparsePoint (~78: `auto-input/windows/*`, `wt-guard.ps1`, `clean-targets.ps1`, `capture_*.ps1`, `uia_act.ps1`), Linux `systemd`/`nginx`/QEMU/guest VM (~18: `install-nginx.sh`, `auto-os-distro/*`, `verify-linux-vm.sh`). |
+
+## 4. Ranked Gaps in `ash v0.5.1` Script Mode
+
+Measured across the 267 active scripts and verified against `ash/auto-shell/src/script_engine_av.rs` and `ash/auto-shell/src/shell/mod.rs`:
+
+| # | Gap | Scripts affected | Share | Notes |
+|---|---|---:|---:|---|
+| 1 | **No script identity (`$0`, `$ASH_SCRIPT_PATH`, `$ASH_SCRIPT_DIR`)** | 160 / 267 | 60% | Nearly every script resolves `REPO_ROOT` relative to `$PSScriptRoot` / `BASH_SOURCE[0]`. |
+| 2 | **No structured CLI arg & flag inspection (`argv`)** | 151 / 267 | 57% | `AceRequest.args` is `&[]`; positional args are only available via string interpolation in `system("echo $1")` (and empty `$@` quirks). |
+| 3 | **Buffered AV console & no interactive stdin passthrough** | All long build/launcher scripts | — | External commands run via `shell_run` already stream to terminal, but `print()` output in `report.console` flushes only on script exit and `AceRequest.input` is `None`. |
+| 4 | **No `on_exit` / `defer` cleanup hook + background child handles (`spawn`/`kill_pid`)** | 69 / 267 | 26% | E2E/smoke harnesses start a daemon, poll HTTP, and kill it in `trap cleanup EXIT`. |
+| 5 | **No multi-line raw string / heredoc syntax** | 67 / 267 | 25% | Generators (`new-plan.sh`, `retranspile.sh`, inline Python/Rust snippets) rely on `<<'EOF'` / `@"..."@`. |
+| 6 | **No high-res monotonic timer / OS metadata** | 46 / 267 | 17% | Benchmarks and cross-platform launchers currently shell out to `date`/`uname` or `[Stopwatch]`/`[System.Runtime]`. |
+
+## 5. Phased Roadmap
+
+### Phase 1 — Pure `auto-shell` Ergonomics & Paired Pilots (PLAN-110)
+
+Zero cross-repo changes to `auto-lang` or `auto-lang-ace-host`:
+
+1. **Script identity (`$0`, `$ASH_SCRIPT_PATH`, `$ASH_SCRIPT_DIR`)**
+   - Saved/restored around `Shell::execute_script_file` so nested `source` calls restore the caller's identity cleanly.
+   - Normalized absolute path with Windows `\\?\` verbatim prefix stripped.
+2. **Structured `argv` built-in command**
+   - Subcommands: `all` (default), `count`, `get <idx> [default]`, `has <flag> [alias...]`, `opt <flag> [default]`, `positionals`, `script` (`{path, dir, name}`).
+   - Uses `passthrough_flags` so `argv has --foo` and `argv opt --foo` never fail flag validation (and `argv has --help` does not trigger `argv`'s own help text).
+3. **Platform & monotonic timing helpers on existing built-ins**
+   - `sys os` (alias `sys platform`): `{os, arch, family, exe_ext, dylib_prefix, dylib_ext, path_sep}`.
+   - `date epoch-ms`, `date monotonic-ms`, `date monotonic-us`, `date elapsed-ms <start>`, `date elapsed-us <start>`.
+4. **Two real paired pilot `.ash` ports in `auto-shell`**
+   - `ash-gui/ash-gui-auto/run_vm.ash`
+   - `scripts/bench-startup.ash`
+   - Existing `.sh` and `.ps1` files stay intact during pilot validation.
+
+### Phase 2 — Cross-Repo AV Runtime Enhancements (Future Plan)
+
+Requires coordinated changes with `auto-lang-ace-host` / `ace-av`:
+
+1. Incremental streaming console sink during AV script execution (so `print()` interleaves live with `shell_run` external output).
+2. Script-level `spawn` / `wait` / `kill_pid` job handles plus `on_exit` / `defer` cleanup registration.
+3. Multi-line raw strings / heredocs in AutoLang script syntax.
+4. Optional `reparse` / `lstat` built-in (would unlock `wt-guard.ash` and `clean-targets.ash`).
+
+## 6. Non-Goals
+
+- Do not replace bootstrap scripts (`install.sh`, `install.ps1`).
+- Do not reimplement Windows-only `.NET`/Win32/COM/UIA automation (`auto-input/windows/*`, screen capture).
+- Do not modify sibling repositories during Phase 1 (`PLAN-110`).

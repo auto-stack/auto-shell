@@ -61,21 +61,39 @@ exit(3)                    // stop with exit code 3
 Numbers in text: keep counts as strings (`var n = "5"`) and concatenate — the official
 examples do this; avoid mixing int operands into string `+`.
 
-## Reading script arguments
+## Reading script arguments, identity, platform, and timing (PLAN-110)
 
-Positional args come through the shell bridge, one `system()` call each:
-
-```auto
-var file = system("echo $1").trim()    // $1, $2, ... ; empty string if absent
-```
-
-**Known bug:** `system("echo $@")` returns the literal `"$@"` when no args were passed
-(auto-shell Plan 034, Bug 2). Treat that exact string as "no args":
+Prefer the structured `argv` command, `$0`/`$ASH_SCRIPT_DIR`, `sys os`, and `date monotonic-us` over raw `$@` string hacks:
 
 ```auto
-var args = system("echo $@").trim()
-if args == "$@" { args = "" }
+// Script identity (normalized absolute path, no Windows \\?\ prefix)
+var me = > argv script
+var script_dir = me.dir + ""        // empty when running from stdin/REPL
+var script_path = system("echo $0").trim()
+
+// Structured flag & option parsing
+var dry_run = system("argv has --dry-run").trim() == "true"
+var show_help = system("argv has --help -h").trim() == "true"
+var out_dir = system("argv opt --out ./dist").trim()
+var first = system("argv get 0 default").trim()
+var count = system("argv count").trim()
+for a in > argv {
+    print("arg: " + a)
+}
+
+// Cross-platform metadata
+var p = > sys os
+var bin = "ash" + p.exe_ext
+var lib = p.dylib_prefix + "ash_server" + p.dylib_ext
+
+// Monotonic microsecond timing
+var t0 = system("date monotonic-us").trim()
+var _r = shell_exec(bin + " --version")
+var elapsed_us = system("date elapsed-us " + t0).trim()
+print("took " + elapsed_us + "us")
 ```
+
+Legacy positional interpolation (`$1`, `$2`, ...) still works inside `system("...")` and `> cmd`. Note: `system("echo $@")` returns the literal `"$@"` when no args were passed (Plan 034 Bug 2) — prefer `> argv` / `argv count`.
 
 ## Running commands from a script
 

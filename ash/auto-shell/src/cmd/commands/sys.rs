@@ -18,7 +18,7 @@ impl Command for SysCommand {
 
     fn signature(&self) -> Signature {
         Signature::new("sys", "Get system information")
-            .optional("subcommand", "Subcommand: disks, cpu, mem")
+            .optional("subcommand", "Subcommand: disks, cpu, mem, os")
     }
 
     fn run_atom(
@@ -40,8 +40,9 @@ impl SysCommand {
             "disks" => build_disks().map(|v| (v, AtomType::DiskEntry)),
             "cpu" => build_cpu().map(|v| (v, AtomType::CpuInfo)),
             "mem" | "memory" => build_mem().map(|v| (v, AtomType::MemoryInfo)),
+            "os" | "platform" => build_os().map(|v| (v, AtomType::Record)),
             "all" => build_all().map(|v| (v, AtomType::SystemInfo)),
-            _ => miette::bail!("sys: unknown subcommand '{}'. Use: disks, cpu, mem", subcommand),
+            _ => miette::bail!("sys: unknown subcommand '{}'. Use: disks, cpu, mem, os", subcommand),
         }
     }
 }
@@ -115,4 +116,65 @@ fn build_all() -> Result<Value> {
     obj.set("free_memory", Value::Int(sys.free_memory() as i32));
 
     Ok(Value::Obj(Box::new(obj)))
+}
+
+fn build_os() -> Result<Value> {
+    let mut obj = Obj::new();
+    obj.set("os", Value::str(std::env::consts::OS));
+    obj.set("arch", Value::str(std::env::consts::ARCH));
+    obj.set("family", Value::str(std::env::consts::FAMILY));
+    obj.set("exe_ext", Value::str(if cfg!(windows) { ".exe" } else { "" }));
+    obj.set(
+        "dylib_prefix",
+        Value::str(if cfg!(windows) { "" } else { "lib" }),
+    );
+    obj.set(
+        "dylib_ext",
+        Value::str(if cfg!(windows) {
+            ".dll"
+        } else if cfg!(target_os = "macos") {
+            ".dylib"
+        } else {
+            ".so"
+        }),
+    );
+    obj.set("path_sep", Value::str(if cfg!(windows) { ";" } else { ":" }));
+    Ok(Value::Obj(Box::new(obj)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_os_matches_host_platform() {
+        let val = build_os().unwrap();
+        let Value::Obj(obj) = val else {
+            panic!("expected Obj");
+        };
+        let get_str = |k: &str| match obj.get(k) {
+            Some(Value::Str(s)) => Some(s.to_string()),
+            other => panic!("expected Value::Str for {k}, got {other:?}"),
+        };
+        assert_eq!(get_str("os"), Some(std::env::consts::OS.to_string()));
+        assert_eq!(get_str("arch"), Some(std::env::consts::ARCH.to_string()));
+        assert_eq!(get_str("family"), Some(std::env::consts::FAMILY.to_string()));
+        assert_eq!(
+            get_str("exe_ext"),
+            Some(if cfg!(windows) { ".exe" } else { "" }.to_string())
+        );
+        assert_eq!(
+            get_str("dylib_ext"),
+            Some(
+                if cfg!(windows) {
+                    ".dll"
+                } else if cfg!(target_os = "macos") {
+                    ".dylib"
+                } else {
+                    ".so"
+                }
+                .to_string()
+            )
+        );
+    }
 }

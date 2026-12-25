@@ -309,6 +309,9 @@ pub struct Shell {
     /// Plan 034 Bug 2: Positional args passed to a script (`ash script.ash arg1 arg2`).
     /// Stored so `$1`/`$@`/`$#` can be interpolated inside the script.
     script_args: Vec<String>,
+    /// PLAN-110: Active script file path (when executing a script file or `source`).
+    /// Exposed via `$0`, `$ASH_SCRIPT_PATH`, `$ASH_SCRIPT_DIR`, and `argv script`.
+    script_path: Option<PathBuf>,
     /// Plan 037 M2.1: injectable structured-output renderer. `None` (default)
     /// means Shell renders structured data as plain text. The TUI frontend
     /// injects a ratatui-based hook via `set_render_hook`.
@@ -472,6 +475,12 @@ impl ShellContext for Shell {
     fn get_env_var(&self, key: &str) -> Option<String> {
         Shell::get_env_var(self, key)
     }
+    fn script_path(&self) -> Option<&std::path::Path> {
+        Shell::script_path(self)
+    }
+    fn script_args(&self) -> &[String] {
+        Shell::script_args(self)
+    }
 }
 
 impl Shell {
@@ -603,6 +612,7 @@ impl Shell {
             reg.register(Box::new(commands::which::WhichCommand));
             reg.register(Box::new(commands::version::VersionCommand));
             reg.register(Box::new(commands::history::HistoryCommand));
+            reg.register(Box::new(commands::argv::ArgvCommand));
             reg
         };
 
@@ -685,6 +695,7 @@ impl Shell {
             host: crate::host::ShellHostImpl::new(),
             is_pipeline_last: true, // standalone commands act as pipeline-final
             script_args: Vec::new(), // Plan 034 Bug 2: no script args by default
+            script_path: None,       // PLAN-110: no active script file by default
             render_hook: None, // Plan 037 M2.1: no structured renderer by default
             pager_hook: None,  // Plan 037 M2.2: no interactive pager by default
             output_hook: None, // Plan 040 M3: no script-output sink by default
@@ -957,6 +968,21 @@ impl Shell {
     /// These are accessible inside scripts via `$1`, `$2`, ..., `$@`, `$#`.
     pub fn set_script_args(&mut self, args: Vec<String>) {
         self.script_args = args;
+    }
+
+    /// PLAN-110: Positional args currently bound for script execution.
+    pub fn script_args(&self) -> &[String] {
+        &self.script_args
+    }
+
+    /// PLAN-110: Set the active script file path (`$0`, `argv script`).
+    pub fn set_script_path(&mut self, path: Option<PathBuf>) {
+        self.script_path = path;
+    }
+
+    /// PLAN-110: Active script file path, if running a script file.
+    pub fn script_path(&self) -> Option<&std::path::Path> {
+        self.script_path.as_deref()
     }
 
     /// Plan 011 (MS3-B): Set an environment variable (used by the ShellHost
@@ -2475,7 +2501,37 @@ impl Shell {
             .into_diagnostic()
             .map_err(|e| miette::miette!("ash: {}: {}", path.display(), e))?;
 
-        self.execute_script_content_as(&content, ScriptEntry::File)
+        let resolved_path = normalize_script_path(path, &self.current_dir);
+        let resolved_dir = resolved_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.current_dir.clone());
+
+        let prev_script_path = self.script_path.replace(resolved_path.clone());
+        let prev_local_path = self.vars.get_local("ASH_SCRIPT_PATH").cloned();
+        let prev_local_dir = self.vars.get_local("ASH_SCRIPT_DIR").cloned();
+        self.vars.set_local(
+            "ASH_SCRIPT_PATH".to_string(),
+            resolved_path.to_string_lossy().to_string(),
+        );
+        self.vars.set_local(
+            "ASH_SCRIPT_DIR".to_string(),
+            resolved_dir.to_string_lossy().to_string(),
+        );
+
+        let res = self.execute_script_content_as(&content, ScriptEntry::File);
+
+        self.script_path = prev_script_path;
+        match prev_local_path {
+            Some(v) => self.vars.set_local("ASH_SCRIPT_PATH".to_string(), v),
+            None => self.vars.unset_local("ASH_SCRIPT_PATH"),
+        }
+        match prev_local_dir {
+            Some(v) => self.vars.set_local("ASH_SCRIPT_DIR".to_string(), v),
+            None => self.vars.unset_local("ASH_SCRIPT_DIR"),
+        }
+
+        res
     }
 
     /// Execute script content on the selected engine (PLAN-084), attributed
@@ -3253,10 +3309,14 @@ impl Shell {
                 // Plan 034 Bug 2: Check for positional args ($1, $2, ...) and specials ($@, $#)
                 if let Some(&next) = chars.peek() {
                     if next.is_ascii_digit() {
-                        // $1, $2, etc.
+                        // $0 = active script path, $1..$9 = positional args
                         chars.next();
                         let idx = next.to_digit(10).unwrap_or(0) as usize;
-                        if idx > 0 && idx <= self.script_args.len() {
+                        if idx == 0 {
+                            if let Some(path) = &self.script_path {
+                                result.push_str(&path.to_string_lossy());
+                            }
+                        } else if idx <= self.script_args.len() {
                             result.push_str(&self.script_args[idx - 1]);
                         }
                         continue;
@@ -3595,6 +3655,38 @@ pub(super) fn windows_drive_letter(path: &std::path::Path) -> Option<char> {
     } else {
         None
     }
+}
+
+/// PLAN-110: Normalize a script path relative to `cwd`, canonicalizing when
+/// possible, stripping Windows verbatim (`\\?\` / `\\?\UNC\`) prefixes, and
+/// normalizing Windows separators to `/` so quoted command interpolation inside
+/// `.ash` scripts never loses backslashes.
+fn normalize_script_path(path: &std::path::Path, cwd: &std::path::Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let resolved = std::fs::canonicalize(&joined).unwrap_or(joined);
+    strip_windows_verbatim_prefix(resolved)
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let s = path.to_string_lossy();
+    let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    };
+    PathBuf::from(stripped.replace('\\', "/"))
+}
+
+#[cfg(not(windows))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
 }
 
 mod builtins;

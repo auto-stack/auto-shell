@@ -12,6 +12,11 @@ use auto_val::{Obj, Value};
 use chrono::{DateTime, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use miette::Result;
 
+fn monotonic_elapsed() -> std::time::Duration {
+    static PROCESS_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    PROCESS_EPOCH.get_or_init(std::time::Instant::now).elapsed()
+}
+
 pub struct DateCommand;
 
 impl Command for DateCommand {
@@ -23,9 +28,9 @@ impl Command for DateCommand {
         Signature::new("date", "Display or manipulate date/time values")
             .optional(
                 "subcommand",
-                "Optional subcommand: now | to-record | format | humanize | add | sub | to-timezone",
+                "Optional subcommand: now | to-record | format | humanize | add | sub | to-timezone | epoch-ms | monotonic-ms | monotonic-us | elapsed-ms | elapsed-us",
             )
-            .optional("arg", "Subcommand argument (format string, duration, timezone, or input)")
+            .optional("arg", "Subcommand argument (format string, duration, timezone, start tick, or input)")
             .flag("format", "strftime format string (default: \"%Y-%m-%d %H:%M:%S\")")
             .flag_with_short("utc", 'u', "Use UTC time instead of local")
             .flag("unix", "Show unix timestamp")
@@ -40,7 +45,18 @@ impl Command for DateCommand {
         if let Some(sub) = args.first() {
             if matches!(
                 sub,
-                "now" | "to-record" | "format" | "humanize" | "add" | "sub" | "to-timezone"
+                "now"
+                    | "to-record"
+                    | "format"
+                    | "humanize"
+                    | "add"
+                    | "sub"
+                    | "to-timezone"
+                    | "epoch-ms"
+                    | "monotonic-ms"
+                    | "monotonic-us"
+                    | "elapsed-ms"
+                    | "elapsed-us"
             ) {
                 return run_date_subcommand(sub, &args.positionals[1..], args.has_flag("utc"), input);
             }
@@ -217,6 +233,42 @@ fn run_date_subcommand(
                 AtomType::Text,
             ))
         }
+        "epoch-ms" => Ok(AtomPipeline::atom(
+            Value::I64(Utc::now().timestamp_millis()),
+            AtomType::CountResult,
+        )),
+        "monotonic-ms" => Ok(AtomPipeline::atom(
+            Value::I64(monotonic_elapsed().as_millis() as i64),
+            AtomType::CountResult,
+        )),
+        "monotonic-us" => Ok(AtomPipeline::atom(
+            Value::I64(monotonic_elapsed().as_micros() as i64),
+            AtomType::CountResult,
+        )),
+        "elapsed-ms" => {
+            let start_str = rest
+                .first()
+                .ok_or_else(|| miette::miette!("date elapsed-ms: start_ms argument is required"))?;
+            let start_ms: i64 = start_str
+                .trim()
+                .parse()
+                .map_err(|_| miette::miette!("date elapsed-ms: invalid integer '{}'", start_str))?;
+            let now_ms = monotonic_elapsed().as_millis() as i64;
+            let elapsed = now_ms.saturating_sub(start_ms).max(0);
+            Ok(AtomPipeline::atom(Value::I64(elapsed), AtomType::CountResult))
+        }
+        "elapsed-us" => {
+            let start_str = rest
+                .first()
+                .ok_or_else(|| miette::miette!("date elapsed-us: start_us argument is required"))?;
+            let start_us: i64 = start_str
+                .trim()
+                .parse()
+                .map_err(|_| miette::miette!("date elapsed-us: invalid integer '{}'", start_str))?;
+            let now_us = monotonic_elapsed().as_micros() as i64;
+            let elapsed = now_us.saturating_sub(start_us).max(0);
+            Ok(AtomPipeline::atom(Value::I64(elapsed), AtomType::CountResult))
+        }
         _ => unreachable!(),
     }
 }
@@ -322,5 +374,31 @@ mod tests {
         };
         let year = chrono::Local::now().format("%Y").to_string();
         assert_eq!(s, year);
+    }
+
+    #[test]
+    fn date_monotonic_and_epoch_subcommands() {
+        let extract_i64 = |pipe: AtomPipeline| match pipe {
+            AtomPipeline::Atom(a) => match a.value {
+                Value::I64(n) => n,
+                other => panic!("expected I64, got {:?}", other),
+            },
+            _ => panic!("expected Atom pipeline"),
+        };
+        let epoch_ms = extract_i64(run_date_subcommand("epoch-ms", &[], false, AtomPipeline::empty()).unwrap());
+        assert!(epoch_ms > 1_700_000_000_000);
+
+        let t0_ms = extract_i64(run_date_subcommand("monotonic-ms", &[], false, AtomPipeline::empty()).unwrap());
+        let t0_us = extract_i64(run_date_subcommand("monotonic-us", &[], false, AtomPipeline::empty()).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let e_ms = extract_i64(run_date_subcommand("elapsed-ms", &[t0_ms.to_string()], false, AtomPipeline::empty()).unwrap());
+        let e_us = extract_i64(run_date_subcommand("elapsed-us", &[t0_us.to_string()], false, AtomPipeline::empty()).unwrap());
+        assert!(e_ms >= 0);
+        assert!(e_us >= 1000);
+
+        // Future start saturates at 0.
+        let future = (t0_us + 999_999_999).to_string();
+        let clamped = extract_i64(run_date_subcommand("elapsed-us", &[future], false, AtomPipeline::empty()).unwrap());
+        assert_eq!(clamped, 0);
     }
 }

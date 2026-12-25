@@ -301,6 +301,14 @@ pub trait ShellContext {
     fn get_env_var(&self, key: &str) -> Option<String> {
         std::env::var(key).ok()
     }
+    /// PLAN-110: active script file path (when executing a script file via `ash <file>` or `source`).
+    fn script_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+    /// PLAN-110: positional arguments passed to the active script (`ash <file> arg1 arg2 ...`).
+    fn script_args(&self) -> &[String] {
+        &[]
+    }
 }
 
 /// Trait that all shell commands must implement

@@ -1932,3 +1932,192 @@ fn av_export_reaches_the_shell_environment() {
         assert_eq!(sb.trace(), vec!["engine=av entry=stdin outcome=ok"]);
     });
 }
+
+/// PLAN-110: `$0`, `$ASH_SCRIPT_PATH`, `$ASH_SCRIPT_DIR`, and `argv` expose
+/// normalized script identity and structured flag/option parsing.
+#[test]
+fn plan110_script_identity_and_argv_command() {
+    timed("plan110_script_identity_and_argv_command", || {
+        let sb = Sandbox::new();
+        let script = sb.script(
+            "id_args.ash",
+            "var me = > argv script\n\
+             print(\"name=\" + me.name)\n\
+             print(\"dir=\" + me.dir)\n\
+             print(\"path=\" + me.path)\n\
+             print(\"z0=\" + system(\"echo $0\").trim())\n\
+             print(\"env_dir=\" + system(\"echo $ASH_SCRIPT_DIR\").trim())\n\
+             print(\"count=\" + system(\"argv count\").trim())\n\
+             print(\"get0=\" + system(\"argv get 0\").trim())\n\
+             print(\"get99=\" + system(\"argv get 99 fallback\").trim())\n\
+             print(\"has_dry=\" + system(\"argv has --dry-run\").trim())\n\
+             print(\"has_help=\" + system(\"argv has --help\").trim())\n\
+             print(\"has_missing=\" + system(\"argv has --nope\").trim())\n\
+             print(\"opt_bin=\" + system(\"argv opt --bin\").trim())\n\
+             print(\"opt_iters=\" + system(\"argv opt --iters 5\").trim())\n\
+             print(\"opt_miss=\" + system(\"argv opt --miss def\").trim())\n\
+             print(\"pos=\" + system(\"argv positionals | to_json\").trim())\n",
+        );
+        let script_str = script.to_string_lossy();
+        let run = ash(
+            &sb,
+            &[
+                "--script-engine",
+                "av",
+                &script_str,
+                "first",
+                "--dry-run",
+                "--bin",
+                "ash.exe",
+                "--iters=12",
+                "--",
+                "--literal",
+            ],
+            None,
+        );
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(out.contains("name=id_args.ash\n"), "stdout: {out}");
+        assert!(!out.contains(r"\\?\"), "verbatim prefix leaked: {out}");
+        assert!(out.contains("count=7\n"), "stdout: {out}");
+        assert!(out.contains("get0=first\n"), "stdout: {out}");
+        assert!(out.contains("get99=fallback\n"), "stdout: {out}");
+        assert!(out.contains("has_dry=true\n"), "stdout: {out}");
+        assert!(out.contains("has_help=false\n"), "stdout: {out}");
+        assert!(out.contains("has_missing=false\n"), "stdout: {out}");
+        assert!(out.contains("opt_bin=ash.exe\n"), "stdout: {out}");
+        assert!(out.contains("opt_iters=12\n"), "stdout: {out}");
+        assert!(out.contains("opt_miss=def\n"), "stdout: {out}");
+        assert!(
+            out.contains("pos=[\"first\",\"ash.exe\",\"--literal\"]\n"),
+            "stdout: {out}"
+        );
+        let dir_line = out.lines().find(|l| l.starts_with("dir=")).unwrap();
+        let env_dir_line = out.lines().find(|l| l.starts_with("env_dir=")).unwrap();
+        assert_eq!(
+            &dir_line["dir=".len()..],
+            &env_dir_line["env_dir=".len()..],
+            "stdout: {out}"
+        );
+        let path_line = out.lines().find(|l| l.starts_with("path=")).unwrap();
+        let z0_line = out.lines().find(|l| l.starts_with("z0=")).unwrap();
+        assert_eq!(
+            &path_line["path=".len()..],
+            &z0_line["z0=".len()..],
+            "stdout: {out}"
+        );
+    });
+}
+
+/// PLAN-110: `sys os` and `date epoch-ms/monotonic-*/elapsed-*` work from AV scripts.
+#[test]
+fn plan110_sys_os_and_date_monotonic() {
+    timed("plan110_sys_os_and_date_monotonic", || {
+        let sb = Sandbox::new();
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some(
+                "var p = > sys os\n\
+                 print(\"os=\" + p.os)\n\
+                 print(\"family=\" + p.family)\n\
+                 print(\"ext=\" + p.exe_ext)\n\
+                 print(\"dylib=\" + p.dylib_ext)\n\
+                 var ep = system(\"date epoch-ms\").trim()\n\
+                 var t0 = system(\"date monotonic-us\").trim()\n\
+                 var t0m = system(\"date monotonic-ms\").trim()\n\
+                 var e = system(\"date elapsed-us \" + t0).trim()\n\
+                 var em = system(\"date elapsed-ms \" + t0m).trim()\n\
+                 print(\"ep_len=\" + ep.len())\n\
+                 print(\"e=\" + e)\n\
+                 print(\"em=\" + em)\n",
+            ),
+        );
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(out.contains(&format!("os={}\n", std::env::consts::OS)), "stdout: {out}");
+        assert!(out.contains(&format!("family={}\n", std::env::consts::FAMILY)), "stdout: {out}");
+        assert!(out.contains("ep_len=13\n"), "stdout: {out}");
+        let e_val: i64 = out
+            .lines()
+            .find_map(|l| l.strip_prefix("e="))
+            .unwrap()
+            .parse()
+            .expect("elapsed-us should be integer");
+        let em_val: i64 = out
+            .lines()
+            .find_map(|l| l.strip_prefix("em="))
+            .unwrap()
+            .parse()
+            .expect("elapsed-ms should be integer");
+        assert!(e_val >= 0 && em_val >= 0, "stdout: {out}");
+    });
+}
+
+/// PLAN-110: both pilot `.ash` scripts run cleanly end-to-end.
+#[test]
+fn plan110_pilot_scripts_run_end_to_end() {
+    timed("plan110_pilot_scripts_run_end_to_end", || {
+        let sb = Sandbox::new();
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let run_vm = repo_root.join("ash-gui/ash-gui-auto/run_vm.ash");
+        let run_vm_s = run_vm.to_string_lossy();
+        let r1 = ash(&sb, &["--script-engine", "av", &run_vm_s, "--dry-run"], None);
+        let out1 = String::from_utf8_lossy(&r1.stdout);
+        assert_eq!(r1.code, 0, "run_vm stderr: {}\nstdout: {}", r1.stderr, out1);
+        assert!(out1.contains("run_vm: dry-run"), "stdout: {out1}");
+        assert!(
+            out1.contains("ash-gui/ash-server/target/debug/"),
+            "stdout: {out1}"
+        );
+        assert!(!out1.contains('\\'), "backslash leaked in run_vm output: {out1}");
+        assert!(out1.contains("ash_server"), "stdout: {out1}");
+
+        let bench = repo_root.join("scripts/bench-startup.ash");
+        let bench_s = bench.to_string_lossy();
+        let bin_path = std::env::var_os("ASH_TEST_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ash")));
+        let bin_s = bin_path.to_string_lossy();
+        let r2 = ash(
+            &sb,
+            &[
+                "--script-engine",
+                "av",
+                &bench_s,
+                "--bin",
+                &bin_s,
+                "--iterations",
+                "2",
+                "--warmup",
+                "1",
+            ],
+            None,
+        );
+        let out2 = String::from_utf8_lossy(&r2.stdout);
+        assert_eq!(r2.code, 0, "bench stderr: {}\nstdout: {}", r2.stderr, out2);
+        assert!(
+            out2.contains("Cold-start benchmark (2 iterations, 1 warmup)"),
+            "stdout: {out2}"
+        );
+        let ver_line = out2
+            .lines()
+            .find(|l| l.starts_with("ash --version"))
+            .unwrap_or_else(|| panic!("missing ash --version line: {out2}"));
+        let true_line = out2
+            .lines()
+            .find(|l| l.starts_with("ash -c true"))
+            .unwrap_or_else(|| panic!("missing ash -c true line: {out2}"));
+        for line in [ver_line, true_line] {
+            assert!(
+                line.contains("min=") && line.contains("avg=") && line.contains("max=") && line.contains("(n=2)"),
+                "unexpected bench line: {line}"
+            );
+        }
+    });
+}
