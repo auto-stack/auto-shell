@@ -228,6 +228,31 @@ fn exit_code_of(message: &str) -> Option<i32> {
 /// How long one run on the candidate may take, host calls included.
 const RUN_WALL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+/// PLAN-112: Live stdout/stderr sink used by CLI/terminal AV script runs
+/// (when no `OutputHook` is attached) so `print`/`eprint`/`shell_run` appear
+/// immediately in true program order alongside external commands.
+#[cfg(any(windows, unix))]
+struct StdioConsoleSink;
+
+#[cfg(any(windows, unix))]
+impl auto_lang_ace_host::shell_bridge::ConsoleSink for StdioConsoleSink {
+    fn write(&mut self, is_stderr: bool, bytes: &[u8]) {
+        use std::io::Write;
+        if bytes.is_empty() {
+            return;
+        }
+        if is_stderr {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(bytes);
+            let _ = err.flush();
+        } else {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(bytes);
+            let _ = out.flush();
+        }
+    }
+}
+
 /// One `AceRequest` through the public shell bridge, on the caller's thread.
 #[cfg(any(windows, unix))]
 fn execute(
@@ -238,9 +263,11 @@ fn execute(
     scope: Option<(u64, u64)>,
 ) -> std::result::Result<AceRunReport, &'static str> {
     use auto_lang_ace_host::shell_bridge::{
-        execute_prepared_shell_script, prepare_shell_script, run_shell_script, ShellCompileScope,
+        execute_prepared_shell_script, execute_prepared_shell_script_streaming,
+        prepare_shell_script, run_shell_script, run_shell_script_streaming, ShellCompileScope,
     };
     use auto_host_runtime::AceRequest;
+    let stream_to_stdio = !shell.has_output_hook();
     // The lane takes its console authority from `console` alone; grants,
     // argv, stdin text and capabilities are refused by name, so none is sent.
     let request = AceRequest {
@@ -279,16 +306,27 @@ fn execute(
                 let prepared = cache
                     .get(session_id, schema_epoch, program)
                     .expect("checked above");
-                execute_prepared_shell_script(
-                    prepared,
-                    &compile_scope,
-                    &request,
-                    &mut ShellCallbacks {
-                        shell,
-                        carry,
-                        cancel,
-                    },
-                )
+                let mut callbacks = ShellCallbacks {
+                    shell,
+                    carry,
+                    cancel,
+                };
+                if stream_to_stdio {
+                    execute_prepared_shell_script_streaming(
+                        prepared,
+                        &compile_scope,
+                        &request,
+                        &mut callbacks,
+                        &mut StdioConsoleSink,
+                    )
+                } else {
+                    execute_prepared_shell_script(
+                        prepared,
+                        &compile_scope,
+                        &request,
+                        &mut callbacks,
+                    )
+                }
             };
             shell.av_prepared_cache = cache;
             let exec_us = exec_start.elapsed().as_micros();
@@ -301,16 +339,27 @@ fn execute(
             Ok(prepared) => {
                 let compile_us = compile_start.elapsed().as_micros();
                 let exec_start = Instant::now();
-                let report = execute_prepared_shell_script(
-                    &prepared,
-                    &compile_scope,
-                    &request,
-                    &mut ShellCallbacks {
-                        shell,
-                        carry,
-                        cancel,
-                    },
-                );
+                let mut callbacks = ShellCallbacks {
+                    shell,
+                    carry,
+                    cancel,
+                };
+                let report = if stream_to_stdio {
+                    execute_prepared_shell_script_streaming(
+                        &prepared,
+                        &compile_scope,
+                        &request,
+                        &mut callbacks,
+                        &mut StdioConsoleSink,
+                    )
+                } else {
+                    execute_prepared_shell_script(
+                        &prepared,
+                        &compile_scope,
+                        &request,
+                        &mut callbacks,
+                    )
+                };
                 let exec_us = exec_start.elapsed().as_micros();
                 shell.av_prepared_cache.insert(
                     session_id,
@@ -330,7 +379,16 @@ fn execute(
     }
 
     let t0 = Instant::now();
-    let report = run_shell_script(&request, &mut ShellCallbacks { shell, carry, cancel });
+    let mut callbacks = ShellCallbacks {
+        shell,
+        carry,
+        cancel,
+    };
+    let report = if stream_to_stdio {
+        run_shell_script_streaming(&request, &mut callbacks, &mut StdioConsoleSink)
+    } else {
+        run_shell_script(&request, &mut callbacks)
+    };
     if let Some((sid, ep)) = scope {
         record_reuse_trace(sid, ep, "uncached", t0.elapsed().as_micros(), 0);
     }

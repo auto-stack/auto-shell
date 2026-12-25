@@ -40,14 +40,14 @@ AV 的 Shell 从构造到退出没有旧会话初始化、旧宿主注册和旧�
 
 | AV 结局 | stdout 与 stderr | 退出码 |
 |---|---|---|
-| `Success` | console 字节按捕获原样写入，按程序顺序——内建命令经 `shell_run`/`system` 的输出在其中；外部命令的输出已在运行中直接写到终端，先于这些缓冲的字节 | 0 |
+| `Success` | 未挂 `OutputHook` 的 CLI/终端路径经 `ConsoleSink`（PLAN-112）实时流式写出 stdout/stderr，`print`/`eprint` 与外部命令严格按程序顺序交错；挂载 `OutputHook` 的嵌入宿主保持原有缓冲交回 | 0 |
 | `exit(code)`（`av.exit`） | 已捕获的 console 字节先写出，stderr 没有附加行 | 脚本自己的 `code`，经 Shell 既有的退出锁存 |
 | `Diagnostic`、`Denied`、`ResourceDenied`、其余 `HostFailure` | console 字节照常写出；stderr 追加一行 `Error: script engine 'av': <stage> diagnostic `<code>` (line N of the rewritten program): <message>` | 1 |
 | `Cancelled` | CLI 入口（`-s`、文件）不可达：ash 不传取消标志（按代码路径，这一臂不锁存失败、退出码会是 0）。交互会话里可达：没有失败诊断，提示符处打印一行 `  已取消`，后面是 REPL 既有的红色耗时 ✗ 状态标记，不锁存失败 | CLI 不可达；交互 130（这次提交的状态码） |
 
 - 上表是一次派发自己的结局。回调里再进一次脚本引擎的派发（`system("source lib.ash")`，或 `.\` 前缀的现有文件被当脚本读）不属于本次运行：车道以 `denied host.reentry` 拒绝（reentrant shell host call），那一行诊断写到 stderr，外层脚本继续，`system_status()` 读到 1，CLI 因脚本级错误锁存退出 1，追踪多一条 `entry=repl` 记录（§5、§6）。
 
-- 两个流分别缓冲，先写全部 stdout 再写全部 stderr，`print` 与 `eprint` 的交错顺序不保留。
+- 流式控制台（PLAN-112）：无 `OutputHook` 时，`script_engine_av.rs` 经 `auto_lang_ace_host::shell_bridge::{run_shell_script_streaming, execute_prepared_shell_script_streaming}` 将每个 console 块实时写至 stdout/stderr 并 flush（`AceConsoleReport` 缓冲保持为空，避免重复输出）；字节预算（`MAX_CALL_BYTES` / `MAX_RUN_BYTES`）与取消轮询保持不变。挂载 `OutputHook` 的嵌入宿主仍走缓冲路径并经 `emit_av_console` 投递。
 - 诊断里的行号从用户的文本起算：脚本是改写后的程序，交互提交是改写后的提交本身（会话加在前面的块声明与读回、加在后面的保存不计）。落在文本末尾的诊断——括号、字符串或块没闭合——记在文本的最后一行，交互会话里也一样：没闭合的构造会把保存尾巴吞进去，所以 `text` 阶段落到保存尾巴上的诊断也算文本的（尾巴是生成的，自己不会坏）。
 - 空脚本或仅含注释的脚本：无输出，退出码 0。
 - 收集模式把空行与注释行保留为空行，所以多数情况下行号与原脚本的行号一致。落在会话加的块声明、读回或保存尾巴里的诊断不说行号，说「in the session's declarations or saves around it」；CLI 入口没有会话，不会出现这句。

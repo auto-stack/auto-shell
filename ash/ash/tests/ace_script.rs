@@ -2415,3 +2415,50 @@ fn plan111_reparse_and_wt_guard_pilot() {
         assert!(stat_out.contains("reparse=true\n"), "stat stdout: {stat_out}");
     });
 }
+
+/// PLAN-112: CLI AV runs stream `print` live to stdout so output before an
+/// external command appears BEFORE that external command's output (unlike the
+/// pre-PLAN-112 buffered path).
+#[test]
+fn plan112_av_print_interleaves_live_with_external_commands() {
+    timed("plan112_av_print_interleaves_live_with_external_commands", || {
+        let sb = Sandbox::new();
+        #[cfg(windows)]
+        let ext = "> cmd /c echo external\n";
+        #[cfg(unix)]
+        let ext = "> sh -c \"echo external\"\n";
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some(&format!("print(\"before\")\n{ext}print(\"after\")\n")),
+        );
+        let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(run.stderr.is_empty(), "stderr: {}", run.stderr);
+        assert_eq!(out, "before\nexternal\nafter\n");
+    });
+}
+
+/// PLAN-112: streaming preserves `eprint`, external interleaving, and `exit(5)`
+/// with zero double-printing and no trailing diagnostic line.
+#[test]
+fn plan112_av_streaming_preserves_exit_code_and_stderr() {
+    timed("plan112_av_streaming_preserves_exit_code_and_stderr", || {
+        let sb = Sandbox::new();
+        #[cfg(windows)]
+        let ext = "> cmd /c echo ext\n";
+        #[cfg(unix)]
+        let ext = "> sh -c \"echo ext\"\n";
+        let run = ash(
+            &sb,
+            &["--script-engine", "av", "-s"],
+            Some(&format!(
+                "print(\"step1\")\neprint(\"warn1\")\n{ext}print(\"step2\")\nexit(5)\nprint(\"never\")\n"
+            )),
+        );
+        let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(run.code, 5, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert_eq!(out, "step1\next\nstep2\n");
+        assert_eq!(run.stderr, "warn1\n");
+    });
+}

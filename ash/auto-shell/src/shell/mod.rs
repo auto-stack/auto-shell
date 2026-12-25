@@ -2587,6 +2587,11 @@ impl Shell {
     /// Route captured AV console bytes to the injected `OutputHook` when set
     /// (so GUI frontends receive `CommandOutput` / `Text` instead of losing it
     /// to process stdout/stderr), otherwise write directly to stdout/stderr.
+    /// PLAN-112: whether an embedder attached an `OutputHook` (buffered delivery).
+    pub(crate) fn has_output_hook(&self) -> bool {
+        self.output_hook.is_some()
+    }
+
     pub(crate) fn emit_av_console(&self, stdout: &[u8], stderr: &[u8]) {
         if let Some(hook) = &self.output_hook {
             if !stdout.is_empty() {

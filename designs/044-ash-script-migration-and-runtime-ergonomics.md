@@ -112,12 +112,13 @@ Pure `auto-shell` additions (keeps `auto-lang` untouched while its `master` has 
    - `stat --no-follow` (`-L`) inspects the link itself and reports `is_reparse`.
    - Cross-platform pilot `scripts/wt-guard.ash` replacing `wt-guard.{ps1,sh}`.
 
-### Phase 2B — Cross-Repo AV Runtime Enhancements (Future Plan)
+### Phase 2B — Cross-Repo AV Streaming Console (PLAN-112 — **Executing**)
 
-Requires coordinated changes with `auto-lang-ace-host` / `ace-av` once `auto-lang` `master` is clean:
+Additive `ConsoleSink` API in `auto-lang-ace-host::shell_bridge` (`run_shell_script_streaming`, `execute_prepared_shell_script_streaming`):
 
-1. Incremental streaming `ConsoleHost` sink in `auto-lang-ace-host::shell_bridge` during AV script execution (so `print()` interleaves live with `shell_run` external output).
-2. Native multi-line raw strings / heredocs in AutoLang parser (superseding preprocessor `"""` folding).
+1. CLI/terminal AV script runs (when no `OutputHook` is attached) stream `print`/`eprint`/`shell_run` live to stdout/stderr in true program order — so `print("before")` appears before a subsequent external command (`> cmd ...`).
+2. `OutputHook` embedders keep existing buffered delivery; per-call/per-run byte budgets, cancel polls, and zero double-emission are preserved.
+3. Native multi-line raw strings / heredocs in the AutoLang parser remain a future `auto-lang` language-spec item (`ash`'s preprocessor already provides 1:1 line-numbered `"""` raw blocks).
 
 ## 6. Non-Goals
 
