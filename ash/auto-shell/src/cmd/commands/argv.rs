@@ -24,6 +24,7 @@ impl Command for ArgvCommand {
                  \x20 has <flag> [alias]  Return true if any flag/alias (or --flag=...) is present\n\
                  \x20 opt <flag> [default] Read --flag <value> or --flag=<value>\n\
                  \x20 positionals         List non-flag positional arguments (honoring `--`)\n\
+                 \x20 rest                List arguments strictly after the first `--` separator\n\
                  \x20 script              Record with {path, dir, name} of active script file",
             )
     }
@@ -83,6 +84,13 @@ impl Command for ArgvCommand {
                     .collect();
                 (Value::Array(Array { values }), AtomType::Nothing)
             }
+            "rest" => {
+                let values = extract_rest(script_args)
+                    .into_iter()
+                    .map(|s| Value::str(s))
+                    .collect();
+                (Value::Array(Array { values }), AtomType::Nothing)
+            }
             "script" => {
                 let mut obj = Obj::new();
                 if let Some(p) = shell.script_path() {
@@ -106,7 +114,7 @@ impl Command for ArgvCommand {
                 (Value::Obj(Box::new(obj)), AtomType::Record)
             }
             other => miette::bail!(
-                "argv: unknown subcommand '{}'. Use: all, count, get, has, opt, positionals, script",
+                "argv: unknown subcommand '{}'. Use: all, count, get, has, opt, positionals, rest, script",
                 other
             ),
         };
@@ -182,6 +190,14 @@ fn extract_positionals(script_args: &[String]) -> Vec<&str> {
     out
 }
 
+fn extract_rest(script_args: &[String]) -> Vec<&str> {
+    if let Some(pos) = script_args.iter().position(|a| a == "--") {
+        script_args[pos + 1..].iter().map(String::as_str).collect()
+    } else {
+        Vec::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +234,20 @@ mod tests {
         assert_eq!(
             extract_positionals(&args),
             vec!["first", "second", "--literal", "-z"]
+        );
+    }
+
+    #[test]
+    fn extract_rest_returns_args_after_first_double_dash() {
+        assert_eq!(extract_rest(&s(&["vue", "--dry-run"])), Vec::<&str>::new());
+        assert_eq!(extract_rest(&s(&["iced", "--"])), Vec::<&str>::new());
+        assert_eq!(
+            extract_rest(&s(&["iced", "--", "--ace-min", "foo", "--hold-ms", "250"])),
+            vec!["--ace-min", "foo", "--hold-ms", "250"]
+        );
+        assert_eq!(
+            extract_rest(&s(&["iced", "--", "a", "--", "b"])),
+            vec!["a", "--", "b"]
         );
     }
 

@@ -4,8 +4,9 @@
 > **约定**:立项时先读本文件取下一个可用编号,写计划文件的同时把本文件 +1
 > 并在同一次提交里入库;归档(移入 archive/)不改号。
 
-- 下一个可用编号:**115**
+- 下一个可用编号:**116**
 - 近期在册:
+  - 115 设计 044 Phase 5：`complete`/`proc spawn` 单次 `--env`/`--unset`、`argv rest` 与最后 2 组双端脚本（`desktop.ash` / `build-notes-service.ash`） — [已归档](archive/115-phase5-env-scoping-argv-rest-and-final-paired-ports.md)
   - 114 设计 044 Phase 4：`complete`（`ok`/`--cwd`/策略）、`stat` unix 时间戳、`lock`、`env-get`、`fp-provision-policy.ash` — [已归档](archive/114-phase4-complete-ok-stat-epoch-lock-env-get-and-policy-port.md)
   - 113 设计 044 Phase 3：`hash`、`random`、`mktemp`、`write-file --atomic` 与 `check-app-submodules.ash` / `build-lsp.ash` — [已归档](archive/113-phase3-hash-random-mktemp-atomic-and-paired-ports.md)
   - 112 设计 044 Phase 2B：AV 脚本流式控制台输出（`auto-lang-ace-host::shell_bridge::ConsoleSink`） — [已归档](archive/112-phase2b-streaming-av-console.md)

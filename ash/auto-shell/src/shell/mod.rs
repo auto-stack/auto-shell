@@ -503,6 +503,34 @@ impl ShellContext for Shell {
     fn execute(&mut self, input: &str) -> miette::Result<Option<String>> {
         Shell::execute(self, input)
     }
+    fn execute_with_overrides(
+        &mut self,
+        input: &str,
+        cwd: Option<&std::path::Path>,
+        env_ops: &[ash_core::cmd::external::EnvOp],
+    ) -> miette::Result<Option<String>> {
+        let prev_dir = self.current_dir.clone();
+        let prev_vars = self.vars.clone();
+        for op in env_ops {
+            match op {
+                ash_core::cmd::external::EnvOp::Set(k, v) => {
+                    self.vars.set_env(k.clone(), v.clone());
+                }
+                ash_core::cmd::external::EnvOp::Unset(k) => {
+                    self.vars.unset_env(k);
+                }
+            }
+        }
+        let result = if let Some(dir) = cwd {
+            self.current_dir = dir.to_path_buf();
+            Shell::execute(self, input)
+        } else {
+            Shell::execute(self, input)
+        };
+        self.current_dir = prev_dir;
+        self.vars = prev_vars;
+        result
+    }
     fn cd(&mut self, path: &str) -> miette::Result<()> {
         Shell::cd(self, path)
     }
@@ -536,6 +564,7 @@ impl ShellContext for Shell {
         args: &[String],
         cwd: Option<&str>,
         log_file: Option<&str>,
+        env_ops: &[ash_core::cmd::external::EnvOp],
     ) -> miette::Result<crate::script_proc::ProcInfo> {
         let args_vec = args.to_vec();
         match self.policy.check(program, &args_vec, true) {
@@ -553,7 +582,8 @@ impl ShellContext for Shell {
             Some(l) => Some(self.resolve_path(l, true)?),
             None => None,
         };
-        let env = self.process_env();
+        let mut env = self.process_env();
+        env.apply_ops(env_ops);
         let info = self.script_procs.spawn(
             program,
             args,

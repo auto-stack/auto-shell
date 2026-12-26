@@ -280,6 +280,16 @@ pub trait ShellContext {
     fn registry(&self) -> &crate::cmd::registry::CommandRegistry;
     /// Execute a sub-command string (returns captured stdout, if any).
     fn execute(&mut self, input: &str) -> Result<Option<String>>;
+    /// PLAN-115: execute a sub-command string with temporary cwd/env overrides,
+    /// unconditionally restoring the caller's cwd and session env afterward.
+    fn execute_with_overrides(
+        &mut self,
+        input: &str,
+        _cwd: Option<&std::path::Path>,
+        _env_ops: &[ash_core::cmd::external::EnvOp],
+    ) -> Result<Option<String>> {
+        self.execute(input)
+    }
     /// Change the working directory.
     fn cd(&mut self, path: &str) -> Result<()>;
     /// Source (execute) a script file.
@@ -326,6 +336,7 @@ pub trait ShellContext {
         _args: &[String],
         _cwd: Option<&str>,
         _log_file: Option<&str>,
+        _env_ops: &[ash_core::cmd::external::EnvOp],
     ) -> Result<crate::script_proc::ProcInfo> {
         miette::bail!("proc spawn is not supported in this shell context")
     }

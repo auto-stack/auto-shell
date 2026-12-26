@@ -81,6 +81,13 @@ pub fn build_posix_command(cmd_name: &str, args: &[String]) -> String {
     cmd
 }
 
+/// Ordered per-invocation environment mutation (`--env KEY=VAL` / `--unset KEY`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvOp {
+    Set(String, String),
+    Unset(String),
+}
+
 /// Session-scoped environment deltas injected into child processes (PLAN-092 T-01).
 #[derive(Debug, Clone, Default)]
 pub struct ProcessEnv {
@@ -89,6 +96,46 @@ pub struct ProcessEnv {
 }
 
 impl ProcessEnv {
+    #[inline]
+    fn key_matches(a: &str, b: &str) -> bool {
+        #[cfg(windows)]
+        {
+            a.eq_ignore_ascii_case(b)
+        }
+        #[cfg(not(windows))]
+        {
+            a == b
+        }
+    }
+
+    /// Set a variable in this delta, clearing any prior removal or setting of the same key.
+    pub fn set_var(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        let value = value.into();
+        self.remove.retain(|k| !Self::key_matches(k, &key));
+        self.set.retain(|(k, _)| !Self::key_matches(k, &key));
+        self.set.push((key, value));
+    }
+
+    /// Unset a variable in this delta, clearing any prior setting so `apply_to` cannot resurrect it.
+    pub fn unset_var(&mut self, key: impl Into<String>) {
+        let key = key.into();
+        self.set.retain(|(k, _)| !Self::key_matches(k, &key));
+        if !self.remove.iter().any(|k| Self::key_matches(k, &key)) {
+            self.remove.push(key);
+        }
+    }
+
+    /// Apply an ordered slice of [`EnvOp`]s using last-write-wins semantics.
+    pub fn apply_ops(&mut self, ops: &[EnvOp]) {
+        for op in ops {
+            match op {
+                EnvOp::Set(k, v) => self.set_var(k.clone(), v.clone()),
+                EnvOp::Unset(k) => self.unset_var(k.clone()),
+            }
+        }
+    }
+
     pub fn apply_to(&self, cmd: &mut Command) {
         for key in &self.remove {
             cmd.env_remove(key);
@@ -1994,5 +2041,53 @@ mod tests {
             .expect("session PATH .cmd should execute cleanly");
         assert_eq!(out.as_deref(), Some("hello-from-cmd world"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn process_env_apply_ops_is_last_write_wins() {
+        let mut env = ProcessEnv::default();
+        env.set_var("FOO", "initial");
+        env.set_var("BAR", "keep");
+        env.apply_ops(&[
+            EnvOp::Unset("FOO".to_string()),
+            EnvOp::Set("BAZ".to_string(), "one".to_string()),
+            EnvOp::Unset("BAZ".to_string()),
+            EnvOp::Set("QUX".to_string(), "1".to_string()),
+            EnvOp::Unset("QUX".to_string()),
+            EnvOp::Set("QUX".to_string(), "2".to_string()),
+        ]);
+
+        assert!(env.set.iter().all(|(k, _)| k != "FOO" && k != "BAZ"));
+        assert!(env.remove.iter().any(|k| k == "FOO"));
+        assert!(env.remove.iter().any(|k| k == "BAZ"));
+        assert!(env.remove.iter().all(|k| k != "QUX"));
+        assert!(env.set.iter().any(|(k, v)| k == "BAR" && v == "keep"));
+        assert!(env.set.iter().any(|(k, v)| k == "QUX" && v == "2"));
+
+        #[cfg(windows)]
+        {
+            env.unset_var("bar");
+            assert!(env.set.iter().all(|(k, _)| !k.eq_ignore_ascii_case("BAR")));
+            assert!(env.remove.iter().any(|k| k.eq_ignore_ascii_case("BAR")));
+        }
+
+        // Verify std::process::Command receives the expected effective env.
+        let mut cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/c", "echo %BAR%:%QUX%:%FOO%"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "printf '%s:%s:%s' \"$BAR\" \"$QUX\" \"$FOO\""]);
+            c
+        };
+        env.apply_to(&mut cmd);
+        let output = cmd.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if cfg!(windows) {
+            assert_eq!(text, "%BAR%:2:%FOO%");
+        } else {
+            assert_eq!(text, "keep:2:");
+        }
     }
 }

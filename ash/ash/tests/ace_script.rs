@@ -2700,3 +2700,142 @@ fn plan114_fp_provision_policy_self_test() {
         );
     });
 }
+
+/// PLAN-115: `complete --env/--unset`, `proc spawn --env/--unset`, and `argv rest`.
+#[test]
+fn plan115_complete_proc_env_scoping_and_argv_rest() {
+    timed("plan115_complete_proc_env_scoping_and_argv_rest", || {
+        let sb = Sandbox::new();
+        #[cfg(windows)]
+        let script = r#"
+export("ASH_P115_PARENT", "keepme")
+var c = > complete --env FOO=bar --unset ASH_P115_PARENT cmd /c "echo %FOO%:%ASH_P115_PARENT%"
+var cout = "" + c.stdout
+print("complete=" + cout.trim())
+var p = > proc spawn --env P_ENV=ok --unset ASH_P115_PARENT -- cmd /c "echo %P_ENV%:%ASH_P115_PARENT%"
+var pid = "" + p.id
+var _w = > proc wait "$pid" --timeout 5000
+var t = > proc tail "$pid" --lines 5
+for line in t {
+    print("proc=" + line)
+}
+print("parent=" + system("env-get ASH_P115_PARENT").trim())
+print("foo_after=" + system("env-get FOO missing").trim())
+print("penv_after=" + system("env-get P_ENV missing").trim())
+var rest = > argv rest
+for r in rest {
+    print("rest=" + r)
+}
+"#;
+        #[cfg(unix)]
+        let script = r#"
+export("ASH_P115_PARENT", "keepme")
+var c = > complete --env FOO=bar --unset ASH_P115_PARENT sh -c "printf '%s:%s' \"$FOO\" \"$ASH_P115_PARENT\""
+var cout = "" + c.stdout
+print("complete=" + cout.trim())
+var p = > proc spawn --env P_ENV=ok --unset ASH_P115_PARENT -- sh -c "printf '%s:%s\n' \"$P_ENV\" \"$ASH_P115_PARENT\""
+var pid = "" + p.id
+var _w = > proc wait "$pid" --timeout 5000
+var t = > proc tail "$pid" --lines 5
+for line in t {
+    print("proc=" + line)
+}
+print("parent=" + system("env-get ASH_P115_PARENT").trim())
+print("foo_after=" + system("env-get FOO missing").trim())
+print("penv_after=" + system("env-get P_ENV missing").trim())
+var rest = > argv rest
+for r in rest {
+    print("rest=" + r)
+}
+"#;
+        let script_path = sb.cwd.join("p115_env_rest.ash");
+        fs::write(&script_path, script).unwrap();
+        let run = ash(
+            &sb,
+            &[
+                "--script-engine",
+                "av",
+                script_path.to_str().unwrap(),
+                "iced",
+                "--",
+                "--hold-ms",
+                "250",
+            ],
+            None,
+        );
+        let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        if cfg!(windows) {
+            assert!(out.contains("complete=bar:%ASH_P115_PARENT%\n"), "stdout: {out}");
+            assert!(out.contains("proc=ok:%ASH_P115_PARENT%\n"), "stdout: {out}");
+        } else {
+            assert!(out.contains("complete=bar:\n"), "stdout: {out}");
+            assert!(out.contains("proc=ok:\n"), "stdout: {out}");
+        }
+        assert!(out.contains("parent=keepme\n"), "stdout: {out}");
+        assert!(out.contains("foo_after=missing\n"), "stdout: {out}");
+        assert!(out.contains("penv_after=missing\n"), "stdout: {out}");
+        assert!(out.contains("rest=--hold-ms\n"), "stdout: {out}");
+        assert!(out.contains("rest=250\n"), "stdout: {out}");
+    });
+}
+
+/// PLAN-115: `scripts/desktop.ash --self-test` passes end-to-end.
+#[test]
+fn plan115_desktop_ash_self_test() {
+    timed("plan115_desktop_ash_self_test", || {
+        let sb = Sandbox::new();
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let script = repo_root.join("scripts/desktop.ash");
+        let ash_bin = env!("CARGO_BIN_EXE_ash");
+        let run = ash(
+            &sb,
+            &[
+                "--script-engine",
+                "av",
+                script.to_str().unwrap(),
+                "--self-test",
+                "--ash",
+                ash_bin,
+            ],
+            None,
+        );
+        let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(out.contains("[self-test] desktop launcher OK"), "stdout: {out}");
+    });
+}
+
+/// PLAN-115: `scripts/build-notes-service.ash --self-test` passes end-to-end.
+#[test]
+fn plan115_build_notes_service_ash_self_test() {
+    timed("plan115_build_notes_service_ash_self_test", || {
+        let sb = Sandbox::new();
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let script = repo_root.join("scripts/build-notes-service.ash");
+        let ash_bin = env!("CARGO_BIN_EXE_ash");
+        let run = ash(
+            &sb,
+            &[
+                "--script-engine",
+                "av",
+                script.to_str().unwrap(),
+                "--self-test",
+                "--ash",
+                ash_bin,
+            ],
+            None,
+        );
+        let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+        assert_eq!(run.code, 0, "stderr: {}\nstdout: {}", run.stderr, out);
+        assert!(out.contains("[self-test] build-notes-service OK"), "stdout: {out}");
+    });
+}

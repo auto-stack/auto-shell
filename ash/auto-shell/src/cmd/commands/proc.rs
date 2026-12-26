@@ -1,8 +1,10 @@
 //! `proc` command — managed script-mode background processes (Design 044 / PLAN-111).
 
+use crate::cmd::commands::complete::{parse_env_assignment, parse_unset_key};
 use crate::cmd::parser::ParsedArgs;
 use crate::cmd::{Command, ShellContext, Signature};
 use crate::script_proc::{ProcInfo, ProcWaitInfo};
+use ash_core::cmd::external::EnvOp;
 use ash_core::pipeline::{Atom, AtomPipeline, AtomType};
 use auto_val::{Array, Obj, Value};
 use miette::Result;
@@ -19,13 +21,13 @@ impl Command for ProcCommand {
             .passthrough_flags()
             .extra_help(
                 "SUBCOMMANDS:\n\
-                 \x20 spawn [--log <file>] [--cwd <dir>] [--] <prog> [args...]  Start a background process\n\
-                 \x20 status <id>                                                Inspect process status\n\
-                 \x20 alive <id>                                                 Return true if running\n\
-                 \x20 wait <id> [--timeout <ms>] [--match <regex>]               Wait for exit or output match\n\
-                 \x20 tail <id> [--lines <N>]                                    Read recent output lines\n\
-                 \x20 kill <id>                                                  Terminate process tree & reap\n\
-                 \x20 list                                                       List managed processes",
+                 \x20 spawn [--log <file>] [--cwd <dir>] [--env <K=V>]... [--unset <K>]... [--] <prog> [args...]  Start a background process\n\
+                 \x20 status <id>                                                                                   Inspect process status\n\
+                 \x20 alive <id>                                                                                    Return true if running\n\
+                 \x20 wait <id> [--timeout <ms>] [--match <regex>]                                                  Wait for exit or output match\n\
+                 \x20 tail <id> [--lines <N>]                                                                       Read recent output lines\n\
+                 \x20 kill <id>                                                                                     Terminate process tree & reap\n\
+                 \x20 list                                                                                          List managed processes",
             )
     }
 
@@ -46,6 +48,7 @@ impl Command for ProcCommand {
             "spawn" => {
                 let mut log_file: Option<&str> = None;
                 let mut cwd: Option<&str> = None;
+                let mut env_ops: Vec<EnvOp> = Vec::new();
                 let mut cmd_tokens: Vec<String> = Vec::new();
                 let mut i = 0;
                 let mut after_dd = false;
@@ -87,6 +90,32 @@ impl Command for ProcCommand {
                         i += 1;
                         continue;
                     }
+                    if tok == "--env" {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| miette::miette!("proc spawn: --env requires KEY=VAL"))?;
+                        env_ops.push(parse_env_assignment("proc spawn", val)?);
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(val) = tok.strip_prefix("--env=") {
+                        env_ops.push(parse_env_assignment("proc spawn", val)?);
+                        i += 1;
+                        continue;
+                    }
+                    if tok == "--unset" {
+                        let val = rest
+                            .get(i + 1)
+                            .ok_or_else(|| miette::miette!("proc spawn: --unset requires a variable name"))?;
+                        env_ops.push(parse_unset_key("proc spawn", val)?);
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(val) = tok.strip_prefix("--unset=") {
+                        env_ops.push(parse_unset_key("proc spawn", val)?);
+                        i += 1;
+                        continue;
+                    }
                     // Remaining tokens belong to the child command itself.
                     cmd_tokens.extend(rest[i..].iter().cloned());
                     break;
@@ -95,7 +124,7 @@ impl Command for ProcCommand {
                     .first()
                     .ok_or_else(|| miette::miette!("proc spawn: missing program operand"))?;
                 let child_args = &cmd_tokens[1..];
-                let info = shell.script_proc_spawn(program, child_args, cwd, log_file)?;
+                let info = shell.script_proc_spawn(program, child_args, cwd, log_file, &env_ops)?;
                 Ok(AtomPipeline::atom(proc_info_to_value(&info), AtomType::Record))
             }
             "status" => {
@@ -245,4 +274,74 @@ fn wait_info_to_value(info: &ProcWaitInfo) -> Value {
     obj.set("timed_out", Value::Bool(info.timed_out));
     obj.set("elapsed_ms", Value::I64(info.elapsed_ms as i64));
     Value::Obj(Box::new(obj))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::Shell;
+
+    fn run_proc(shell: &mut Shell, raw: &[&str]) -> Result<Value> {
+        let sig = ProcCommand.signature();
+        let owned: Vec<String> = raw.iter().map(|s| s.to_string()).collect();
+        let parsed = crate::cmd::parser::parse_args(&sig, &owned)?;
+        match ProcCommand.run_atom(&parsed, AtomPipeline::Empty, shell)? {
+            AtomPipeline::Atom(a) => Ok(a.value),
+            _ => panic!("expected atom"),
+        }
+    }
+
+    #[test]
+    fn proc_spawn_scopes_env_without_mutating_parent() {
+        let mut shell = Shell::new();
+        shell.execute("export ASH_PROC_PARENT_115=keep").unwrap();
+
+        #[cfg(windows)]
+        let spawn_args = [
+            "spawn",
+            "--env",
+            "ASH_PROC_CHILD_115=bar",
+            "--unset",
+            "ASH_PROC_PARENT_115",
+            "--",
+            "cmd",
+            "/c",
+            "echo %ASH_PROC_CHILD_115%:%ASH_PROC_PARENT_115%",
+        ];
+        #[cfg(unix)]
+        let spawn_args = [
+            "spawn",
+            "--env",
+            "ASH_PROC_CHILD_115=bar",
+            "--unset",
+            "ASH_PROC_PARENT_115",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s:%s\\n' \"$ASH_PROC_CHILD_115\" \"$ASH_PROC_PARENT_115\"",
+        ];
+
+        let info = match run_proc(&mut shell, &spawn_args).unwrap() {
+            Value::Obj(o) => *o,
+            other => panic!("expected obj, got {other:?}"),
+        };
+        let id = info.get("id").unwrap().to_astr().to_string();
+        let _wait = run_proc(&mut shell, &["wait", &id, "--timeout", "5000"]).unwrap();
+        let tail = match run_proc(&mut shell, &["tail", &id, "--lines", "10"]).unwrap() {
+            Value::Array(arr) => arr
+                .values
+                .into_iter()
+                .map(|v| v.to_astr().to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => panic!("expected array, got {other:?}"),
+        };
+        if cfg!(windows) {
+            assert!(tail.contains("bar:%ASH_PROC_PARENT_115%"), "tail: {tail}");
+        } else {
+            assert!(tail.contains("bar:"), "tail: {tail}");
+        }
+        assert_eq!(shell.get_env_var("ASH_PROC_PARENT_115").as_deref(), Some("keep"));
+        assert_eq!(shell.get_env_var("ASH_PROC_CHILD_115"), None);
+    }
 }

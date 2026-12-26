@@ -1,6 +1,6 @@
 # Design 044: `ash` Script Migration Survey (`D:/autostack`) & Runtime Ergonomics
 
-- **Status:** Active (Phases 1–4 completed — [PLAN-110](../docs/plans/archive/110-ash-script-ergonomics-and-pilot-ports.md), [PLAN-111](../docs/plans/archive/111-phase2a-proc-trap-multiline-and-reparse.md), [PLAN-112](../docs/plans/archive/112-phase2b-streaming-av-console.md), [PLAN-113](../docs/plans/archive/113-phase3-hash-random-mktemp-atomic-and-paired-ports.md), [PLAN-114](../docs/plans/archive/114-phase4-complete-ok-stat-epoch-lock-env-get-and-policy-port.md))
+- **Status:** Completed (Phases 1–5 completed; 9/9 non-bootstrap paired `.ps1`/`.sh` script sets migrated — [PLAN-110](../docs/plans/archive/110-ash-script-ergonomics-and-pilot-ports.md), [PLAN-111](../docs/plans/archive/111-phase2a-proc-trap-multiline-and-reparse.md), [PLAN-112](../docs/plans/archive/112-phase2b-streaming-av-console.md), [PLAN-113](../docs/plans/archive/113-phase3-hash-random-mktemp-atomic-and-paired-ports.md), [PLAN-114](../docs/plans/archive/114-phase4-complete-ok-stat-epoch-lock-env-get-and-policy-port.md), [PLAN-115](../docs/plans/archive/115-phase5-env-scoping-argv-rest-and-final-paired-ports.md))
 - **Baseline:** `ash (AutoShell) v0.5.1` (`ec7bb44`)
 - **Date:** 2026-12-25
 - **Related:** [Design 039](039-shell-structured-interop.md), [Design 041](041-ace-script-runtime.md), [script-runtime spec](../docs/specs/script-runtime.md)
@@ -141,6 +141,17 @@ Zero new crate dependencies (uses std `File::try_lock`):
 3. **Scoped advisory file lock (`lock`)**: `acquire <path> [--timeout <ms>]`, `release <id_or_path>`, `list` backed by `ScriptLockManager` (`WRITE_COMMANDS`), auto-released in `with_script_scope` after `trap-exit` hooks.
 4. **`env-get <name> [default] [--has]`**: dynamic environment/shell variable lookup.
 5. **Script ports & refactor**: single-call `complete` in `scripts/check-app-submodules.ash`, plus cross-platform `scripts/fp-provision-policy.ash` (advisory locking, CSPRNG credential, SHA-256 fingerprint redaction, UTF-8 no-BOM atomic write, `--self-test`).
+
+### Phase 5 — Per-Command Env Scoping, `argv rest`, and Final Paired Script Consolidation (PLAN-115 — **Completed**)
+
+Zero new crate dependencies (`Cargo.lock` unchanged):
+
+1. **Ordered `EnvOp` & `ProcessEnv` helpers (`ash-core`)**: `set_var`, `unset_var`, `apply_ops` (last-write-wins, case-insensitive on Windows).
+2. **Per-invocation `--env KEY=VAL` / `--unset KEY` on `complete` and `proc spawn`**: child-scoped environment overrides without mutating parent shell env (including snapshot/restore on `complete`'s builtin fallback via `ShellContext::execute_with_overrides`).
+3. **`argv rest`**: returns pass-through arguments strictly after the first `"--"`.
+4. **Final 2 non-bootstrap paired `.ps1`/`.sh` script ports** (completing 9/9 non-bootstrap paired sets):
+   - `scripts/desktop.ash` (port of `auto-os/scripts/desktop.{ps1,sh}`).
+   - `scripts/build-notes-service.ash` (port of `auto-os/scripts/build_notes_service.{ps1,sh}`).
 
 ## 6. Non-Goals
 
