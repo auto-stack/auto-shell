@@ -276,6 +276,12 @@ pub trait ShellContext {
     }
     /// Whether this command is the last stage of a pipeline (writes to terminal).
     fn is_pipeline_last(&self) -> bool;
+    /// PLAN-117: whether this command's output is being rendered directly for
+    /// human terminal display (pipeline-final, not structured AV query capture,
+    /// not agent structured capture, not `--json`, not `--bash-compat`).
+    fn wants_code_display(&self) -> bool {
+        self.is_pipeline_last()
+    }
     /// The command registry (for help/introspection).
     fn registry(&self) -> &crate::cmd::registry::CommandRegistry;
     /// Execute a sub-command string (returns captured stdout, if any).
