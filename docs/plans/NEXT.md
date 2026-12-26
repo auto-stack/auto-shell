@@ -4,8 +4,9 @@
 > **约定**:立项时先读本文件取下一个可用编号,写计划文件的同时把本文件 +1
 > 并在同一次提交里入库;归档(移入 archive/)不改号。
 
-- 下一个可用编号:**116**
+- 下一个可用编号:**117**
 - 近期在册:
+  - 116 清理 `examples_av.rs` 及集成测试中已退役的 `--script-engine autovm` 引用并全量回归 `ash --tests` — [已归档](archive/116-retire-autovm-references-in-examples-av-and-integration-tests.md)
   - 115 设计 044 Phase 5：`complete`/`proc spawn` 单次 `--env`/`--unset`、`argv rest` 与最后 2 组双端脚本（`desktop.ash` / `build-notes-service.ash`） — [已归档](archive/115-phase5-env-scoping-argv-rest-and-final-paired-ports.md)
   - 114 设计 044 Phase 4：`complete`（`ok`/`--cwd`/策略）、`stat` unix 时间戳、`lock`、`env-get`、`fp-provision-policy.ash` — [已归档](archive/114-phase4-complete-ok-stat-epoch-lock-env-get-and-policy-port.md)
   - 113 设计 044 Phase 3：`hash`、`random`、`mktemp`、`write-file --atomic` 与 `check-app-submodules.ash` / `build-lsp.ash` — [已归档](archive/113-phase3-hash-random-mktemp-atomic-and-paired-ports.md)

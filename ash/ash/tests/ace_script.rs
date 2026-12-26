@@ -434,16 +434,14 @@ fn v05_default_engine_still_runs_the_pilot_script() {
         assert!(indirect.stderr.is_empty(), "stderr: {}", indirect.stderr);
         assert_eq!(indirect.code, 0);
 
-        let engine = if cfg!(windows) { "av" } else { "autovm" };
+        let engine = "av";
         assert_eq!(
             sb.trace(),
             ["stdin", "file", "repl"].map(|entry| format!("engine={engine} entry={entry} outcome=ok")),
             "default engine dispatched the script from each entry",
         );
-        if cfg!(windows) {
-            assert!(sb.autovm_events().is_empty());
-            eprintln!("default script entries: stdin/file/source each dispatched AV; AutoVM init/register/dispatch=0/0/0");
-        }
+        assert!(sb.autovm_events().is_empty());
+        eprintln!("default script entries: stdin/file/source each dispatched AV; AutoVM init/register/dispatch=0/0/0");
 
         let old = Sandbox::new();
         let explicit = ash(

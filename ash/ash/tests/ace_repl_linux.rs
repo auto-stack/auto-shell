@@ -8,8 +8,8 @@
 //! - V-02: Ctrl+C cancels a running child process, reaps its PID, prevents
 //!   post-cancel side effects, preserves prior bindings, and `--read-only`
 //!   refuses writes with zero side effects and zero AutoVM dispatches.
-//! - V-03: same installed binary with `--script-engine autovm` triggers all
-//!   three `ASH_AUTOVM_TRACE` lifecycle hooks (positive control).
+//! - V-03: same installed binary with `--script-engine autovm` refuses by
+//!   name (`ash.engine/autovm-retired`) with zero `ASH_AUTOVM_TRACE` events.
 
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -576,10 +576,15 @@ fn v03_linux_autovm_positive_control_observes_all_hooks() {
         .write_all(b"print(system(\"echo ok\"))\n")
         .expect("write stdin");
     let out = child.wait_with_output().expect("wait autovm");
-    assert_eq!(out.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
-    let lines = scratch.autovm_trace_lines();
-    assert!(lines.iter().any(|l| l.contains("autovm=initialize")), "{lines:?}");
-    assert!(lines.iter().any(|l| l.contains("autovm=register")), "{lines:?}");
-    assert!(lines.iter().any(|l| l.contains("autovm=dispatch")), "{lines:?}");
+    assert_ne!(out.status.code(), Some(0), "explicit autovm must be retired");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("ash.engine/autovm-retired"),
+        "expected ash.engine/autovm-retired, got: {stderr}"
+    );
+    assert!(
+        scratch.autovm_trace_lines().is_empty(),
+        "retired autovm must emit zero trace events: {:?}",
+        scratch.autovm_trace_lines()
+    );
 }
