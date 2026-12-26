@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "ash"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "ash-core",
  "auto-ai-agent",
@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "ash-core"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "auto-val",
  "chrono",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "auto-shell"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "ace-core",
  "ash-core",

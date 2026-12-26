@@ -77,7 +77,7 @@ mod tests {
     #[test]
     fn test_version_constants() {
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
-        assert_eq!(VERSION, "0.5.1");
+        assert_eq!(VERSION, "0.5.2");
         assert_eq!(NAME, "auto-shell");
     }
 }
