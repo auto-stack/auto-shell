@@ -34,6 +34,9 @@ fn resolve_format(args: &ParsedArgs, ext_hint: Option<&str>) -> Format {
         Some("json") => Format::Json,
         Some("csv") => Format::Csv,
         Some("text") => Format::Text,
+        Some("code") => {
+            Format::Code(ext_hint.map(|e| e.to_ascii_lowercase()).unwrap_or_else(|| "txt".to_string()))
+        }
         Some(_other) => {
             // Unknown --as value: fall back to text rather than guessing.
             Format::Text
@@ -47,6 +50,17 @@ fn resolve_format(args: &ParsedArgs, ext_hint: Option<&str>) -> Format {
             _ => Format::Text,
         },
     }
+}
+
+/// Validate and pretty-print JSON text (stripping an optional leading UTF-8 BOM).
+fn pretty_json_text(text: &str) -> Result<String> {
+    let clean = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let val: serde_json::Value = serde_json::from_str(clean)
+        .into_diagnostic()
+        .map_err(|e| miette::miette!("show: invalid JSON: {e}"))?;
+    serde_json::to_string_pretty(&val)
+        .into_diagnostic()
+        .map_err(|e| miette::miette!("show: failed to format JSON: {e}"))
 }
 
 /// Parse already-loaded text according to a target format. Pure function,
@@ -176,7 +190,7 @@ impl Command for ShowCommand {
             .option_with_short(
                 "as",
                 'a',
-                "Force a format: json | csv | text (default: infer from extension)",
+                "Force a format: json | csv | text | code (default: infer from extension)",
             )
             .option_with_short(
                 "lines",
@@ -191,15 +205,15 @@ impl Command for ShowCommand {
             .flag_with_short(
                 "pager",
                 'p',
-                "Display code in an interactive pager (like `less` with lazy syntax highlighting)",
+                "Display code/JSON in an interactive pager (like `less` with lazy syntax highlighting)",
             )
             .extra_help(
                 "Formatting rules:\n  \
-                 .json  → parsed to a structured Value (table/record)\n  \
+                 .json  → pretty-printed syntax-highlighted JSON at pipeline end; structured Value when piped/queried\n  \
                  .csv   → parsed to a table (Array of Obj)\n  \
                  .toml/.rs/.py/.js/... → syntax-highlighted code\n  \
                  other  → raw file text (same as `cat`)\n  \
-                 -p / --pager → view code interactively with lazy highlighting",
+                 -p / --pager → view code/JSON interactively with lazy highlighting",
             )
     }
 
@@ -212,12 +226,16 @@ impl Command for ShowCommand {
         let want_slice = args.get_option("lines").is_some() || args.has_flag("number");
 
         // ── Streaming path for code files in a pipeline ──
-        if !want_slice && !shell.is_pipeline_last() && args.positionals.len() == 1 {
+        if !want_slice
+            && !shell.is_pipeline_last()
+            && args.get_option("as").is_none()
+            && args.positionals.len() == 1
+        {
             let path = &args.positionals[0];
             if let Ok(resolved) = shell.resolve_path(path, false) {
                 if resolved.exists() {
                     if let Some(ext) = extension_of(&resolved) {
-                        if super::code_highlight::is_code_file(&ext) {
+                        if matches!(resolve_format(args, Some(&ext)), Format::Code(_)) {
                             let cmd_str = format!("show {}", path);
                             if let Ok(ash_exe) = std::env::current_exe() {
                                 let mut child_cmd = std::process::Command::new(&ash_exe);
@@ -274,26 +292,42 @@ impl Command for ShowCommand {
         let fmt = resolve_format(args, ext_hint.as_deref());
         let want_pager = args.has_flag("pager");
 
-        if want_pager {
-            if let Format::Code(ref ext) = fmt {
-                if std::io::stdout().is_terminal() {
-                    if let Some(pager) = shell.pager_hook() {
+        if want_pager && std::io::stdout().is_terminal() {
+            if let Some(pager) = shell.pager_hook() {
+                match fmt {
+                    Format::Code(ref ext) => {
                         let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
                         pager.run_code_pager(lines, ext.clone())?;
                         return Ok(AtomPipeline::Empty);
                     }
+                    Format::Json => {
+                        let pretty = pretty_json_text(&text)?;
+                        let lines: Vec<String> = pretty.lines().map(|l| l.to_string()).collect();
+                        pager.run_code_pager(lines, "json".to_string())?;
+                        return Ok(AtomPipeline::Empty);
+                    }
+                    _ => {}
                 }
             }
         }
 
         if let Format::Code(ref lang) = fmt {
-            if shell.is_pipeline_last() && args.positionals.len() == 1 {
+            if shell.wants_code_display() && args.positionals.len() == 1 {
                 let spans = super::code_highlight::highlight_code_spans(&text, lang);
                 return Ok(AtomPipeline::Code {
                     spans,
                     language: lang.clone(),
                 });
             }
+        }
+
+        if fmt == Format::Json && shell.wants_code_display() {
+            let pretty = pretty_json_text(&text)?;
+            let spans = super::code_highlight::highlight_code_spans(&pretty, "json");
+            return Ok(AtomPipeline::Code {
+                spans,
+                language: "json".to_string(),
+            });
         }
 
         parse_text(&text, fmt)
@@ -556,5 +590,129 @@ mod integration {
         let out = shell.execute("show --help").unwrap_or(None).unwrap_or_default();
         assert!(out.contains("--as"), "--as should be in help: {out}");
         assert!(out.contains("show"), "usage should mention show: {out}");
+    }
+
+    #[test]
+    fn show_json_terminal_returns_pretty_highlighted_code() {
+        use super::{Command, ShowCommand};
+        use ash_core::pipeline::AtomPipeline;
+        use std::collections::BTreeSet;
+
+        let path = write_temp(
+            "s3.json",
+            r#"{"jsonrpc":"2.0","id":36,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}"#,
+        );
+        let mut shell = Shell::new();
+        let sig = ShowCommand.signature();
+        let parsed = crate::cmd::parser::parse_args(&sig, &[path.clone()]).unwrap();
+        let out = ShowCommand
+            .run_atom(&parsed, AtomPipeline::Empty, &mut shell)
+            .unwrap();
+        match out {
+            AtomPipeline::Code { spans, language } => {
+                assert_eq!(language, "json");
+                assert!(spans.len() > 5, "expected pretty-printed multi-line JSON, got {} lines", spans.len());
+                let colors: BTreeSet<(u8, u8, u8)> = spans
+                    .iter()
+                    .flat_map(|line| line.iter().map(|s| (s.r, s.g, s.b)))
+                    .collect();
+                assert!(colors.len() >= 3, "expected multiple distinct syntax colors, got {colors:?}");
+                let flat: String = spans
+                    .iter()
+                    .map(|line| line.iter().map(|s| s.text.as_str()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(flat.contains("  \"jsonrpc\": \"2.0\""), "expected indented JSON:\n{flat}");
+                assert!(flat.contains("\"isError\": false"), "expected bool field:\n{flat}");
+            }
+            other => panic!("expected AtomPipeline::Code, got {:?}", other.atom_type()),
+        }
+        std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn show_json_preserves_structured_output_for_pipes_queries_and_json_mode() {
+        let path = write_temp(
+            "s3.json",
+            r#"{"jsonrpc":"2.0","id":36,"result":{"isError":false}}"#,
+        );
+        let mut shell = Shell::new();
+
+        // Downstream pipe receives structured Value::Obj.
+        let piped = shell
+            .execute(&format!("show {} | get id", path))
+            .unwrap()
+            .unwrap_or_default();
+        assert_eq!(piped.trim(), "36");
+
+        // AV script execute_query receives structured Value::Obj.
+        let q = shell.execute_query(&format!("show {}", path)).unwrap();
+        match q {
+            auto_val::Value::Obj(obj) => {
+                assert_eq!(obj.get("id").map(|v| v.to_astr().to_string()), Some("36".to_string()));
+            }
+            other => panic!("expected Value::Obj from execute_query, got {other:?}"),
+        }
+
+        // --json mode emits valid unescaped JSON object (not a string of ANSI spans).
+        let json_out = shell
+            .execute_for_agent(&format!("show {}", path), true, false)
+            .unwrap()
+            .unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(json_out.trim()).unwrap();
+        assert_eq!(parsed["id"], 36);
+        assert_eq!(parsed["jsonrpc"], "2.0");
+
+        std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn show_json_bom_invalid_and_piped_as_json() {
+        use super::{Command, ShowCommand};
+        use ash_core::pipeline::AtomPipeline;
+
+        let bom_path = write_temp("bom.json", "\u{FEFF}{\"a\":1,\"ok\":true}");
+        let bad_path = write_temp("bad.json", "{ not valid json");
+        let mut shell = Shell::new();
+        let sig = ShowCommand.signature();
+
+        let bom_args = crate::cmd::parser::parse_args(&sig, &[bom_path.clone()]).unwrap();
+        let bom_out = ShowCommand
+            .run_atom(&bom_args, AtomPipeline::Empty, &mut shell)
+            .unwrap();
+        assert!(matches!(bom_out, AtomPipeline::Code { ref language, .. } if language == "json"));
+
+        let bad_args = crate::cmd::parser::parse_args(&sig, &[bad_path.clone()]).unwrap();
+        assert!(ShowCommand.run_atom(&bad_args, AtomPipeline::Empty, &mut shell).is_err());
+
+        // --as code on invalid JSON stays raw highlighted code (both terminal and piped).
+        let as_code_out = shell
+            .execute(&format!("show {} --as code | head -n 1", bad_path))
+            .unwrap()
+            .unwrap_or_default();
+        assert!(as_code_out.contains("\x1b["), "expected ANSI highlighting: {as_code_out:?}");
+        assert!(
+            strip_ansi(&as_code_out).contains("not valid json"),
+            "got: {}",
+            strip_ansi(&as_code_out)
+        );
+
+        // Agent capture and bash-compat keep structured output (no ANSI Code spans).
+        let mut agent_shell = Shell::new();
+        agent_shell.set_capture_structured_atom(true);
+        let agent_out = agent_shell
+            .execute(&format!("show {}", bom_path))
+            .unwrap()
+            .unwrap_or_default();
+        assert!(!agent_out.contains("\x1b["), "agent capture should not emit ANSI: {agent_out:?}");
+
+        let pipe_args = crate::cmd::parser::parse_args(&sig, &["--as", "json"].map(String::from)).unwrap();
+        let pipe_out = ShowCommand
+            .run_atom(&pipe_args, AtomPipeline::Text(r#"{"a":1}"#.to_string()), &mut shell)
+            .unwrap();
+        assert!(matches!(pipe_out, AtomPipeline::Code { ref language, .. } if language == "json"));
+
+        std::fs::remove_dir_all(std::path::Path::new(&bom_path).parent().unwrap()).ok();
+        std::fs::remove_dir_all(std::path::Path::new(&bad_path).parent().unwrap()).ok();
     }
 }

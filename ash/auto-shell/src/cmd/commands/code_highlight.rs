@@ -439,4 +439,23 @@ mod tests {
         assert!(result.contains("\x1b["), "Rust code should be highlighted");
         assert!(result.contains("fn"));
     }
+
+    #[test]
+    fn test_highlight_json() {
+        use std::collections::BTreeSet;
+        let input = "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": 36,\n  \"isError\": false\n}";
+        let ansi = highlight_code(input, "json");
+        assert!(ansi.contains("\x1b[38;2;"), "JSON should have 24-bit ANSI highlighting: {ansi:?}");
+        assert!(ansi.contains("jsonrpc"));
+
+        let spans = highlight_code_spans(input, "json");
+        let colors: BTreeSet<(u8, u8, u8)> = spans
+            .iter()
+            .flat_map(|line| line.iter().map(|s| (s.r, s.g, s.b)))
+            .collect();
+        assert!(
+            colors.len() >= 3,
+            "JSON spans should use distinct colors for keys/strings/numbers/bools, got {colors:?}"
+        );
+    }
 }

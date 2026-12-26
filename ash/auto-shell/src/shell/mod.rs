@@ -306,6 +306,10 @@ pub struct Shell {
     /// use this to decide between writing directly to stdout vs returning
     /// data in the pipeline.
     is_pipeline_last: bool,
+    /// PLAN-117: true while executing `execute_query` for AV scripts so
+    /// commands like `show file.json` return structured values instead of
+    /// `AtomPipeline::Code`.
+    structured_capture: bool,
     /// Plan 034 Bug 2: Positional args passed to a script (`ash script.ash arg1 arg2`).
     /// Stored so `$1`/`$@`/`$#` can be interpolated inside the script.
     script_args: Vec<String>,
@@ -496,6 +500,13 @@ impl ShellContext for Shell {
     }
     fn is_pipeline_last(&self) -> bool {
         Shell::is_pipeline_last(self)
+    }
+    fn wants_code_display(&self) -> bool {
+        self.is_pipeline_last
+            && !self.structured_capture
+            && !self.capture_structured_atom
+            && !self.json_output
+            && !self.bash_compat
     }
     fn registry(&self) -> &CommandRegistry {
         Shell::registry(self)
@@ -876,6 +887,7 @@ impl Shell {
             interactive_job_control: false,
             host: crate::host::ShellHostImpl::new(),
             is_pipeline_last: true, // standalone commands act as pipeline-final
+            structured_capture: false,
             script_args: Vec::new(), // Plan 034 Bug 2: no script args by default
             script_path: None,       // PLAN-110: no active script file by default
             script_procs: crate::script_proc::ScriptProcManager::new(),
@@ -2555,9 +2567,11 @@ impl Shell {
         if commands.is_empty() {
             return Ok(auto_val::Value::Array(auto_val::Array::new()));
         }
-        let pipeline = self
-            .execute_pipeline_to_atom(&commands)?
-            .unwrap_or_else(AtomPipeline::empty);
+        let prev = self.structured_capture;
+        self.structured_capture = true;
+        let res = self.execute_pipeline_to_atom(&commands);
+        self.structured_capture = prev;
+        let pipeline = res?.unwrap_or_else(AtomPipeline::empty);
         Ok(pipeline.into_dsl_input())
     }
 
