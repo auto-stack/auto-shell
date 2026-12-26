@@ -1,5 +1,5 @@
 name: "ash"
-version: "0.5.1"
+version: "0.5.2"
 title: "AutoShell"
 description: "ASH - A modern shell environment using AutoLang as the scripting language"
 lang: "rust"
